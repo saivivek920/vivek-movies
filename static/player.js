@@ -79,6 +79,11 @@
   shell.addEventListener("mousemove", showControls);
   shell.addEventListener("touchstart", showControls, { passive: true });
 
+  let lastProgressSec = 0;
+  let lastProgressAt = Date.now();
+  let stallCount = 0;
+  const failedSrcIndices = new Set();
+
   function togglePlay() {
     unlockAudioCtx();
     if (typeof mkvAudio !== "undefined" && mkvAudio.waitLock) {
@@ -93,6 +98,8 @@
   function seekBy(delta) {
     unlockAudioCtx();
     if (!isFinite(v.duration)) return;
+    lastProgressAt = Date.now();
+    stallCount = 0;
     v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + delta));
     const el = delta < 0 ? flashL : flashR;
     if (el) {
@@ -113,9 +120,18 @@
   }
   v.addEventListener("play", () => { updatePlayUI(); showControls(); });
   v.addEventListener("pause", () => { updatePlayUI(); shell.classList.remove("controls-hidden"); });
-  v.addEventListener("waiting", () => shell.classList.add("buffering"));
-  v.addEventListener("playing", () => { shell.classList.remove("buffering"); errBox.classList.remove("show"); });
-  v.addEventListener("canplay", () => shell.classList.remove("buffering"));
+  v.addEventListener("waiting", () => {
+    if (!v.paused && v.readyState < 3) shell.classList.add("buffering");
+  });
+  v.addEventListener("playing", () => {
+    clearTimeout(stallTimer);
+    errBox.classList.remove("show");
+    if (typeof mkvAudio === "undefined" || !mkvAudio.waitLock) shell.classList.remove("buffering");
+  });
+  v.addEventListener("canplay", () => {
+    clearTimeout(stallTimer);
+    if (typeof mkvAudio === "undefined" || !mkvAudio.waitLock) shell.classList.remove("buffering");
+  });
 
   if (playBtn) playBtn.onclick = togglePlay;
   if (rwBtn) rwBtn.onclick = () => seekBy(-10);
@@ -330,6 +346,20 @@
   v.addEventListener("timeupdate", () => {
     const dur = v.duration || 0;
     const cur = v.currentTime || 0;
+    if (!v.paused && v.readyState >= 3 && (!mkvAudio || !mkvAudio.waitLock)) {
+      if (shell.classList.contains("buffering")) shell.classList.remove("buffering");
+      clearTimeout(stallTimer);
+    }
+    if (Math.abs(cur - lastProgressSec) > 0.04 && !v.paused) {
+      lastProgressSec = cur;
+      lastProgressAt = Date.now();
+      stallCount = 0;
+      if (mkvAudio.active && !mkvAudio.srcNode && mkvAudio.pendingSeg && !mkvAudio.waitLock && v.readyState >= 2) {
+        const ps = mkvAudio.pendingSeg;
+        mkvAudio.pendingSeg = null;
+        playSegSegment(ps, true);
+      }
+    }
     if (timeLbl) timeLbl.textContent = `${fmt(cur)} / ${fmt(dur)}`;
     if (progCur && dur > 0) progCur.style.width = `${(cur / dur) * 100}%`;
     if (progBuf && v.buffered.length && dur > 0) {
@@ -832,11 +862,12 @@
     });
   }
 
-  function playSegSegment(seg) {
+  function playSegSegment(seg, allowReady2) {
     if (!mkvAudio.active || !seg || !seg.buf) return;
     const gen = mkvAudio.gen;
     mkvAudio.curSeg = seg;
-    if (v.paused || v.readyState < 2) {
+    const minReady = allowReady2 ? 2 : 3;
+    if (v.paused || v.seeking || v.readyState < minReady) {
       mkvAudio.pendingSeg = seg;
       return;
     }
@@ -955,14 +986,16 @@
         const wasLocked = mkvAudio.waitLock && mkvAudio.waitResume;
         mkvAudio.waitLock = false;
         mkvAudio.waitResume = false;
-        shell.classList.remove("buffering");
+        lastProgressAt = Date.now();
+        stallCount = 0;
+        if (v.readyState >= 3 && !v.seeking) shell.classList.remove("buffering");
         if (wasLocked) {
           if (Math.abs((v.currentTime || 0) - cur) > 0.35 && cur >= seg.segStart - 0.5 && cur < seg.segEnd - 0.25) {
             try { v.currentTime = cur; } catch (_) {}
           }
           mkvAudio.pendingSeg = seg;
           await v.play().catch(() => {});
-          if (mkvAudio.pendingSeg === seg && !v.paused && !mkvAudio.srcNode) {
+          if (mkvAudio.pendingSeg === seg && !v.paused && !v.seeking && v.readyState >= 3 && !mkvAudio.srcNode) {
             mkvAudio.pendingSeg = null;
             playSegSegment(seg);
           }
@@ -1074,17 +1107,19 @@
     stopMkvSrcNode();
   });
   v.addEventListener("waiting", () => {
-    if (!mkvAudio.active || mkvAudio.waitTimer) return;
+    if (!mkvAudio.active || mkvAudio.waitTimer || mkvAudio.waitLock) return;
     mkvAudio.waitTimer = setTimeout(() => {
       mkvAudio.waitTimer = null;
-      if (mkvAudio.active && v.readyState < 3) {
-        // Re-anchor cleanly instead of accumulating clock drift during stall
+      if (mkvAudio.active && !mkvAudio.waitLock && v.readyState < 3) {
+        // Re-anchor cleanly instead of accumulating clock drift during genuine stall
         stopMkvSrcNode();
       }
-    }, 450);
+    }, 750);
   });
   v.addEventListener("seeking", () => {
     unlockAudioCtx();
+    lastProgressAt = Date.now();
+    stallCount = 0;
     if (mkvAudio.active) {
       clearTimeout(mkvAudio.seekTimer);
       mkvAudio.gen++;
@@ -1096,8 +1131,10 @@
   });
   const handleMediaReady = () => {
     if (mkvAudio.waitTimer) { clearTimeout(mkvAudio.waitTimer); mkvAudio.waitTimer = null; }
+    clearTimeout(stallTimer);
+    if (!mkvAudio.waitLock) shell.classList.remove("buffering");
     unlockAudioCtx();
-    if (mkvAudio.active && !v.paused && !mkvAudio.srcNode) {
+    if (mkvAudio.active && !v.paused && !v.seeking && !mkvAudio.srcNode) {
       if (mkvAudio.pendingSeg) {
         const ps = mkvAudio.pendingSeg;
         mkvAudio.pendingSeg = null;
@@ -1283,6 +1320,15 @@
     startStream(wasPlaying);
   }
 
+  function parseSourceGb(s) {
+    const txt = String((s && (s.label || s.file)) || "");
+    const mGb = txt.match(/(\d+(?:\.\d+)?)\s*GB/i);
+    if (mGb) return parseFloat(mGb[1]) || 0;
+    const mMb = txt.match(/(\d+(?:\.\d+)?)\s*MB/i);
+    if (mMb) return (parseFloat(mMb[1]) || 0) / 1024;
+    return 0;
+  }
+
   function cleanResOption(s, idx) {
     const raw = String((s && (s.quality || s.label)) || "");
     if (/2160p|\b4k\b/i.test(raw)) return { label: "2160p", rank: 2160, idx };
@@ -1292,6 +1338,40 @@
     if (/480p/i.test(raw)) return { label: "480p", rank: 480, idx };
     if (/360p/i.test(raw)) return { label: "360p", rank: 360, idx };
     return { label: "HD", rank: 540, idx };
+  }
+
+  function pickAutoSourceIdx(srcs) {
+    if (!Array.isArray(srcs) || srcs.length <= 1) return 0;
+    const wantLang = String(getSavedPref("lang", "") || "").toLowerCase();
+    const canHevc = supportsHevc();
+    let bestIdx = 0;
+    let bestScore = Infinity;
+    srcs.forEach((s, i) => {
+      if (!s) return;
+      const opt = cleanResOption(s, i);
+      const gb = parseSourceGb(s);
+      const isHevc = /hevc|h\.?265|10.?bit/i.test(String(s.codec || "") + " " + String(s.label || ""));
+      let score = 0;
+      if (isHevc && !canHevc) score += 100000;
+      if (s.kind !== "file") score += 0;
+      else if (opt.rank >= 2160 || gb > 7.5) score += 120;
+      else if (opt.rank === 1440 || (opt.rank === 1080 && gb > 4.5)) score += 80;
+      else if (opt.rank === 1080) score += 10;
+      else if (opt.rank === 720) score += 20;
+      else if (opt.rank === 480) score += 35;
+      else if (opt.rank === 360) score += 50;
+      else score += 25;
+      const u = String(s.file || s.m3u8 || "");
+      if (/r2\.dev/i.test(u)) score += 15;
+      else if (/556138dca|\/hub3\//i.test(u)) score += 6;
+      if (isHevc) score += 3;
+      const trs = s.audioTracks || [];
+      if (wantLang && wantLang !== "all" && trs.some((t) => t.webSwitchable && String(t.language || "").toLowerCase() === wantLang)) score -= 8;
+      if (trs.length && _isBrowserNativeCodec(trs[0])) score -= 2;
+      score += gb * 0.5 + i * 0.01;
+      if (score < bestScore) { bestScore = score; bestIdx = i; }
+    });
+    return bestIdx;
   }
 
   function renderMenu() {
@@ -1319,8 +1399,9 @@
         });
         const sortedOpts = Array.from(byRank.values()).sort((a, b) => b.rank - a.rank);
         const autoPref = getSavedPref("quality", "auto") === "auto";
+        const autoIdx = pickAutoSourceIdx(srcs);
         const curOpt = cleanResOption(srcs[activeSourceIdx], activeSourceIdx);
-        html += `<button class="vm-pmenu-opt ${autoPref ? "active" : ""}" data-src-idx="0" data-auto-q="1"><span>Auto (${curOpt.label})</span><span>${autoPref ? "✓" : ""}</span></button>`;
+        html += `<button class="vm-pmenu-opt ${autoPref ? "active" : ""}" data-src-idx="${autoIdx}" data-auto-q="1"><span>Auto (${curOpt.label})</span><span>${autoPref ? "✓" : ""}</span></button>`;
         sortedOpts.forEach((opt) => {
           const act = !autoPref && opt.idx === activeSourceIdx;
           html += `<button class="vm-pmenu-opt ${act ? "active" : ""}" data-src-idx="${opt.idx}">
@@ -1984,12 +2065,19 @@
   let triedProxyRescue = false;
   function tryFailoverOrRefresh(reason, skipHevc) {
     const srcs = cfg.sources || [];
-    if (activeSourceIdx + 1 < srcs.length) {
-      let nextIdx = activeSourceIdx + 1;
-      if (skipHevc) {
-        const h264Idx = srcs.findIndex((s, i) => i > activeSourceIdx && !/hevc|h\.?265|10.?bit/i.test(String(s.codec || "") + " " + String(s.label || "")));
-        if (h264Idx >= 0) nextIdx = h264Idx;
-      }
+    failedSrcIndices.add(activeSourceIdx);
+    const candidates = srcs.map((s, i) => ({ s, i })).filter(({ s, i }) => {
+      if (!s || failedSrcIndices.has(i)) return false;
+      if (skipHevc && /hevc|h\.?265|10.?bit/i.test(String(s.codec || "") + " " + String(s.label || ""))) return false;
+      return true;
+    });
+    if (candidates.length) {
+      candidates.sort((a, b) => {
+        const penaltyA = (cleanResOption(a.s, a.i).rank >= 2160 || parseSourceGb(a.s) > 7.5 ? 100 : 0) + (a.i < activeSourceIdx ? 10 : 0);
+        const penaltyB = (cleanResOption(b.s, b.i).rank >= 2160 || parseSourceGb(b.s) > 7.5 ? 100 : 0) + (b.i < activeSourceIdx ? 10 : 0);
+        return penaltyA - penaltyB || a.i - b.i;
+      });
+      const nextIdx = candidates[0].i;
       pendingSeek = Math.max(pendingSeek, v.currentTime || 0);
       if (window.VMStore) window.VMStore.toast(reason || "Switching to smoother backup stream…");
       return switchDirectSource(nextIdx, true);
@@ -2006,24 +2094,26 @@
     errBox.classList.add("show");
   }
 
-  let lastProgressSec = 0;
-  let lastProgressAt = Date.now();
-  let stallCount = 0;
   setInterval(() => {
     if (v.paused || errBox.classList.contains("show") || !cfg.src || !navigator.onLine) return;
     const now = Date.now();
+    if (v.seeking || audioSwitchBusy || (typeof mkvAudio !== "undefined" && mkvAudio.waitLock)) {
+      lastProgressAt = now;
+      return;
+    }
     if (Math.abs((v.currentTime || 0) - lastProgressSec) > 0.05) {
       lastProgressSec = v.currentTime || 0;
       lastProgressAt = now;
       stallCount = 0;
+      if (v.readyState >= 3 && shell.classList.contains("buffering")) shell.classList.remove("buffering");
       return;
     }
-    if (v.readyState < 3 && now - lastProgressAt > 8500 && !audioSwitchBusy) {
+    if (v.readyState < 3 && now - lastProgressAt > 11000) {
       lastProgressAt = now;
       stallCount++;
       if (hls) {
         try { hls.startLoad(); } catch (_) {}
-      } else if (stallCount >= 2 && activeSourceIdx + 1 < (cfg.sources || []).length) {
+      } else if (stallCount >= 2 && failedSrcIndices.size + 1 < (cfg.sources || []).length) {
         stallCount = 0;
         tryFailoverOrRefresh("Network too slow for this quality — switching smoothly…");
       } else if (v.buffered && v.buffered.length) {
@@ -2038,17 +2128,25 @@
     if (!initialPickDone) {
       initialPickDone = true;
       const srcs = cfg.sources || [];
-      const curSrc = srcs[activeSourceIdx] || {};
-      const isHevc = /hevc|h\.?265|10.?bit/i.test(String(curSrc.codec || "") + " " + String(curSrc.label || ""));
-      if (srcs.length > 1 && isHevc && !supportsHevc()) {
-        const compatIdx = srcs.findIndex((s) => !/hevc|h\.?265|10.?bit/i.test(String(s.codec || "") + " " + String(s.label || "")));
-        if (compatIdx > 0) {
-          activeSourceIdx = compatIdx;
-          cfg.src = srcs[compatIdx].playlist;
-          cfg.directUrl = srcs[compatIdx].file || srcs[compatIdx].directUrl || cfg.directUrl || "";
-          cfg.audioTracks = srcs[compatIdx].audioTracks || [];
-          cfg.subtitleTracks = srcs[compatIdx].subtitleTracks || [];
-          cfg.kind = srcs[compatIdx].kind || "file";
+      if (srcs.length > 1) {
+        const savedQual = String(getSavedPref("quality", "auto") || "auto").toLowerCase();
+        const canHevc = supportsHevc();
+        let pickIdx = -1;
+        if (savedQual && savedQual !== "auto") {
+          pickIdx = srcs.findIndex((s, i) => {
+            const lbl = cleanResOption(s, i).label.toLowerCase();
+            const isHevc = /hevc|h\.?265|10.?bit/i.test(String(s.codec || "") + " " + String(s.label || ""));
+            return lbl === savedQual && (!isHevc || canHevc);
+          });
+        }
+        if (pickIdx < 0) pickIdx = pickAutoSourceIdx(srcs);
+        if (pickIdx >= 0 && srcs[pickIdx] && pickIdx !== activeSourceIdx) {
+          activeSourceIdx = pickIdx;
+          cfg.src = srcs[pickIdx].playlist;
+          cfg.directUrl = srcs[pickIdx].file || srcs[pickIdx].directUrl || cfg.directUrl || "";
+          cfg.audioTracks = srcs[pickIdx].audioTracks || [];
+          cfg.subtitleTracks = srcs[pickIdx].subtitleTracks || [];
+          cfg.kind = srcs[pickIdx].kind || "file";
         }
       }
     }
@@ -2059,11 +2157,23 @@
     stallCount = 0;
 
     clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => {
-      if (shell.classList.contains("buffering") && navigator.onLine) {
+    const initGraceMs = cfg.kind !== "file" ? 14000 : 18000;
+    const armInitTimeout = (ms) => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (!shell.classList.contains("buffering") || !navigator.onLine) return;
+        if (v.readyState >= 3 && !v.paused && (!mkvAudio || !mkvAudio.waitLock)) {
+          shell.classList.remove("buffering");
+          return;
+        }
+        if (v.paused || audioSwitchBusy || (mkvAudio && mkvAudio.waitLock)) return;
+        if (v.networkState === 2 && v.buffered && v.buffered.length && v.buffered.end(v.buffered.length - 1) > (v.currentTime || 0) + 0.5) {
+          return armInitTimeout(8000);
+        }
         tryFailoverOrRefresh("Stream host timed out — switching to backup quality…");
-      }
-    }, 12500);
+      }, ms);
+    };
+    armInitTimeout(initGraceMs);
 
     if (cfg.kind !== "file" && window.Hls && Hls.isSupported()) {
       hls = new Hls({
@@ -2183,6 +2293,8 @@
         cfg.sources = Array.isArray(data.sources) && data.sources.length ? data.sources : [{ playlist: data.playlist, kind: data.kind || "hls", file: data.file || "", quality: data.quality, codec: data.codec, audioHints: data.audioHints, audioTracks: data.audioTracks || [], subtitleTracks: data.subtitleTracks || [] }];
         if (data.audioHints) cfg.audioHints = data.audioHints;
         activeSourceIdx = 0;
+        failedSrcIndices.clear();
+        initialPickDone = false;
         cfg.src = cfg.sources[0].playlist;
         cfg.directUrl = cfg.sources[0].file || data.file || data.m3u8 || "";
         cfg.audioTracks = cfg.sources[0].audioTracks || data.audioTracks || [];
@@ -2217,6 +2329,8 @@
   if (retryBtn) {
     retryBtn.onclick = () => {
       netTries = 0; mediaTries = 0; refreshTries = 0; activeSourceIdx = 0;
+      failedSrcIndices.clear();
+      initialPickDone = false;
       pendingSeek = v.currentTime || 0;
       resolveAndStart(true, true);
     };

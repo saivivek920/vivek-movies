@@ -3692,25 +3692,50 @@ def stream_info(slug, ep="", refresh=False):
     sources = live
     if not sources:
         return None
-    def _res_rank(s):
-        qstr = f"{s.get('quality') or ''} {s.get('label') or ''}"
-        if re.search(r"2160p|\b4k\b", qstr, re.I):
-            return 0
-        if s.get("kind") == "hls":
-            return 1
-        if re.search(r"1440p", qstr, re.I):
-            return 1
-        if re.search(r"1080p", qstr, re.I):
+    def _parse_gb(s):
+        txt = f"{s.get('label') or ''} {s.get('file') or ''}"
+        m_gb = re.search(r"(\d+(?:\.\d+)?)\s*GB", txt, re.I)
+        if m_gb:
+            try:
+                return float(m_gb.group(1))
+            except Exception:
+                pass
+        m_mb = re.search(r"(\d+(?:\.\d+)?)\s*MB", txt, re.I)
+        if m_mb:
+            try:
+                return float(m_mb.group(1)) / 1024.0
+            except Exception:
+                pass
+        return 0.0
+    def _host_pen(s):
+        u = str(s.get("file") or s.get("m3u8") or "")
+        if "r2.dev" in u:
             return 2
-        if re.search(r"720p", qstr, re.I):
-            return 3
-        if re.search(r"480p", qstr, re.I):
+        if "556138dca" in u or "/hub3/" in u:
+            return 1
+        return 0
+    def _play_tier(s):
+        qstr = f"{s.get('quality') or ''} {s.get('label') or ''}"
+        gb = _parse_gb(s)
+        if s.get("kind") == "hls":
+            return 0
+        if re.search(r"2160p|\b4k\b", qstr, re.I) or gb > 7.5:
+            return 5
+        if re.search(r"1440p", qstr, re.I) or gb > 4.5:
             return 4
-        return 5
+        if re.search(r"1080p", qstr, re.I):
+            return 1
+        if re.search(r"720p", qstr, re.I):
+            return 2
+        if re.search(r"480p", qstr, re.I):
+            return 3
+        return 2
     sources.sort(key=lambda s: (
-        _res_rank(s),
+        _play_tier(s),
+        _host_pen(s),
         1 if "HEVC" in (s.get("codec") or "") or "10Bit" in (s.get("label") or "") else 0,
         0 if (s.get("kind") == "hls" or any(a.get("webSwitchable") for a in (s.get("audioTracks") or []))) else 1,
+        round(_parse_gb(s), 2),
         -len(s.get("audioTracks") or []),
     ))
     primary = dict(sources[0])
@@ -3881,7 +3906,7 @@ def player_page(d, ep="", info=None, async_resolve=False):
   {meta_strip}
   <script>window.__VM_PLAYER__={safe_json(pcfg)};</script>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js"></script>
-  <script src="/static/player.js?v=21"></script>"""
+  <script src="/static/player.js?v=22"></script>"""
     else:
         body += """
   <div class="pwrap no"><div class="pmsg2"><b>No stream source for this title</b>
