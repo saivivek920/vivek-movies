@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.git/
+.vercel/
+.env*
+android-app/
+bin/
+deploy/
+data/*.db-wal
+data/*.db-shm
+data/img/
+*.apk
+*.keystore
+verify*.py

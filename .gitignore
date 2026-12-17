@@ -1,0 +1,12 @@
+.vercel
+.env*
+__pycache__/
+*.pyc
+data/img/
+data/*.db-wal
+data/*.db-shm
+android-app/build/
+bin/
+*.keystore
+deploy/
+verify*.py
