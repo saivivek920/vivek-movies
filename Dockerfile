@@ -1,19 +1,35 @@
-FROM python:3.12-slim
+# Stage 1: Build Vite + TypeScript frontend
+FROM node:22-bookworm-slim AS builder
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PORT=8080
+WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+
+COPY index.html postcss.config.js tailwind.config.js tsconfig.json tsconfig.app.json tsconfig.node.json vite.config.ts ./
+COPY public ./public
+COPY src ./src
+
+RUN npm run build
+
+# Stage 2: Minimal production runtime with pure Node server + ffmpeg for synthetic HLS streams
+FROM node:22-bookworm-slim AS runner
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY server.py ./
-COPY static/ ./static/
-COPY data/catalog.db ./data/catalog.db
-RUN mkdir -p /app/data/img
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=10000
 
-EXPOSE 8080
+COPY package.json ./
+COPY server ./server
+RUN rm -rf /app/server/data && mkdir -p /app/server/data
+COPY --from=builder /app/dist ./dist
 
-CMD ["python3", "server.py"]
+EXPOSE 10000
+
+CMD ["node", "server/index.mjs"]

@@ -7,5 +7,9 @@ services:
     autoDeploy: true
     healthCheckPath: /api/health
     envVars:
-      - key: PYTHONUNBUFFERED
-        value: "1"
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: SESSION_SECRET
+        generateValue: true
