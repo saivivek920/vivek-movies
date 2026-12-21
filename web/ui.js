@@ -1350,6 +1350,7 @@ const Player = {
   watchdogTimer: null,
   subNodes: [],
   sheetOpen: false,
+  locked: false,
   fitMode: 0,
   zoom: 1,
   brightness: 100,
@@ -1365,6 +1366,7 @@ const Player = {
     this.audioKey = ctx.preferredAudioKey || '';
     this.badUrls = new Set();
     this.activeSub = 0;
+    this.locked = false;
     this.fitMode = 0;
     this.zoom = 1;
     this.brightness = 100;
@@ -1396,15 +1398,26 @@ const Player = {
           <div class="pflash__sub" id="pflashSub"></div>
         </div>
 
+        <button type="button" class="player__unlock" id="punlock" hidden aria-label="Unlock player controls">
+          ${icon('unlock')} <span>Tap to Unlock</span>
+        </button>
+
         <div class="pc" id="pcontrols">
           <div class="pc__top">
             <button type="button" class="pcbtn" id="pback" aria-label="Close player">${icon('arrowLeft')}</button>
             <div class="pc__title">
               <b>${esc(ctx.title)}</b>
-              <span id="psub">${ctx.type === 'tv' ? `Season ${ctx.season || 1} · Episode ${ctx.episode || 1}` : esc(ctx.year || '')}</span>
+              <span id="psub">${ctx.type === 'tv' ? `Season ${ctx.season || 1} · Episode ${ctx.episode || 1}` : esc(ctx.year || 'VIVEK CINEMA')}</span>
             </div>
-            ${ctx.type === 'tv' ? `<button type="button" class="pcbtn" id="pnext" aria-label="Next episode">${icon('forward')}</button>` : ''}
-            <button type="button" class="pcbtn" id="psettings" aria-label="Playback settings">${icon('settings')}</button>
+            <button type="button" class="pcbtn" id="plock" aria-label="Lock screen touches" title="Lock Controls">${icon('lock')}</button>
+            ${ctx.type === 'tv' ? `<button type="button" class="pcbtn" id="pnext" aria-label="Next episode" title="Next Episode">${icon('forward')}</button>` : ''}
+            <button type="button" class="pcbtn" id="psettings" aria-label="Playback settings" title="Settings">${icon('settings')}</button>
+          </div>
+
+          <div class="pc__center" aria-label="Playback Transport">
+            <button type="button" class="pcbtn pcbtn--center-side" id="prwCenter" aria-label="Rewind 10 seconds">${icon('rw10')}</button>
+            <button type="button" class="pcbtn pcbtn--hero" id="pplayCenter" aria-label="Play or Pause">${icon('play')}</button>
+            <button type="button" class="pcbtn pcbtn--center-side" id="pffCenter" aria-label="Forward 10 seconds">${icon('ff10')}</button>
           </div>
 
           <div class="pc__bottom">
@@ -1429,11 +1442,12 @@ const Player = {
 
               <span class="pc__spacer"></span>
 
-              <button type="button" class="pcbtn" id="psubs" aria-label="Subtitles">${icon('subtitle')}</button>
-              <button type="button" class="pcbtn pcbtn--label" id="paudio" aria-label="Audio track"><span id="paudioTag">AUD</span></button>
-              <button type="button" class="pcbtn pcbtn--label" id="pquality" aria-label="Video quality"><span id="pqualityTag">HD</span></button>
-              <button type="button" class="pcbtn" id="ppip" aria-label="Picture in Picture">${icon('pip')}</button>
-              <button type="button" class="pcbtn" id="pfull" aria-label="Fullscreen">${icon('fullscreen')}</button>
+              <button type="button" class="pcbtn" id="psubs" aria-label="Subtitles" title="Subtitles">${icon('subtitle')}</button>
+              <button type="button" class="pcbtn pcbtn--label" id="paudio" aria-label="Audio track" title="Audio"><span id="paudioTag">AUD</span></button>
+              <button type="button" class="pcbtn pcbtn--label" id="pquality" aria-label="Video quality" title="Quality"><span id="pqualityTag">HD</span></button>
+              <button type="button" class="pcbtn" id="pfit" aria-label="Toggle screen fit" title="Fit / Fill Screen">${icon('fit')}</button>
+              <button type="button" class="pcbtn" id="ppip" aria-label="Picture in Picture" title="Picture in Picture">${icon('pip')}</button>
+              <button type="button" class="pcbtn pcbtn--fs" id="pfull" aria-label="Fullscreen and Rotate" title="Fullscreen">${icon('fullscreen')}</button>
             </div>
           </div>
         </div>
@@ -1452,6 +1466,7 @@ const Player = {
     this.el = root;
     this.video = $('#pvideo', root);
     this.bind();
+    this.syncFullscreenIcon();
     this.load(this.loadSeq);
   },
 
@@ -1482,6 +1497,21 @@ const Player = {
     if (this.pointerUpHandler) {
       window.removeEventListener('pointerup', this.pointerUpHandler);
       this.pointerUpHandler = null;
+    }
+    if (this.fsHandler) {
+      document.removeEventListener('fullscreenchange', this.fsHandler);
+      document.removeEventListener('webkitfullscreenchange', this.fsHandler);
+      this.fsHandler = null;
+    }
+
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl && (fsEl === this.el || fsEl.contains(this.el))) {
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+    }
+    try {
+      screen.orientation?.unlock?.();
+    } catch {
+      /* noop */
     }
 
     if (this.hls) {
@@ -1515,6 +1545,7 @@ const Player = {
     if (this.el) this.el.remove();
     this.el = null;
     this.sheetOpen = false;
+    this.locked = false;
     document.body.classList.remove('is-locked');
   },
 
@@ -1962,6 +1993,44 @@ const Player = {
     btn.title = group ? `Audio: ${group.lang}` : 'Audio';
   },
 
+  syncFullscreenIcon() {
+    const el = this.el;
+    if (!el) return;
+    const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement || el.classList.contains('is-fullscreen'));
+    const btn = $('#pfull', el);
+    if (btn) {
+      btn.innerHTML = icon(isFs ? 'fullscreenExit' : 'fullscreen');
+      btn.classList.toggle('is-active', isFs);
+      btn.setAttribute('aria-label', isFs ? 'Exit fullscreen' : 'Fullscreen and Rotate');
+      btn.title = isFs ? 'Exit Fullscreen' : 'Fullscreen';
+    }
+  },
+
+  setLock(state) {
+    const el = this.el;
+    if (!el) return;
+    this.locked = Boolean(state);
+    el.classList.toggle('is-screen-locked', this.locked);
+    const unlockBtn = $('#punlock', el);
+    if (unlockBtn) unlockBtn.hidden = !this.locked;
+    if (this.locked) {
+      if (this.sheetOpen) this.closeSheet();
+      el.classList.remove('show-controls');
+      clearTimeout(this.hideTimer);
+      toast('Screen locked');
+    } else {
+      this.showControls();
+      toast('Screen unlocked');
+    }
+  },
+
+  cycleFit() {
+    this.fitMode = (this.fitMode + 1) % 3;
+    this.applyVideoTransform();
+    const names = ['Fit to Screen', 'Fill Screen (Cover)', 'Original Size'];
+    this.brandFlash(names[this.fitMode], 'Aspect Mode');
+  },
+
   bind() {
     const el = this.el;
     const video = this.video;
@@ -1969,8 +2038,23 @@ const Player = {
 
     $('#pback', el).addEventListener('click', () => closePlayerUI());
     $('#pplay', el).addEventListener('click', () => this.togglePlay());
+    $('#pplayCenter', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.togglePlay();
+    });
     $('#prw', el).addEventListener('click', () => this.seekBy(-10));
     $('#pff', el).addEventListener('click', () => this.seekBy(10));
+    $('#prwCenter', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.seekBy(-10);
+    });
+    $('#pffCenter', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.seekBy(10);
+    });
+    $('#plock', el)?.addEventListener('click', () => this.setLock(true));
+    $('#punlock', el)?.addEventListener('click', () => this.setLock(false));
+    $('#pfit', el)?.addEventListener('click', () => this.cycleFit());
     $('#pnext', el)?.addEventListener('click', () => this.playNext());
     $('#psettings', el).addEventListener('click', () => this.settingsSheet());
 
@@ -2002,6 +2086,14 @@ const Player = {
     let lastZone = '';
     let lastAt = 0;
     tap.addEventListener('click', (ev) => {
+      if (this.locked) {
+        const u = $('#punlock', el);
+        if (u) {
+          u.classList.add('is-pulse');
+          setTimeout(() => u.classList.remove('is-pulse'), 450);
+        }
+        return;
+      }
       const rect = tap.getBoundingClientRect();
       const x = ev.clientX - rect.left;
       const zone = x < rect.width * 0.3 ? 'l' : x > rect.width * 0.7 ? 'r' : 'c';
@@ -2039,7 +2131,7 @@ const Player = {
       $('#pplayed', el).style.width = `${ratio * 100}%`;
     };
     bar.addEventListener('pointerdown', (ev) => {
-      if (!video.duration) return;
+      if (!video.duration || this.locked) return;
       dragging = true;
       bar.classList.add('is-drag');
       this.showControls(true);
@@ -2074,19 +2166,41 @@ const Player = {
     $('#pfull', el).addEventListener('click', () => toggleFullscreen(el, stage));
     $('#psheetClose', el).addEventListener('click', () => this.closeSheet());
 
+    /* Sync symbol + landscape orientation on browser fullscreenchange */
+    this.fsHandler = () => {
+      const nativeFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      el.classList.toggle('is-fullscreen', nativeFs);
+      if (!nativeFs) {
+        try {
+          screen.orientation?.unlock?.();
+        } catch {
+          /* noop */
+        }
+      }
+      this.syncFullscreenIcon();
+    };
+    document.addEventListener('fullscreenchange', this.fsHandler);
+    document.addEventListener('webkitfullscreenchange', this.fsHandler);
+
+    const syncPlayIcons = (playing) => {
+      const html = icon(playing ? 'pause' : 'play');
+      const b = $('#pplay', el);
+      const c = $('#pplayCenter', el);
+      if (b) b.innerHTML = html;
+      if (c) c.innerHTML = html;
+    };
+
     /* Single Video Event Pipeline */
     video.addEventListener('playing', () => {
       clearTimeout(this.watchdogTimer);
       this.hideOverlay();
     });
     video.addEventListener('play', () => {
-      const b = $('#pplay', el);
-      if (b) b.innerHTML = icon('pause');
+      syncPlayIcons(true);
       this.showControls();
     });
     video.addEventListener('pause', () => {
-      const b = $('#pplay', el);
-      if (b) b.innerHTML = icon('play');
+      syncPlayIcons(false);
       this.showControls(true);
       this.saveProgress(true);
     });
@@ -2316,14 +2430,49 @@ function toggleFullscreen(el, stage) {
   const doc = document;
   const target = el || stage;
   const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement;
-  if (fsEl) {
-    (doc.exitFullscreen || doc.webkitExitFullscreen)?.call(doc);
+  const active = Boolean(fsEl || target?.classList?.contains('is-fullscreen'));
+
+  if (active) {
+    target?.classList?.remove('is-fullscreen');
+    if (fsEl) {
+      (doc.exitFullscreen || doc.webkitExitFullscreen)?.call(doc)?.catch?.(() => {});
+    }
+    try {
+      screen.orientation?.unlock?.();
+    } catch {
+      /* noop */
+    }
+    Player.syncFullscreenIcon();
     return;
   }
-  const req = target.requestFullscreen || target.webkitRequestFullscreen;
+
+  target?.classList?.add('is-fullscreen');
+  Player.syncFullscreenIcon();
+
+  const req = target?.requestFullscreen || target?.webkitRequestFullscreen;
   if (req) {
-    req.call(target).catch(() => {});
+    try {
+      const p = req.call(target, { navigationUI: 'hide' });
+      if (p && p.catch) p.catch(() => req.call(target)?.catch?.(() => {}));
+    } catch {
+      try {
+        req.call(target);
+      } catch {
+        /* fallback CSS fullscreen already active */
+      }
+    }
   }
+
+  /* Auto-rotate phone screen to landscape when entering fullscreen */
+  try {
+    const lockP = screen.orientation?.lock?.('landscape');
+    if (lockP && lockP.catch) {
+      lockP.catch(() => screen.orientation?.lock?.('landscape-primary')?.catch?.(() => {}));
+    }
+  } catch {
+    /* noop */
+  }
+
   if (NATIVE && window.VivekNative && window.VivekNative.immersive) {
     try {
       window.VivekNative.immersive();
