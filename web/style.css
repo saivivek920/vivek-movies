@@ -1514,13 +1514,24 @@ h1, h2, h3, h4, p { margin: 0; }
   border-radius: var(--r-xl) var(--r-xl) 0 0;
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
-  transform: translateY(104%);
-  transition: transform 0.24s var(--ease);
+  transform: translateY(calc(100% + 28px));
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 0.24s var(--ease), opacity 0.2s var(--ease), visibility 0s linear 0.24s;
   max-height: 76%;
   overflow-y: auto;
 }
 
-.sheet.is-open { transform: translateY(0); }
+.sheet.is-open {
+  transform: translateY(0);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: transform 0.24s var(--ease), opacity 0.2s var(--ease), visibility 0s linear 0s;
+}
+
+body:has(.player:not(.is-mini)) .tabbar { display: none !important; }
 .sheet__head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .sheet__title { font-size: 15px; font-weight: 800; }
 .sheet__close { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: rgba(255, 255, 255, 0.08); color: var(--txt-2); }
