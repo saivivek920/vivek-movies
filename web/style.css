@@ -1007,6 +1007,26 @@ h1, h2, h3, h4, p { margin: 0; }
 .studio-hero__title { margin-top: 2px; font-size: clamp(23px, 5vw, 36px); font-weight: 800; letter-spacing: -0.025em; }
 .studio-hero__sub { margin-top: 3px; font-size: 12px; color: var(--txt-2); }
 
+/* Distinct OTT Visual Identities */
+.page--studio .section__title svg,
+.page--studio .chipbtn.is-active { color: var(--studio, var(--accent-hi)); }
+.page--studio .hero__eyebrow i { background: var(--studio, var(--accent-hi)); }
+.page--studio .hero__dot.is-active { background: var(--studio, var(--accent-hi)); }
+.page--studio .btn--primary { background: linear-gradient(125deg, var(--studio, #e50914), var(--studio-2, #b20710)); box-shadow: 0 8px 26px color-mix(in srgb, var(--studio, #e50914) 38%, transparent); }
+
+.theme--netflix .studio-hero__badge { background: #140507; border-color: rgba(229, 9, 20, 0.7); box-shadow: 0 8px 24px rgba(229, 9, 20, 0.25); }
+.theme--netflix .card--rank .card__rank { color: #fff; text-shadow: -2px 0 0 #e50914, 0 8px 24px rgba(0, 0, 0, 0.9); }
+
+.theme--prime .studio-hero::before { background: radial-gradient(85% 110% at 15% 0%, rgba(0, 168, 225, 0.34), transparent 65%), radial-gradient(70% 100% at 95% 20%, rgba(15, 23, 42, 0.65), transparent 70%); }
+.theme--prime .studio-hero__badge { border-radius: 999px; background: rgba(0, 32, 56, 0.88); }
+
+.theme--jiohotstar .studio-hero::before { background: radial-gradient(85% 115% at 10% 0%, rgba(37, 99, 235, 0.36), transparent 65%), radial-gradient(75% 100% at 90% 10%, rgba(124, 58, 237, 0.32), transparent 68%); }
+
+.theme--appletv .studio-hero__badge { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.28); color: #f8fafc; font-weight: 700; }
+.theme--appletv .btn--primary { color: #05060a; }
+
+.theme--crunchyroll .studio-hero__badge { background: rgba(34, 15, 4, 0.9); border-color: rgba(255, 109, 0, 0.68); box-shadow: 0 8px 24px rgba(255, 109, 0, 0.25); }
+
 .studio-switcher {
   display: flex;
   gap: 7px;

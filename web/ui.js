@@ -591,46 +591,133 @@ async function viewHubs(sig) {
   };
 }
 
+const STUDIO_RAILS = {
+  netflix: [
+    { title: 'Action & Adrenaline', kind: 'movie', params: { with_genres: '28' }, icon: 'flame', wide: true },
+    { title: 'Romance & Love Stories', kind: 'movie', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Edge-of-Seat Thrillers', kind: 'movie', params: { with_genres: '53' }, icon: 'trend' },
+    { title: 'Comedy Nights', kind: 'movie', params: { with_genres: '35' }, icon: 'film' },
+    { title: 'Crime & Mystery Series', kind: 'tv', params: { with_genres: '80' }, icon: 'tv' },
+    { title: 'Sci-Fi & Supernatural', kind: 'movie', params: { with_genres: '878' }, icon: 'sparkles' },
+    { title: 'Horror & Chills', kind: 'movie', params: { with_genres: '27' }, icon: 'flame' },
+  ],
+  prime: [
+    { title: 'Action Blockbusters', kind: 'movie', params: { with_genres: '28' }, icon: 'flame', wide: true },
+    { title: 'Romance & Feel-Good', kind: 'movie', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Telugu & Hindi Cinema', kind: 'movie', params: { with_original_language: 'te|hi' }, icon: 'film' },
+    { title: 'Suspense & Thrillers', kind: 'movie', params: { with_genres: '53' }, icon: 'trend' },
+    { title: 'Comedy Central', kind: 'movie', params: { with_genres: '35' }, icon: 'film' },
+    { title: 'Acclaimed Drama', kind: 'movie', params: { with_genres: '18' }, icon: 'sparkles' },
+  ],
+  jiohotstar: [
+    { title: 'Action & Masala Hits', kind: 'movie', params: { with_genres: '28' }, icon: 'flame', wide: true },
+    { title: 'Romance & Family Drama', kind: 'movie', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Hotstar Series & Specials', kind: 'tv', params: { sort_by: 'popularity.desc' }, icon: 'tv' },
+    { title: 'Telugu & Tamil Favorites', kind: 'movie', params: { with_original_language: 'te|ta' }, icon: 'film' },
+    { title: 'Thrillers & Crime', kind: 'movie', params: { with_genres: '53' }, icon: 'trend' },
+    { title: 'Comedy Hits', kind: 'movie', params: { with_genres: '35' }, icon: 'film' },
+  ],
+  zee5: [
+    { title: 'Action & Crime', kind: 'movie', params: { with_genres: '28' }, icon: 'flame', wide: true },
+    { title: 'Romantic Hits', kind: 'movie', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Thrillers & Suspense', kind: 'movie', params: { with_genres: '53' }, icon: 'trend' },
+    { title: 'Hindi & Regional Cinema', kind: 'movie', params: { with_original_language: 'hi|te|ta' }, icon: 'film' },
+    { title: 'Comedy & Family', kind: 'movie', params: { with_genres: '35' }, icon: 'film' },
+  ],
+  sonyliv: [
+    { title: 'Action & Adventure', kind: 'movie', params: { with_genres: '28' }, icon: 'flame', wide: true },
+    { title: 'Gritty Thrillers & Mystery', kind: 'movie', params: { with_genres: '53' }, icon: 'trend' },
+    { title: 'Romance & Drama', kind: 'movie', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Comedy & Entertainment', kind: 'movie', params: { with_genres: '35' }, icon: 'film' },
+    { title: 'Binge Series', kind: 'tv', params: { sort_by: 'popularity.desc' }, icon: 'tv' },
+  ],
+  appletv: [
+    { title: 'Sci-Fi & Visionary Worlds', kind: 'tv', params: { with_genres: '10765' }, icon: 'sparkles', wide: true },
+    { title: 'Prestige Drama', kind: 'movie', params: { with_genres: '18' }, icon: 'film' },
+    { title: 'Action & Thrillers', kind: 'movie', params: { with_genres: '28|53' }, icon: 'flame' },
+    { title: 'Romance & Feel-Good', kind: 'movie', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Comedy Originals', kind: 'tv', params: { with_genres: '35' }, icon: 'tv' },
+  ],
+  hbomax: [
+    { title: 'Action & Epics', kind: 'movie', params: { with_genres: '28' }, icon: 'flame', wide: true },
+    { title: 'Romance & Relationships', kind: 'movie', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Crime & Prestige Thrillers', kind: 'tv', params: { with_genres: '80' }, icon: 'tv' },
+    { title: 'Sci-Fi & Fantasy', kind: 'movie', params: { with_genres: '878' }, icon: 'sparkles' },
+    { title: 'Comedy & Late Night', kind: 'movie', params: { with_genres: '35' }, icon: 'film' },
+  ],
+  crunchyroll: [
+    { title: 'Shonen Action & Adventure', kind: 'tv', params: { with_genres: '10759' }, icon: 'flame', wide: true },
+    { title: 'Romance & Slice of Life', kind: 'tv', params: { with_genres: '10749' }, icon: 'sparkles' },
+    { title: 'Isekai & Fantasy Worlds', kind: 'tv', params: { with_genres: '10765' }, icon: 'sparkles' },
+    { title: 'Mystery & Supernatural', kind: 'tv', params: { with_genres: '9648' }, icon: 'trend' },
+    { title: 'Comedy Anime', kind: 'tv', params: { with_genres: '35' }, icon: 'tv' },
+    { title: 'Drama & Emotional Arcs', kind: 'tv', params: { with_genres: '18' }, icon: 'film' },
+  ],
+};
+
+const STUDIO_GENRES = [
+  { id: '', tvId: '', name: 'All Genres' },
+  { id: '28', tvId: '10759', name: 'Action' },
+  { id: '10749', tvId: '10749', name: 'Romance' },
+  { id: '53', tvId: '9648', name: 'Thriller' },
+  { id: '35', tvId: '35', name: 'Comedy' },
+  { id: '18', tvId: '18', name: 'Drama' },
+  { id: '878', tvId: '10765', name: 'Sci-Fi' },
+  { id: '80', tvId: '80', name: 'Crime' },
+  { id: '27', tvId: '9648', name: 'Horror' },
+];
+
 async function viewPlatform(slug, sig) {
   const p = PLATFORMS.find((x) => x.slug === slug) || PLATFORMS[0];
   const isCrunchyroll = p.slug === 'crunchyroll';
   const defaultTab = isCrunchyroll ? 'tv' : 'movie';
+  const baseQuery = {
+    with_watch_providers: p.providers,
+    watch_region: p.region,
+    with_watch_monetization_types: 'flatrate',
+    include_adult: 'false',
+  };
 
-  /* Fetch studio spotlight rails tailored to the selected studio */
-  const [spotMoviesRes, spotSeriesRes, recentRes] = await Promise.all([
-    safe(tmdb('/discover/movie', { with_watch_providers: p.providers, watch_region: p.region, with_watch_monetization_types: 'flatrate', sort_by: 'popularity.desc', page: 1 }, sig)),
-    safe(tmdb('/discover/tv', { with_watch_providers: p.providers, watch_region: p.region, with_watch_monetization_types: 'flatrate', sort_by: 'popularity.desc', page: 1 }, sig)),
-    safe(tmdb(`/discover/${defaultTab}`, { with_watch_providers: p.providers, watch_region: p.region, with_watch_monetization_types: 'flatrate', sort_by: defaultTab === 'tv' ? 'first_air_date.desc' : 'primary_release_date.desc', 'vote_count.gte': 15, page: 1 }, sig)),
+  /* Critical fold: ONLY verified provider titles for this studio */
+  const [spotMoviesRes, spotSeriesRes] = await Promise.all([
+    safe(tmdb('/discover/movie', { ...baseQuery, sort_by: 'popularity.desc', page: 1 }, sig)),
+    safe(tmdb('/discover/tv', { ...baseQuery, sort_by: 'popularity.desc', page: 1 }, sig)),
   ]);
 
   const spotMovies = normList(spotMoviesRes);
   const spotSeries = normList(spotSeriesRes);
-  const spotRecent = normList(recentRes);
   const heroPool = (isCrunchyroll ? spotSeries : [...spotMovies.slice(0, 3), ...spotSeries.slice(0, 2)]).filter((x) => x.backdrop);
-  const myProg = Progress.list().filter((pr) => pr.d > 0 && pr.t > 10 && pr.t / pr.d < 0.97);
 
-  /* Build studio-unique spotlight rails */
+  /* Bespoke top spotlight structure inspired by each OTT platform */
   let spotlightHtml = '';
   if (p.slug === 'netflix') {
     spotlightHtml = `
-      ${myProg.length ? rowHTML('Continue Watching', myProg.slice(0, 10).map((pr) => ({ id: pr.id, type: pr.type, title: pr.title, poster: pr.poster, backdrop: pr.backdrop, year: pr.year, rating: pr.rating })), { wide: true, icon: 'clock' }) : ''}
-      ${rowHTML(`Top 10 on ${p.name}`, spotMovies.slice(0, 10), { ranked: true, icon: 'trend' })}
-      ${rowHTML('Trending Films', spotMovies.slice(0, 16), { wide: true, icon: 'flame' })}
-      ${rowHTML('Binge-Worthy Series', spotSeries.slice(0, 16), { icon: 'tv' })}`;
+      ${rowHTML('Top 10 on Netflix Today', spotMovies.slice(0, 10), { ranked: true, icon: 'trend', badge: 'N' })}
+      ${rowHTML('Popular Netflix Series', spotSeries.slice(0, 16), { wide: true, icon: 'tv', badge: 'SERIES' })}`;
+  } else if (p.slug === 'prime') {
+    spotlightHtml = `
+      ${rowHTML('Top 10 in India on Prime Video', spotMovies.slice(0, 10), { ranked: true, icon: 'trend', badge: 'PRIME' })}
+      ${rowHTML('Amazon Originals & Series', spotSeries.slice(0, 16), { wide: true, icon: 'tv' })}`;
+  } else if (p.slug === 'jiohotstar') {
+    spotlightHtml = `
+      ${rowHTML('Trending on JioHotstar', spotMovies.slice(0, 14), { wide: true, icon: 'flame' })}
+      ${rowHTML('Top 10 Today on Hotstar', spotMovies.slice(0, 10), { ranked: true, icon: 'trend' })}`;
   } else if (p.slug === 'appletv') {
     spotlightHtml = `
-      ${rowHTML('Apple Originals · Featured', spotSeries.slice(0, 14), { wide: true, icon: 'sparkles' })}
-      ${rowHTML('Prestige Cinema', spotMovies.slice(0, 16), { icon: 'film' })}`;
+      ${rowHTML('Apple Originals · Featured Series', spotSeries.slice(0, 14), { wide: true, icon: 'sparkles', badge: 'TV+' })}
+      ${rowHTML('Apple Original Films', spotMovies.slice(0, 16), { icon: 'film', badge: 'TV+' })}`;
+  } else if (p.slug === 'hbomax') {
+    spotlightHtml = `
+      ${rowHTML('Top 10 Series on HBO Max', spotSeries.slice(0, 10), { ranked: true, icon: 'trend', badge: 'MAX' })}
+      ${rowHTML('Featured Max Cinema', spotMovies.slice(0, 14), { wide: true, icon: 'film' })}`;
   } else if (p.slug === 'crunchyroll') {
     spotlightHtml = `
-      ${rowHTML('Top Simulcasts & Anime Series', spotSeries.slice(0, 10), { ranked: true, icon: 'sparkles' })}
-      ${rowHTML('Anime Feature Films', spotMovies.slice(0, 16), { wide: true, icon: 'film' })}
-      ${rowHTML('Recently Aired Anime', spotRecent.slice(0, 16), { icon: 'flame' })}`;
+      ${rowHTML('Top 10 Anime on Crunchyroll', spotSeries.slice(0, 10), { ranked: true, icon: 'sparkles', badge: 'ANIME' })}
+      ${rowHTML('Anime Feature Films', spotMovies.slice(0, 16), { wide: true, icon: 'film' })}`;
   } else {
     spotlightHtml = `
-      ${rowHTML(`Trending on ${p.name}`, (spotMovies.length >= 6 ? spotMovies : spotSeries).slice(0, 12), { wide: true, icon: 'flame' })}
-      ${rowHTML('Latest Releases', spotRecent.slice(0, 16), { icon: 'sparkles' })}
-      ${rowHTML('Series & Specials', spotSeries.slice(0, 16), { icon: 'tv' })}`;
+      ${rowHTML(`Top 10 on ${p.name}`, (spotMovies.length >= 6 ? spotMovies : spotSeries).slice(0, 10), { ranked: true, icon: 'trend' })}
+      ${rowHTML(`Popular Series on ${p.name}`, spotSeries.slice(0, 16), { wide: true, icon: 'tv' })}`;
   }
 
   const studioSwitcher = `
@@ -645,6 +732,11 @@ async function viewPlatform(slug, sig) {
         ${p.langs.map((l, idx) => `<button type="button" class="sortchip ${idx === 0 ? 'is-on' : ''}" data-lang="${l.code}">${esc(l.name)}</button>`).join('')}
       </div>`
     : '';
+
+  const genreChips = `
+    <div class="studio-sorts" id="studioGenres" aria-label="Filter ${esc(p.name)} by genre">
+      ${STUDIO_GENRES.map((g, idx) => `<button type="button" class="sortchip ${idx === 0 ? 'is-on' : ''}" data-sgenre="${idx}">${esc(g.name)}</button>`).join('')}
+    </div>`;
 
   const SORTS = [
     { id: 'popularity', label: 'Popular' },
@@ -661,7 +753,7 @@ async function viewPlatform(slug, sig) {
             <div>
               <span class="studio-hero__eyebrow">${esc(p.eyebrow)}</span>
               <h1 class="studio-hero__title">${esc(p.name)}</h1>
-              <p class="studio-hero__sub" id="studioCount">Verified ${esc(p.region)} availability · Loading full catalogue...</p>
+              <p class="studio-hero__sub" id="studioCount">Verified ${esc(p.region)} catalogue · Strictly ${esc(p.name)} titles</p>
             </div>
           </div>
           <a class="btn btn--glass btn--sm" href="#/hubs">All Studios</a>
@@ -672,7 +764,14 @@ async function viewPlatform(slug, sig) {
 
       ${heroPool.length ? `<div style="margin-inline:calc(-1 * var(--gutter));margin-bottom:8px">${heroHTML(heroPool, `${p.name} Spotlight`)}</div>` : ''}
 
-      <div style="margin-inline:calc(-1 * var(--gutter))">${spotlightHtml}</div>
+      <div style="margin-inline:calc(-1 * var(--gutter))">
+        ${spotlightHtml}
+        <div id="studioGenreRows">${skeletonRows(2)}</div>
+      </div>
+
+      <div class="section__head" style="padding:26px 0 8px">
+        <h2 class="section__title">${icon('grid')}Browse All on ${esc(p.name)}</h2>
+      </div>
 
       <div class="studio-toolbar" id="studioToolbar">
         <div class="studio-controls-row">
@@ -683,8 +782,9 @@ async function viewPlatform(slug, sig) {
           <div class="studio-sorts" id="studioSorts">
             ${SORTS.map((s) => `<button type="button" class="sortchip ${s.id === 'popularity' ? 'is-on' : ''}" data-sort="${s.id}">${s.label}</button>`).join('')}
           </div>
-          <input type="search" id="studioSearch" class="studio-search" placeholder="Filter titles in ${esc(p.name)}..." aria-label="Filter within ${esc(p.name)}" />
+          <input type="search" id="studioSearch" class="studio-search" placeholder="Search within ${esc(p.name)}..." aria-label="Filter within ${esc(p.name)}" />
         </div>
+        ${genreChips}
         ${langChips}
       </div>
 
@@ -695,7 +795,7 @@ async function viewPlatform(slug, sig) {
       </div>
     </div>`;
 
-  const state = { tab: defaultTab, sort: 'popularity', lang: '', filterText: '', page: 0, total: 0, pages: 1, items: [], loading: false };
+  const state = { tab: defaultTab, sort: 'popularity', lang: '', genreIdx: 0, filterText: '', page: 0, total: 0, pages: 1, items: [], loading: false };
   const MAX_PAGES = 25;
   let ctrl = new AbortController();
   let cleanupHero = null;
@@ -707,6 +807,28 @@ async function viewPlatform(slug, sig) {
       cleanupHero = bindHero(root, `${p.name} Spotlight`);
       bindRows(root);
       hydrateImages(root);
+
+      /* Stream studio-exclusive genre shelves (Action, Romance, Thriller, Comedy, Drama, etc.) */
+      const genreWrap = $('#studioGenreRows', root);
+      const railDefs = STUDIO_RAILS[p.slug] || STUDIO_RAILS.netflix;
+      if (genreWrap) {
+        Promise.all(
+          railDefs.map((def) =>
+            safe(tmdb(`/discover/${def.kind}`, { ...baseQuery, sort_by: 'popularity.desc', page: 1, ...def.params }, sig)).then((data) => ({
+              def,
+              items: normList(data).slice(0, 14),
+            })),
+          ),
+        ).then((rails) => {
+          if (sig.aborted || !document.body.contains(genreWrap)) return;
+          genreWrap.innerHTML = rails
+            .filter((r) => r.items.length > 0)
+            .map((r) => rowHTML(r.def.title, r.items, { icon: r.def.icon, wide: Boolean(r.def.wide) }))
+            .join('');
+          bindRows(genreWrap);
+          hydrateImages(genreWrap);
+        });
+      }
 
       const grid = $('#studioGrid', root);
       const hint = $('#studioHint', root);
@@ -722,23 +844,23 @@ async function viewPlatform(slug, sig) {
       };
 
       const fetchPage = async (page) => {
+        const gObj = STUDIO_GENRES[state.genreIdx] || STUDIO_GENRES[0];
+        const gCode = state.tab === 'tv' ? gObj.tvId : gObj.id;
         const params = {
-          with_watch_providers: p.providers,
-          watch_region: p.region,
-          with_watch_monetization_types: 'flatrate',
+          ...baseQuery,
           sort_by: sortParam(),
           page,
-          include_adult: 'false',
         };
         if (state.sort === 'rating') params['vote_count.gte'] = 100;
         if (state.lang) params.with_original_language = state.lang;
+        if (gCode) params.with_genres = gCode;
         return (await tmdb(`/discover/${state.tab}`, params, ctrl.signal)) || {};
       };
 
       const renderFiltered = () => {
         const q = state.filterText.trim().toLowerCase();
         const visible = q ? state.items.filter((it) => it.title.toLowerCase().includes(q)) : state.items;
-        grid.innerHTML = visible.length ? visible.map((it) => posterCard(it)).join('') : emptyHTML('No loaded matches', 'Clear the text filter or load more pages.', '', 'search');
+        grid.innerHTML = visible.length ? visible.map((it) => posterCard(it)).join('') : emptyHTML('No loaded matches', 'Try clearing filters or loading more pages.', '', 'search');
         hydrateImages(grid);
         if (countEl) {
           const noun = state.tab === 'tv' ? 'series' : 'movies';
@@ -813,6 +935,16 @@ async function viewPlatform(slug, sig) {
           if (btn.dataset.sort === state.sort) return;
           state.sort = btn.dataset.sort;
           $$('#studioSorts .sortchip', root).forEach((b) => b.classList.toggle('is-on', b === btn));
+          reset();
+        }),
+      );
+
+      $$('#studioGenres .sortchip', root).forEach((btn) =>
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.sgenre || 0);
+          if (idx === state.genreIdx) return;
+          state.genreIdx = idx;
+          $$('#studioGenres .sortchip', root).forEach((b) => b.classList.toggle('is-on', b === btn));
           reset();
         }),
       );
