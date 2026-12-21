@@ -636,8 +636,6 @@ h1, h2, h3, h4, p { margin: 0; }
 
 .section {
   margin-top: 24px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 270px;
 }
 
 .section:first-child { margin-top: 12px; }
@@ -742,11 +740,7 @@ h1, h2, h3, h4, p { margin: 0; }
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0;
-  transition: opacity 0.25s ease;
 }
-
-.card__frame img.is-loaded { opacity: 1; }
 
 .card__fallback {
   position: absolute;

@@ -399,27 +399,47 @@ function cacheSetBounded(map, key, val, max = CFG.MAX_CACHE) {
   }
 }
 
-function tmdbUrlFor(path, params = {}) {
+const RENDER_HOST = 'https://vivek-movies.onrender.com';
+
+function tmdbUrlsFor(path, params = {}) {
   const search = new URLSearchParams({ language: CFG.LANG });
-  if (!USE_LOCAL_TMDB_PROXY) search.set('api_key', CFG.KEY);
   Object.keys(params || {})
     .sort()
     .forEach((k) => {
       const v = params[k];
       if (v !== undefined && v !== null && v !== '') search.set(k, String(v));
     });
-  return `${CFG.API}${path}?${search.toString()}`;
+  if (USE_LOCAL_TMDB_PROXY) {
+    return [`/api/tmdb${path}?${search.toString()}`];
+  }
+  const directQs = new URLSearchParams(search);
+  directQs.set('api_key', CFG.KEY);
+  const directUrl = `https://api.themoviedb.org/3${path}?${directQs.toString()}`;
+  const renderUrl = `${RENDER_HOST}/api/tmdb${path}?${search.toString()}`;
+  /* In native APK (and static hosts), race Render cached proxy with direct TMDB so ISP blocks never hang */
+  return typeof window !== 'undefined' && window.VIVEK_NATIVE ? [renderUrl, directUrl] : [directUrl, renderUrl];
+}
+
+function tmdbCacheKey(path, params = {}) {
+  const search = new URLSearchParams({ language: CFG.LANG });
+  Object.keys(params || {})
+    .sort()
+    .forEach((k) => {
+      const v = params[k];
+      if (v !== undefined && v !== null && v !== '') search.set(k, String(v));
+    });
+  return `${path}?${search.toString()}`;
 }
 
 function peekTmdb(path, params = {}) {
-  const url = tmdbUrlFor(path, params);
-  if (tmdbResolved.has(url)) return tmdbResolved.get(url);
+  const key = tmdbCacheKey(path, params);
+  if (tmdbResolved.has(key)) return tmdbResolved.get(key);
   try {
-    const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('vc.t:' + url) : null;
+    const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('vc.t:' + key) : null;
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.ts && Date.now() - parsed.ts < 15 * 60 * 1000) {
-        cacheSetBounded(tmdbResolved, url, parsed.data);
+        cacheSetBounded(tmdbResolved, key, parsed.data);
         return parsed.data;
       }
     }
@@ -429,44 +449,74 @@ function peekTmdb(path, params = {}) {
   return null;
 }
 
+async function fetchJsonTimed(url, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function raceCallerSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 async function tmdb(path, params = {}, signal = null) {
-  const url = tmdbUrlFor(path, params);
+  const key = tmdbCacheKey(path, params);
   const fast = peekTmdb(path, params);
   if (fast) return fast;
-  if (tmdbCache.has(url)) {
-    return tmdbCache.get(url);
-  }
-  const run = (async () => {
-    let lastError = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      try {
-        const res = await fetch(url, {
-          headers: { Accept: 'application/json' },
-          signal: signal || undefined,
-        });
-        if (!res.ok) throw new Error(`TMDB ${res.status}`);
-        const data = await res.json();
-        cacheSetBounded(tmdbResolved, url, data);
+
+  let shared = tmdbCache.get(key);
+  if (!shared) {
+    const urls = tmdbUrlsFor(path, params);
+    shared = (async () => {
+      let data = null;
+      if (urls.length > 1 && typeof Promise.any === 'function') {
         try {
-          if (typeof sessionStorage !== 'undefined' && path.startsWith('/trending')) {
-            sessionStorage.setItem('vc.t:' + url, JSON.stringify({ ts: Date.now(), data }));
-          }
+          data = await Promise.any(urls.map((u) => fetchJsonTimed(u, 9000)));
         } catch {
-          /* ignore */
+          data = await fetchJsonTimed(urls[0], 10000);
         }
-        return data;
-      } catch (err) {
-        if (err && err.name === 'AbortError') throw err;
-        lastError = err;
-        await new Promise((r) => setTimeout(r, 250));
+      } else {
+        try {
+          data = await fetchJsonTimed(urls[0], 8000);
+        } catch {
+          data = await fetchJsonTimed(urls[0], 8000);
+        }
       }
-    }
-    throw lastError || new Error('TMDB failed');
-  })();
-  cacheSetBounded(tmdbCache, url, run);
-  run.catch(() => tmdbCache.delete(url));
-  return run;
+      cacheSetBounded(tmdbResolved, key, data);
+      try {
+        if (typeof sessionStorage !== 'undefined' && path.startsWith('/trending')) {
+          sessionStorage.setItem('vc.t:' + key, JSON.stringify({ ts: Date.now(), data }));
+        }
+      } catch {
+        /* ignore */
+      }
+      return data;
+    })();
+    cacheSetBounded(tmdbCache, key, shared);
+    shared.catch(() => tmdbCache.delete(key));
+  }
+  return raceCallerSignal(shared, signal);
 }
 
 const GENRE_NAMES = {

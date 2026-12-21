@@ -191,7 +191,17 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  /* Download routes for VIVEK-CINEMA.apk & ZIPs on Render and Localhost */
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+      'access-control-allow-headers': '*',
+    });
+    res.end();
+    return;
+  }
+
+  /* Downloadable APK & ZIPs */
   const dlName = url.pathname.replace(/^\/(__download\/)?/, '');
   if (['VIVEK-CINEMA.apk', 'vivek-cinema-app.zip', 'vivek-cinema-web.zip'].includes(dlName)) {
     const filePath = resolveDownloadFile(dlName);
@@ -208,11 +218,36 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  /* Server-cached TMDB proxy (/api/tmdb/*) */
+  /* Optional fallback TMDB Image proxy (/img/w342/abc.jpg) for ISP-blocked networks */
+  if (url.pathname.startsWith('/img/')) {
+    const imgPath = url.pathname.slice('/img'.length);
+    if (!/^\/(w185|w300|w342|w500|w780|w1280|original)\/[a-zA-Z0-9._-]+$/.test(imgPath)) {
+      res.writeHead(400);
+      res.end('bad image path');
+      return;
+    }
+    try {
+      const r = await apiCache.getOrLoad(`img:${imgPath}`, 6 * 3600 * 1000, () =>
+        fetchUpstream(`https://image.tmdb.org/t/p${imgPath}`, 12000, 'image/*'),
+      );
+      res.writeHead(r.status, {
+        'content-type': r.ct || 'image/jpeg',
+        'access-control-allow-origin': '*',
+        'cache-control': 'public, max-age=604800',
+      });
+      res.end(r.body);
+    } catch {
+      res.writeHead(502);
+      res.end();
+    }
+    return;
+  }
+
+  /* Server-cached TMDB proxy (/api/tmdb/*) with CORS for APK WebView */
   if (url.pathname.startsWith('/api/tmdb/')) {
     const tmdbPath = url.pathname.slice('/api/tmdb'.length);
     if (!/^\/[a-zA-Z0-9/_-]+$/.test(tmdbPath) || tmdbPath.includes('..')) {
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
       res.end('{"error":"invalid_path"}');
       return;
     }
@@ -228,11 +263,12 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(r.status, {
         'content-type': 'application/json; charset=utf-8',
         'content-encoding': 'gzip',
+        'access-control-allow-origin': '*',
         'cache-control': 'public, max-age=180',
       });
       res.end(gz);
     } catch {
-      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
       res.end('{"error":"tmdb_upstream"}');
     }
     return;

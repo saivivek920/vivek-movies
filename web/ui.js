@@ -1473,11 +1473,14 @@ const Player = {
       }
       this.hls = null;
     }
-    if (this.video) {
+    this.current = null;
+    const vid = this.video;
+    this.video = null;
+    if (vid) {
       try {
-        this.video.pause();
-        this.video.removeAttribute('src');
-        this.video.load();
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
       } catch {
         /* noop */
       }
@@ -1492,8 +1495,6 @@ const Player = {
     this.subNodes = [];
     if (this.el) this.el.remove();
     this.el = null;
-    this.video = null;
-    this.current = null;
     this.sheetOpen = false;
     document.body.classList.remove('is-locked');
   },
@@ -2434,7 +2435,7 @@ function bindClicks(root) {
       const [type, id] = playBtn.dataset.play.split('/');
       const season = Number(playBtn.dataset.season || 1);
       const episode = Number(playBtn.dataset.episode || 1);
-      startPlayback(type, Number(id), season, episode);
+      startPlayback(type, Number(id), season, episode, '', playBtn);
       return;
     }
 
@@ -2493,29 +2494,49 @@ function bindClicks(root) {
   };
 }
 
-async function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = '') {
-  let meta = { title: 'Loading...', originalTitle: '', poster: '', backdrop: '', year: '', rating: 0 };
-  try {
-    const d = await tmdb(`/${type}/${id}`);
-    meta = {
-      title: d.title || d.name || 'Untitled',
-      originalTitle: d.original_title || d.original_name || '',
-      poster: d.poster_path || '',
-      backdrop: d.backdrop_path || '',
-      year: (d.release_date || d.first_air_date || '').slice(0, 4),
-      rating: d.vote_average ? Math.round(d.vote_average * 10) / 10 : 0,
-    };
-  } catch {
-    /* keep placeholder metadata while streams resolve */
-  }
-  openPlayer({
+function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = '', triggerEl = null) {
+  const cachedDetail = peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations' }) || peekTmdb(`/${type}/${id}`, {});
+  const domCard = triggerEl?.closest?.('.card');
+  const domTitle =
+    cachedDetail?.title ||
+    cachedDetail?.name ||
+    domCard?.querySelector('.card__title, .card__overlay h3')?.textContent ||
+    triggerEl?.closest?.('.hero')?.querySelector('.hero__title')?.textContent ||
+    document.querySelector('.detail__title')?.textContent ||
+    'Loading...';
+
+  const ctx = {
     type,
     id,
     season,
     episode,
     preferredAudioKey,
-    ...meta,
-  });
+    title: domTitle,
+    originalTitle: cachedDetail?.original_title || cachedDetail?.original_name || '',
+    poster: cachedDetail?.poster_path || '',
+    backdrop: cachedDetail?.backdrop_path || '',
+    year: (cachedDetail?.release_date || cachedDetail?.first_air_date || '').slice(0, 4),
+    rating: cachedDetail?.vote_average ? Math.round(cachedDetail.vote_average * 10) / 10 : 0,
+  };
+
+  /* Open Player IMMEDIATELY on tap (0ms perceived latency) */
+  openPlayer(ctx);
+
+  /* Enrich title/backdrop in background without delaying playback */
+  if (!cachedDetail) {
+    tmdb(`/${type}/${id}`)
+      .then((d) => {
+        if (!d || !Player.el || !Player.ctx || Player.ctx.id !== id) return;
+        Player.ctx.title = d.title || d.name || Player.ctx.title;
+        Player.ctx.originalTitle = d.original_title || d.original_name || '';
+        Player.ctx.poster = d.poster_path || '';
+        Player.ctx.backdrop = d.backdrop_path || '';
+        Player.ctx.year = (d.release_date || d.first_air_date || '').slice(0, 4);
+        const titleEl = $('.pc__title b', Player.el);
+        if (titleEl) titleEl.textContent = Player.ctx.title;
+      })
+      .catch(() => {});
+  }
 }
 
 /* 13. Header, Profile Modal & Boot ----------------------------------------- */
@@ -2637,6 +2658,13 @@ function boot() {
       (ev) => {
         const imgNode = ev.target;
         if (!imgNode || imgNode.tagName !== 'IMG') return;
+        const rawSrc = imgNode.getAttribute('src') || '';
+        if (!imgNode.dataset.fbTried && rawSrc.startsWith('https://image.tmdb.org/t/p/')) {
+          imgNode.dataset.fbTried = '1';
+          const rel = rawSrc.slice('https://image.tmdb.org/t/p'.length);
+          imgNode.src = (USE_LOCAL_TMDB_PROXY ? '' : RENDER_HOST) + '/img' + rel;
+          return;
+        }
         imgNode.style.opacity = '0';
         const frame = imgNode.closest('.card__frame');
         if (frame && !frame.querySelector('.card__fallback')) {
