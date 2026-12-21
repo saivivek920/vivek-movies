@@ -1239,6 +1239,27 @@ async function viewTitle(type, id, sig) {
         tr.addEventListener('click', () => {
           window.open(`https://www.youtube.com/watch?v=${tr.dataset.trailer}`, '_blank', 'noopener');
         });
+      } else if (origLangCode && !VIDEO_LANG_QUERY.split(',').includes(origLangCode)) {
+        tmdb(`/${type}/${id}/videos`, { include_video_language: `${origLangCode},en,null` }, detailCtrl.signal)
+          .then((vr) => {
+            if (detailCtrl.signal.aborted) return;
+            const fbTrailer = pickBestTrailer(vr?.results, data);
+            if (!fbTrailer) return;
+            const actionsEl = $('.detail__actions', root);
+            if (!actionsEl || $('[data-trailer]', actionsEl)) return;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn btn--glass';
+            btn.dataset.trailer = fbTrailer.key;
+            btn.innerHTML = `${icon('film')} Trailer`;
+            btn.addEventListener('click', () => {
+              window.open(`https://www.youtube.com/watch?v=${fbTrailer.key}`, '_blank', 'noopener');
+            });
+            const shareBtn = $('[data-share]', actionsEl);
+            if (shareBtn) actionsEl.insertBefore(btn, shareBtn);
+            else actionsEl.appendChild(btn);
+          })
+          .catch(() => {});
       }
     },
     unmount() {

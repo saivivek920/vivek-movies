@@ -977,7 +977,7 @@ async function subtitleUrl(trackUrl) {
   return '';
 }
 
-const VIDEO_LANG_QUERY = 'te,hi,ta,ml,kn,bn,mr,pa,gu,ja,ko,en,es,fr,de,zh,pt,it,null';
+const VIDEO_LANG_QUERY = 'en,te,hi,ta,ml,kn,ja,ko,null';
 
 function pickBestTrailer(videos, data = {}) {
   const list = (videos || []).filter(
