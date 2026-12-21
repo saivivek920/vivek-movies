@@ -1932,13 +1932,13 @@ const Player = {
 
     /* Auto-select genuine 4K (2160p) where available, and 1080p by default for all other titles */
     const scoreStream = (s) => {
-      const h = s.height || 0;
-      const is4k = h >= 2160 || /(^|\b)(4k|uhd|2160p?)(\b|$)/i.test(String(s.quality || ''));
-      let sc = s.isMirror ? -80 : 0;
-      if (is4k) sc += 400;
-      else if (h >= 1080) sc += 320;
-      else if (h >= 720) sc += 240;
-      else if (h >= 480) sc += 160;
+      const h = Number(s.height) || 0;
+      const is4k = h >= 2000 || /(^|\b)(4k|uhd|2160p?)(\b|$)/i.test(String(s.quality || ''));
+      let sc = s.isMirror ? -500 : 0;
+      if (is4k) sc += 4000;
+      else if (h >= 1080) sc += 3000;
+      else if (h >= 720) sc += 2000;
+      else if (h >= 480) sc += 1000;
       else sc += h;
       if (s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url || '')) sc += 15;
       return sc;
