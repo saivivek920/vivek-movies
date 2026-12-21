@@ -97,7 +97,7 @@ function posterCard(item, opts = {}) {
     <article class="card ${opts.rank ? 'card--rank' : ''}" data-go="${esc(item.type)}/${item.id}" tabindex="0" role="button" aria-label="${esc(item.title)}">
       ${rank}
       <div class="card__frame">
-        ${poster ? `<img src="${poster}" alt="${esc(item.title)}" loading="lazy" decoding="async" />` : `<div class="card__fallback">${esc(item.title)}</div>`}
+        ${poster ? `<img src="${poster}" alt="${esc(item.title)}" loading="lazy" decoding="async" referrerpolicy="origin" />` : `<div class="card__fallback">${esc(item.title)}</div>`}
         <div class="card__badges">${badge}</div>
         <button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" aria-label="Play ${esc(item.title)}">${icon('play')}</button>
         ${pct ? `<div class="card__progress"><i style="width:${pct}%"></i></div>` : ''}
@@ -124,7 +124,7 @@ function wideCard(item, opts = {}) {
   return `
     <article class="card card--wide ${pct ? 'card--cw' : ''}" data-go="${esc(item.type)}/${item.id}" tabindex="0" role="button" aria-label="${esc(item.title)}">
       <div class="card__frame">
-        ${poster ? `<img src="${poster}" alt="${esc(item.title)}" loading="lazy" decoding="async" />` : `<div class="card__fallback">${esc(item.title)}</div>`}
+        ${poster ? `<img src="${poster}" alt="${esc(item.title)}" loading="lazy" decoding="async" referrerpolicy="origin" />` : `<div class="card__fallback">${esc(item.title)}</div>`}
         <div class="card__badges">${badge}</div>
         <button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" ${prog?.season ? `data-season="${prog.season}"` : ''} ${prog?.episode ? `data-episode="${prog.episode}"` : ''} aria-label="Play ${esc(item.title)}">${icon('play')}</button>
         <div class="card__overlay">
@@ -235,7 +235,7 @@ function heroHTML(items, eyebrowOverride) {
   return `
   <section class="hero" id="hero">
     <div class="hero__media">
-      <img id="heroSlideImg" src="${heroBackdropUrl(slides[0].backdrop)}" alt="${esc(slides[0].title)}" class="is-active is-loaded" decoding="async" />
+      <img id="heroSlideImg" src="${heroBackdropUrl(slides[0].backdrop)}" alt="${esc(slides[0].title)}" class="is-active is-loaded" decoding="async" referrerpolicy="origin" />
     </div>
     <div class="hero__scrim"></div>
     <div class="hero__inner">
@@ -1054,10 +1054,10 @@ async function viewTitle(type, id, sig) {
 
   const html = `
     <div class="detail">
-      <div class="detail__bg">${data.backdrop_path ? `<img src="${img(data.backdrop_path, 'w1280')}" alt="" />` : ''}</div>
+      <div class="detail__bg">${data.backdrop_path ? `<img src="${img(data.backdrop_path, 'w1280')}" alt="" referrerpolicy="origin" />` : ''}</div>
       <div class="detail__inner">
         <div class="detail__top">
-          <div class="detail__poster">${data.poster_path ? `<img src="${img(data.poster_path, 'w342')}" alt="${esc(title)}" />` : ''}</div>
+          <div class="detail__poster">${data.poster_path ? `<img src="${img(data.poster_path, 'w342')}" alt="${esc(title)}" referrerpolicy="origin" />` : ''}</div>
           <div class="detail__headline">
             <h1 class="detail__title">${esc(title)}</h1>
             ${data.tagline ? `<p class="detail__tagline">${esc(data.tagline)}</p>` : ''}
@@ -1120,7 +1120,7 @@ async function viewTitle(type, id, sig) {
               <div class="cast">${cast
                 .map(
                   (c) => `<div class="cast__item">
-                    <div class="cast__pic">${c.profile_path ? `<img src="${img(c.profile_path, 'w185')}" alt="${esc(c.name)}" loading="lazy" />` : ''}</div>
+                    <div class="cast__pic">${c.profile_path ? `<img src="${img(c.profile_path, 'w185')}" alt="${esc(c.name)}" loading="lazy" referrerpolicy="origin" />` : ''}</div>
                     <div class="cast__name">${esc(c.name)}</div>
                     <div class="cast__role">${esc((c.character || '').split('/')[0])}</div>
                   </div>`,
@@ -1334,7 +1334,7 @@ function mountSeasons(root, data, sig) {
             const pct = prog && prog.d ? Math.min(100, (prog.t / prog.d) * 100) : 0;
             return `<button type="button" class="ep" data-play="tv/${data.id}" data-season="${n}" data-episode="${e.episode_number}">
               <span class="ep__thumb">
-                ${e.still_path ? `<img src="${img(e.still_path, 'w300')}" alt="" loading="lazy" />` : ''}
+                ${e.still_path ? `<img src="${img(e.still_path, 'w300')}" alt="" loading="lazy" referrerpolicy="origin" />` : ''}
                 ${pct ? `<span class="card__progress" style="position:absolute;left:0;right:0;bottom:0"><i style="width:${pct}%"></i></span>` : ''}
               </span>
               <span class="ep__body">
@@ -1639,7 +1639,7 @@ const Player = {
     root.id = 'playerRoot';
     root.innerHTML = `
       <div class="player__stage" id="pstage">
-        <video id="pvideo" playsinline webkit-playsinline preload="auto" x5-playsinline></video>
+        <video id="pvideo" playsinline webkit-playsinline preload="auto" x5-playsinline referrerpolicy="no-referrer"></video>
         <div class="pbuf-spin" aria-hidden="true"><div class="spinner"></div></div>
         <div class="player__tap" id="ptap">
           <div class="player__tapzone player__tapzone--l" id="pzl">${icon('rw10')}<span>-10s</span></div>
@@ -2177,7 +2177,7 @@ const Player = {
       <p>${esc(message)}</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:6px">
         <button type="button" class="btn btn--primary btn--sm" id="pretry">${icon('refresh')} Retry</button>
-        ${url ? `<a class="btn btn--glass btn--sm" href="${esc(url)}" target="_blank" rel="noopener">${icon('download')} Direct Link</a>` : ''}
+        ${url ? `<a class="btn btn--glass btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon('download')} Direct Link</a>` : ''}
         <button type="button" class="btn btn--glass btn--sm" id="pexit">Back</button>
       </div>
     </div>`;
@@ -2947,7 +2947,7 @@ const Player = {
     box.className = 'upnext';
     box.id = 'pupnext';
     box.innerHTML = `
-      ${ctx.backdrop ? `<img src="${img(ctx.backdrop, 'w300')}" alt="" />` : ''}
+      ${ctx.backdrop ? `<img src="${img(ctx.backdrop, 'w300')}" alt="" referrerpolicy="origin" />` : ''}
       <div class="upnext__body">
         <span class="upnext__label">Up Next</span>
         <span class="upnext__name">Episode ${(ctx.episode || 1) + 1}</span>
@@ -3417,6 +3417,7 @@ function boot() {
         if (!imgNode.dataset.fbTried && rawSrc.startsWith('https://image.tmdb.org/t/p/')) {
           imgNode.dataset.fbTried = '1';
           const rel = rawSrc.slice('https://image.tmdb.org/t/p'.length);
+          imgNode.referrerPolicy = 'origin';
           imgNode.src = SERVER_ORIGIN + '/img' + rel;
           return;
         }

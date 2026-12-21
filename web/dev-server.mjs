@@ -437,7 +437,7 @@ const server = http.createServer(async (req, res) => {
 
   /* Server-cached TMDB proxy (/api/tmdb/*) */
   if (url.pathname.startsWith('/api/tmdb/')) {
-    if (!requireApiGuard(req, res, 'tmdb', 180)) return;
+    if (!requireApiGuard(req, res, 'tmdb', 360)) return;
     const tmdbPath = url.pathname.slice('/api/tmdb'.length);
     if (!/^\/[a-zA-Z0-9/_-]+$/.test(tmdbPath) || tmdbPath.includes('..')) {
       sendJsonError(req, res, 400, 'invalid_path');
@@ -471,7 +471,7 @@ const server = http.createServer(async (req, res) => {
 
   /* Batch verified OTT provider lookup (/api/providers?ids=movie:123,tv:456) */
   if (url.pathname === '/api/providers') {
-    if (!requireApiGuard(req, res, 'providers', 120)) return;
+    if (!requireApiGuard(req, res, 'providers', 240)) return;
     const rawIds = String(url.searchParams.get('ids') || '')
       .split(',')
       .map((s) => s.trim())
@@ -527,7 +527,7 @@ const server = http.createServer(async (req, res) => {
     const clean = rule.prefix.replace(/\/$/, '');
     if (url.pathname === rule.prefix || url.pathname === clean || url.pathname.startsWith(rule.prefix)) {
       const isSub = rule.prefix === '/api/subs/vtt';
-      if (!requireApiGuard(req, res, isSub ? 'subs' : 'stream', isSub ? 80 : 30)) return;
+      if (!requireApiGuard(req, res, isSub ? 'subs' : 'stream', isSub ? 180 : 90)) return;
       const rest = url.pathname.startsWith(rule.prefix) ? url.pathname.slice(rule.prefix.length) : '';
       const sp = new URLSearchParams(url.searchParams);
       sp.delete('fresh');
