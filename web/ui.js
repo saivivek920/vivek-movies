@@ -1578,6 +1578,10 @@ const Player = {
   brightness: 100,
   loadSeq: 0,
   loadCtrl: null,
+  stallTimer: null,
+  triedForceRefresh: false,
+  triedCatalogueFallback: false,
+  mp4NetRetries: 0,
   hlsNetRetries: 0,
   hlsMediaRetries: 0,
 
@@ -1587,6 +1591,9 @@ const Player = {
     this.ctx = ctx;
     this.audioKey = ctx.preferredAudioKey || '';
     this.badUrls = new Set();
+    this.triedForceRefresh = false;
+    this.triedCatalogueFallback = false;
+    this.mp4NetRetries = 0;
     this.activeSub = 0;
     this.locked = false;
     this.mini = false;
@@ -1599,7 +1606,8 @@ const Player = {
     root.id = 'playerRoot';
     root.innerHTML = `
       <div class="player__stage" id="pstage">
-        <video id="pvideo" playsinline webkit-playsinline preload="metadata" x5-playsinline></video>
+        <video id="pvideo" playsinline webkit-playsinline preload="auto" x5-playsinline></video>
+        <div class="pbuf-spin" aria-hidden="true"><div class="spinner"></div></div>
         <div class="player__tap" id="ptap">
           <div class="player__tapzone player__tapzone--l" id="pzl">${icon('rw10')}<span>-10s</span></div>
           <div class="player__tapzone player__tapzone--r" id="pzr">${icon('ff10')}<span>+10s</span></div>
@@ -1755,10 +1763,12 @@ const Player = {
     this.saveProgress(true);
     clearInterval(this.saveTimer);
     clearTimeout(this.watchdogTimer);
+    clearTimeout(this.stallTimer);
     clearTimeout(this.hideTimer);
     clearTimeout(this.flashTimer);
     this.saveTimer = null;
     this.watchdogTimer = null;
+    this.stallTimer = null;
     this.hideTimer = null;
     this.flashTimer = null;
 
@@ -1877,13 +1887,35 @@ const Player = {
 
   pickDefault() {
     const groups = groupByAudio(this.streams || [], this.ctx);
+    let pool = this.streams || [];
     if (this.audioKey) {
       const exact = groups.find((g) => g.key === this.audioKey);
-      if (exact && exact.streams.length) return exact.streams[0];
+      if (exact && exact.streams.length) pool = exact.streams;
+      else if (groups[0]?.streams?.length) pool = groups[0].streams;
+    } else if (groups[0]?.streams?.length) {
+      pool = groups[0].streams;
     }
-    const preferred = groups[0];
-    const pool = preferred?.streams?.length ? preferred.streams : this.streams || [];
-    return [...pool].sort((a, b) => (b.height || 0) - (a.height || 0))[0] || this.streams[0];
+
+    /* Cap initial quality so 10-22GB 4K/HEVC MP4s never stall/buffer on phones (4K stays in Quality menu) */
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const isPhone = window.innerWidth <= 900 || NATIVE;
+    const isSlow = Boolean(
+      conn && (conn.saveData || /2g|3g/i.test(conn.effectiveType || '') || (conn.downlink && conn.downlink < 6)),
+    );
+    const targetH = isSlow ? 480 : isPhone ? 720 : 1080;
+
+    const scoreStream = (s) => {
+      const h = s.height || 0;
+      const is4k = h >= 2160 || /atlantic_4k|hevc|x265|2160/i.test(s.url || '');
+      let sc = 0;
+      if (s.isMirror) sc -= 80;
+      if (is4k) sc -= 220;
+      if (h > 0 && h <= targetH) sc += 200 + h * 0.1;
+      else if (h > 0 && h < 2160) sc += 140 - Math.abs(h - targetH) * 0.05;
+      if (s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url || '')) sc += 15;
+      return sc;
+    };
+    return [...pool].sort((a, b) => scoreStream(b) - scoreStream(a))[0] || this.streams[0];
   },
 
   async playStream(stream, opts = {}) {
@@ -1895,7 +1927,10 @@ const Player = {
     this.audioKey = audioInfo(stream, this.ctx).key;
     this.hlsNetRetries = 0;
     this.hlsMediaRetries = 0;
+    this.mp4NetRetries = 0;
     clearTimeout(this.watchdogTimer);
+    clearTimeout(this.stallTimer);
+    this.el?.classList.remove('is-buffering');
 
     if (this.hls) {
       try {
@@ -1913,15 +1948,17 @@ const Player = {
       if (msg) msg.textContent = `Loading ${stream.quality || 'stream'}...`;
     }
 
-    /* Watchdog: if startup stalls past 14s with no ready frame, try next mirror/server */
+    /* Watchdog: if startup stalls past 12s with no ready frame, step down or switch mirror */
     this.watchdogTimer = setTimeout(() => {
       if (this.video && this.current === stream && this.video.readyState < 2) {
-        this.fallback();
+        this.fallback({ stepDown: true });
       }
-    }, 14000);
+    }, 12000);
 
     const onReady = () => {
       clearTimeout(this.watchdogTimer);
+      clearTimeout(this.stallTimer);
+      this.el?.classList.remove('is-buffering');
       this.hideOverlay();
       if (!this.video) return;
       if (!keep) {
@@ -1960,12 +1997,12 @@ const Player = {
       });
       hls.on(HlsCtor.Events.ERROR, (_e, d) => {
         if (!d || !d.fatal) return;
-        if (d.type === HlsCtor.ErrorTypes.NETWORK_ERROR && this.hlsNetRetries < 1) {
+        if (d.type === HlsCtor.ErrorTypes.NETWORK_ERROR && this.hlsNetRetries < 2) {
           this.hlsNetRetries += 1;
           hls.startLoad();
           return;
         }
-        if (d.type === HlsCtor.ErrorTypes.MEDIA_ERROR && this.hlsMediaRetries < 1) {
+        if (d.type === HlsCtor.ErrorTypes.MEDIA_ERROR && this.hlsMediaRetries < 2) {
           this.hlsMediaRetries += 1;
           hls.recoverMediaError();
           return;
@@ -1976,7 +2013,7 @@ const Player = {
           /* noop */
         }
         this.hls = null;
-        this.fallback();
+        this.fallback({ stepDown: true });
       });
     } else {
       video.src = stream.url;
@@ -2028,19 +2065,56 @@ const Player = {
     this.flashTimer = setTimeout(() => node.classList.remove('is-on'), 2200);
   },
 
-  async fallback() {
+  async fallback(opts = {}) {
     if (!this.el || !this.video || !this.current) return;
     clearTimeout(this.watchdogTimer);
+    clearTimeout(this.stallTimer);
+    this.el.classList.remove('is-buffering');
     const video = this.video;
+    const failedH = this.current.height || 1080;
     const time = video.currentTime > 3 ? video.currentTime : 0;
     const keep = time ? { time, playing: true, rate: video.playbackRate || 1, muted: video.muted } : null;
 
     this.badUrls = this.badUrls || new Set();
     if (this.current?.url) this.badUrls.add(this.current.url);
 
+    const pickCandidate = (pool) => {
+      const candidates = pool.filter((s) => s && s.url && !this.badUrls.has(s.url));
+      if (!candidates.length) return null;
+      if (opts.stepDown) {
+        candidates.sort((a, b) => {
+          const ah = a.height || 0;
+          const bh = b.height || 0;
+          const aLighter = ah > 0 && ah < failedH && ah >= 480 ? 1 : 0;
+          const bLighter = bh > 0 && bh < failedH && bh >= 480 ? 1 : 0;
+          if (aLighter !== bLighter) return bLighter - aLighter;
+          if (ah >= 2160 && bh < 2160) return 1;
+          if (bh >= 2160 && ah < 2160) return -1;
+          return bh - ah;
+        });
+      }
+      return candidates[0];
+    };
+
     const group = this.activeGroup();
-    const pool = [...((group && group.streams) || []), ...this.streams];
-    let next = pool.find((s) => s && s.url && !this.badUrls.has(s.url));
+    let next = pickCandidate((group && group.streams) || []) || pickCandidate(this.streams || []);
+
+    /* Mint fresh signed URLs once if cached links timed out / expired */
+    if (!next && !this.triedForceRefresh) {
+      this.triedForceRefresh = true;
+      try {
+        const fresh = await resolveStreams(this.ctx, { force: true, signal: this.loadCtrl?.signal });
+        if (!this.el) return;
+        const freshList = fresh?.streams || [];
+        if (freshList.length) {
+          this.streams = freshList;
+          this.badUrls.clear();
+          next = this.pickDefault();
+        }
+      } catch {
+        /* continue to catalogue fallback */
+      }
+    }
 
     if (!next && !this.triedCatalogueFallback) {
       this.triedCatalogueFallback = true;
@@ -2049,11 +2123,11 @@ const Player = {
       archive.forEach((a) => {
         if (!this.streams.some((s) => s.url === a.url)) this.streams.push(a);
       });
-      next = this.streams.find((s) => s && s.url && !this.badUrls.has(s.url));
+      next = pickCandidate(this.streams || []);
     }
 
     if (next) {
-      toast(`Switching to ${next.quality || 'backup mirror'}...`);
+      toast(`Switching to smoother ${next.quality || 'stream'}...`);
       this.playStream(next, { keep });
       return;
     }
@@ -2568,21 +2642,49 @@ const Player = {
       if (m) m.innerHTML = html;
     };
 
+    const clearStall = () => {
+      clearTimeout(this.stallTimer);
+      this.stallTimer = null;
+      el.classList.remove('is-buffering');
+    };
+    const armStallWatchdog = () => {
+      if (!this.el || video.paused || video.ended) return;
+      el.classList.add('is-buffering');
+      if (this.stallTimer) return;
+      const stuckAt = video.currentTime;
+      const activeStream = this.current;
+      this.stallTimer = setTimeout(() => {
+        this.stallTimer = null;
+        if (!this.el || !this.video || this.current !== activeStream || video.paused) return;
+        if (Math.abs(video.currentTime - stuckAt) < 0.35 && video.readyState < 3) {
+          this.fallback({ stepDown: true });
+        }
+      }, 9000);
+    };
+
     /* Single Video Event Pipeline */
     video.addEventListener('playing', () => {
       clearTimeout(this.watchdogTimer);
+      clearStall();
       this.hideOverlay();
     });
+    video.addEventListener('canplay', () => {
+      clearStall();
+    });
+    video.addEventListener('waiting', armStallWatchdog);
+    video.addEventListener('stalled', armStallWatchdog);
     video.addEventListener('play', () => {
       syncPlayIcons(true);
       this.showControls();
     });
     video.addEventListener('pause', () => {
+      clearStall();
       syncPlayIcons(false);
       this.showControls(true);
       this.saveProgress(true);
     });
     video.addEventListener('timeupdate', () => {
+      clearStall();
       if (dragging) return;
       const d = video.duration || 0;
       const pct = d ? (video.currentTime / d) * 100 : 0;
@@ -2601,12 +2703,31 @@ const Player = {
       $('#pbuf', el).style.width = `${(end / d) * 100}%`;
     });
     video.addEventListener('ended', () => {
+      clearStall();
       this.saveProgress(true);
       if (this.ctx && this.ctx.type === 'tv' && Prefs.get().autoplayNext !== false) this.playNext();
       else this.showControls(true);
     });
     video.addEventListener('error', () => {
-      if (!this.hls) this.fallback();
+      clearStall();
+      if (this.hls) return;
+      const errCode = video.error?.code || 0;
+      const cur = this.current;
+      if (errCode === 2 && cur && this.mp4NetRetries < 1) {
+        this.mp4NetRetries += 1;
+        const resumeT = video.currentTime > 2 ? video.currentTime : 0;
+        const wasPlaying = !video.paused;
+        setTimeout(() => {
+          if (!this.el || !this.video || this.current !== cur) return;
+          this.video.load();
+          if (resumeT) {
+            this.video.addEventListener('loadedmetadata', () => { try { this.video.currentTime = resumeT; } catch {} }, { once: true });
+          }
+          if (wasPlaying) Promise.resolve(this.video.play()).catch(() => {});
+        }, 600);
+        return;
+      }
+      this.fallback({ stepDown: true });
     });
 
     this.visHandler = () => {
