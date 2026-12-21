@@ -1529,7 +1529,7 @@ async function resolveFromCatalogue(ctx, signal = null) {
       seenQ.add(q.toLowerCase());
       if (signal && signal.aborted) return [];
 
-      const res = await fetch(`${CFG.CMS}?ac=detail&wd=${encodeURIComponent(q)}`, { signal: signal || undefined });
+      const res = await apiFetch(`${CFG.CMS}?ac=detail&wd=${encodeURIComponent(q)}`, { signal: signal || undefined });
       if (!res.ok) continue;
       const json = await res.json();
       const rows = (json && json.list ? json.list : []).filter((r) => !/解说|预告|teaser/i.test(String(r.vod_name || '')));
@@ -3417,7 +3417,7 @@ function boot() {
         if (!imgNode.dataset.fbTried && rawSrc.startsWith('https://image.tmdb.org/t/p/')) {
           imgNode.dataset.fbTried = '1';
           const rel = rawSrc.slice('https://image.tmdb.org/t/p'.length);
-          imgNode.src = (USE_LOCAL_TMDB_PROXY ? '' : RENDER_HOST) + '/img' + rel;
+          imgNode.src = SERVER_ORIGIN + '/img' + rel;
           return;
         }
         imgNode.style.opacity = '0';

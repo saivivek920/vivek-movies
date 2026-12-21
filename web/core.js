@@ -3,31 +3,18 @@
    Vanilla ES2020, bounded LRU caches, AbortController support, multi-audio MP4/HLS.
    ========================================================================== */
 
-const USE_LOCAL_TMDB_PROXY =
-  typeof window !== 'undefined' &&
-  !window.VIVEK_NATIVE &&
-  typeof location !== 'undefined' &&
-  (location.hostname === '127.0.0.1' ||
-    location.hostname === 'localhost' ||
-    location.hostname.endsWith('.onrender.com'));
+const RENDER_HOST = 'https://vivek-movies.onrender.com';
+const SERVER_ORIGIN =
+  typeof window !== 'undefined' && window.VIVEK_NATIVE ? RENDER_HOST : '';
 
 const CFG = {
   BRAND: 'VIVEK CINEMA',
-  KEY: '0cf86c54213b53cde3a962cefaa89d90',
-  API: USE_LOCAL_TMDB_PROXY ? '/api/tmdb' : 'https://api.themoviedb.org/3',
-  IMG: USE_LOCAL_TMDB_PROXY
-    ? '/img'
-    : typeof window !== 'undefined' && window.VIVEK_NATIVE
-      ? 'https://vivek-movies.onrender.com/img'
-      : 'https://image.tmdb.org/t/p',
+  API: `${SERVER_ORIGIN}/api/tmdb`,
+  IMG: `${SERVER_ORIGIN}/img`,
   LANG: 'en-US',
-  RESOLVERS:
-    typeof window !== 'undefined' && window.VIVEK_NATIVE
-      ? ['https://vivek-movies.onrender.com/api2/', 'https://vivek-movies.onrender.com/api3/']
-      : ['/api2/', '/api3/'],
-  SUBS: 'https://embed.reelsdownload.online/api/subs/vtt?',
-  CMS: typeof window !== 'undefined' && window.VIVEK_NATIVE ? 'https://vivek-movies.onrender.com/api/provide/vod/' : '/api/provide/vod/',
-  STREAM_HOST: 'https://embed.reelsdownload.online',
+  RESOLVERS: [`${SERVER_ORIGIN}/api2/`, `${SERVER_ORIGIN}/api3/`],
+  SUBS: `${SERVER_ORIGIN}/api/subs/vtt?`,
+  CMS: `${SERVER_ORIGIN}/api/provide/vod/`,
   REGION: 'IN',
   MAX_PROGRESS: 40,
   MAX_CACHE: 320,
@@ -427,7 +414,59 @@ function cacheSetBounded(map, key, val, max = CFG.MAX_CACHE) {
   }
 }
 
-const RENDER_HOST = 'https://vivek-movies.onrender.com';
+let sessionTokenState = { token: '', exp: 0 };
+let sessionInflight = null;
+
+function isOwnApiUrl(url) {
+  const s = String(url || '');
+  if (s.startsWith('/')) return true;
+  return Boolean(SERVER_ORIGIN && s.startsWith(SERVER_ORIGIN + '/'));
+}
+
+async function ensureSessionToken(force = false) {
+  if (!force && sessionTokenState.token && Date.now() < sessionTokenState.exp - 30000) {
+    return sessionTokenState.token;
+  }
+  if (!force && sessionInflight) return sessionInflight;
+  sessionInflight = (async () => {
+    try {
+      const res = await fetch(`${SERVER_ORIGIN}/api/session`, {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) return '';
+      const data = await res.json();
+      if (data && data.token) {
+        sessionTokenState = { token: data.token, exp: Number(data.exp) || Date.now() + 14 * 60 * 1000 };
+        return sessionTokenState.token;
+      }
+    } catch {
+      /* ignore session fetch failures; callers handle failed responses */
+    } finally {
+      sessionInflight = null;
+    }
+    return '';
+  })();
+  return sessionInflight;
+}
+
+async function apiFetch(url, opts = {}) {
+  const attach = isOwnApiUrl(url);
+  if (!attach) return fetch(url, opts);
+  const headers = new Headers(opts.headers || {});
+  const tok = await ensureSessionToken(false);
+  if (tok) headers.set('X-VC-Token', tok);
+  let res = await fetch(url, { ...opts, headers });
+  if (res.status === 403) {
+    const freshTok = await ensureSessionToken(true);
+    if (freshTok) {
+      const retryHeaders = new Headers(opts.headers || {});
+      retryHeaders.set('X-VC-Token', freshTok);
+      res = await fetch(url, { ...opts, headers: retryHeaders });
+    }
+  }
+  return res;
+}
 
 function tmdbUrlsFor(path, params = {}) {
   const search = new URLSearchParams({ language: CFG.LANG });
@@ -437,15 +476,7 @@ function tmdbUrlsFor(path, params = {}) {
       const v = params[k];
       if (v !== undefined && v !== null && v !== '') search.set(k, String(v));
     });
-  if (USE_LOCAL_TMDB_PROXY) {
-    return [`/api/tmdb${path}?${search.toString()}`];
-  }
-  const directQs = new URLSearchParams(search);
-  directQs.set('api_key', CFG.KEY);
-  const directUrl = `https://api.themoviedb.org/3${path}?${directQs.toString()}`;
-  const renderUrl = `${RENDER_HOST}/api/tmdb${path}?${search.toString()}`;
-  /* In native APK (and static hosts), race Render cached proxy with direct TMDB so ISP blocks never hang */
-  return typeof window !== 'undefined' && window.VIVEK_NATIVE ? [renderUrl, directUrl] : [directUrl, renderUrl];
+  return [`${SERVER_ORIGIN}/api/tmdb${path}?${search.toString()}`];
 }
 
 function tmdbCacheKey(path, params = {}) {
@@ -481,7 +512,7 @@ async function fetchJsonTimed(url, timeoutMs = 15000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: ctrl.signal });
+    const res = await apiFetch(url, { headers: { Accept: 'application/json' }, signal: ctrl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } finally {
@@ -603,7 +634,7 @@ function genreTags(ids = []) {
 function absStreamUrl(u) {
   if (!u) return '';
   if (/^https?:\/\//i.test(u)) return u;
-  if (u.startsWith('/')) return CFG.STREAM_HOST + u;
+  if (u.startsWith('/')) return SERVER_ORIGIN + u;
   return u;
 }
 
@@ -756,13 +787,13 @@ async function fetchWatchProviders(items, signal = null) {
   const keys = [...new Set((items || []).filter((x) => x && x.id).map((x) => `${x.type}:${x.id}`))];
   const missing = keys.filter((k) => !providerCache.has(k));
   if (missing.length) {
-    const base = USE_LOCAL_TMDB_PROXY ? '/api/providers' : `${RENDER_HOST}/api/providers`;
+    const base = `${SERVER_ORIGIN}/api/providers`;
     try {
       const ctrl = new AbortController();
       const onAbort = () => ctrl.abort();
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
       const timer = setTimeout(() => ctrl.abort(), 9000);
-      const res = await fetch(`${base}?ids=${encodeURIComponent(missing.slice(0, 24).join(','))}`, { signal: ctrl.signal });
+      const res = await apiFetch(`${base}?ids=${encodeURIComponent(missing.slice(0, 24).join(','))}`, { signal: ctrl.signal });
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
       if (res.ok) {
@@ -905,7 +936,7 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
       const onOuterAbort = () => ctrl.abort();
       if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
       const timer = setTimeout(() => ctrl.abort(), 20000);
-      const res = await fetch(`${base}?${query.toString()}`, {
+      const res = await apiFetch(`${base}?${query.toString()}`, {
         headers: { Accept: 'application/json, text/plain, */*' },
         signal: ctrl.signal,
       });
@@ -950,7 +981,6 @@ async function subtitleUrl(trackUrl) {
   const candidates = [];
   if (/[?&]c=/.test(trackUrl)) {
     const q = trackUrl.split('?')[1] || '';
-    if (!window.VIVEK_NATIVE) candidates.push(`/api/subs/vtt?${q}`);
     candidates.push(`${CFG.SUBS}${q}`);
   } else {
     candidates.push(trackUrl);
@@ -961,7 +991,7 @@ async function subtitleUrl(trackUrl) {
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 10000);
-      const res = await fetch(target, {
+      const res = await apiFetch(target, {
         headers: { Accept: 'text/vtt,text/plain,*/*' },
         signal: ctrl.signal,
       });

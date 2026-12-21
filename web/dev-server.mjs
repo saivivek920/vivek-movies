@@ -11,7 +11,135 @@ const REPO_ROOT = path.resolve(ROOT, '..');
 const PORT = Number(process.env.PORT || 8099);
 const HOST = process.env.HOST || (process.env.RENDER ? '0.0.0.0' : '127.0.0.1');
 const TMDB_KEY = process.env.TMDB_API_KEY || '0cf86c54213b53cde3a962cefaa89d90';
-const UP = 'https://embed.reelsdownload.online';
+const UP = process.env.UPSTREAM_PRIMARY || 'https://embed.reelsdownload.online';
+const ZAKA_HOST = process.env.UPSTREAM_MIRROR || 'https://vivekcinema-k7q2.web.zaka.live';
+const APP_SECRET = process.env.APP_SECRET || crypto.randomBytes(32).toString('hex');
+
+const PUBLIC_FILES = new Set([
+  'index.html',
+  'style.css',
+  'core.js',
+  'ui.js',
+  'hls.min.js',
+  'favicon.svg',
+  'apple-touch-icon.png',
+  'icon-192.png',
+  'icon-512.png',
+  'manifest.webmanifest',
+]);
+
+const ALLOWED_ORIGINS = new Set([
+  'https://vivek-movies.onrender.com',
+  'https://app.vivek.local',
+]);
+
+function clientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket?.remoteAddress || '0.0.0.0';
+}
+
+function getCorsOrigin(req) {
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin) return '';
+  if (ALLOWED_ORIGINS.has(origin)) return origin;
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) return origin;
+  return '';
+}
+
+function isAuthorizedOrigin(req) {
+  if (getCorsOrigin(req)) return true;
+  const origin = String(req.headers.origin || '').trim();
+  if (origin) return false;
+  const ref = String(req.headers.referer || '');
+  if (ref) {
+    return (
+      ref.startsWith('https://vivek-movies.onrender.com/') ||
+      ref.startsWith('https://app.vivek.local/') ||
+      /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(ref)
+    );
+  }
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (fetchSite === 'same-origin') return true;
+  if (fetchSite) return false;
+  const host = String(req.headers.host || '');
+  return /^127\.0\.0\.1(:\d+)?$|^localhost(:\d+)?$/i.test(host);
+}
+
+function uaHashFor(req) {
+  return crypto
+    .createHmac('sha256', APP_SECRET)
+    .update(String(req.headers['user-agent'] || 'anon').slice(0, 180))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function signSessionToken(req) {
+  const ts = Date.now().toString(36);
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const mac = crypto
+    .createHmac('sha256', APP_SECRET)
+    .update(`${ts}.${nonce}.${uaHashFor(req)}`)
+    .digest('hex')
+    .slice(0, 32);
+  return { token: `${ts}.${nonce}.${mac}`, exp: Date.now() + 15 * 60 * 1000 };
+}
+
+function verifySessionToken(req) {
+  const raw = String(req.headers['x-vc-token'] || '');
+  const parts = raw.split('.');
+  if (parts.length !== 3) return false;
+  const [ts, nonce, mac] = parts;
+  if (!ts || !nonce || !mac || mac.length !== 32) return false;
+  const issuedAt = parseInt(ts, 36);
+  if (!Number.isFinite(issuedAt) || Math.abs(Date.now() - issuedAt) > 20 * 60 * 1000) return false;
+  const expected = crypto
+    .createHmac('sha256', APP_SECRET)
+    .update(`${ts}.${nonce}.${uaHashFor(req)}`)
+    .digest('hex')
+    .slice(0, 32);
+  const a = Buffer.from(mac, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const rateBuckets = new Map();
+function checkRate(ip, bucket, limit, windowMs = 60000) {
+  const now = Date.now();
+  const key = `${bucket}:${ip}`;
+  let entry = rateBuckets.get(key);
+  if (!entry || now > entry.reset) {
+    entry = { count: 0, reset: now + windowMs };
+    rateBuckets.set(key, entry);
+  }
+  entry.count += 1;
+  if (rateBuckets.size > 4000) {
+    for (const [k, v] of rateBuckets) {
+      if (v.reset < now) rateBuckets.delete(k);
+    }
+  }
+  return entry.count <= limit;
+}
+
+function apiHeaders(req, extra = {}) {
+  const cors = getCorsOrigin(req);
+  return {
+    'x-content-type-options': 'nosniff',
+    'x-robots-tag': 'noindex, nofollow',
+    'referrer-policy': 'no-referrer',
+    ...(cors ? { 'access-control-allow-origin': cors, vary: 'Origin' } : {}),
+    ...extra,
+  };
+}
+
+function sanitizeExtractorPayload(buf) {
+  let txt = buf.toString('utf8');
+  txt = txt
+    .replace(/https?:\/\/embed\.reelsdownload\.online\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
+    .replace(/https?:\/\/vivekcinema-k7q2\.web\.zaka\.live\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
+    .replace(/"scraperName"\s*:\s*"[^"]*"/g, '"scraperName":"VIVEK Stream"')
+    .replace(/"scraperId"\s*:\s*"[^"]*",?/g, '');
+  return Buffer.from(txt, 'utf8');
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -175,7 +303,6 @@ function resolveDownloadFile(name) {
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
 
-const ZAKA_HOST = 'https://vivekcinema-k7q2.web.zaka.live';
 const PROXY_RULES = [
   { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', fallbackTarget: ZAKA_HOST + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
   { prefix: '/api/provide/vod/', target: 'https://cj.lziapi.com/api.php/provide/vod/', ttl: 15 * 60 * 1000 },
@@ -183,22 +310,75 @@ const PROXY_RULES = [
   { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 30 * 60 * 1000 },
 ];
 
+function sendJsonError(req, res, status, code, extraHeaders = {}) {
+  const payload = JSON.stringify({ error: code });
+  res.writeHead(status, apiHeaders(req, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  }));
+  res.end(payload);
+}
+
+function requireApiGuard(req, res, bucket, limit) {
+  if (!isAuthorizedOrigin(req)) {
+    sendJsonError(req, res, 403, 'forbidden');
+    return false;
+  }
+  if (!verifySessionToken(req)) {
+    sendJsonError(req, res, 403, 'unauthorized');
+    return false;
+  }
+  if (!checkRate(clientIp(req), bucket, limit)) {
+    sendJsonError(req, res, 429, 'rate_limited', { 'retry-after': '60' });
+    return false;
+  }
+  return true;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
 
   if (url.pathname === '/api/health') {
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, service: 'vivek-cinema', cached: apiCache.store.size }));
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, service: 'vivek-cinema' }));
     return;
   }
 
   if (req.method === 'OPTIONS') {
+    const cors = getCorsOrigin(req);
+    if (!cors) {
+      res.writeHead(403, { vary: 'Origin', 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
     res.writeHead(204, {
-      'access-control-allow-origin': '*',
+      'access-control-allow-origin': cors,
       'access-control-allow-methods': 'GET, HEAD, OPTIONS',
-      'access-control-allow-headers': '*',
+      'access-control-allow-headers': 'Content-Type, X-VC-Token',
+      'access-control-max-age': '600',
+      vary: 'Origin',
     });
     res.end();
+    return;
+  }
+
+  /* Short-lived HMAC session token minting (bound to origin + User-Agent) */
+  if (url.pathname === '/api/session') {
+    if (!isAuthorizedOrigin(req)) {
+      sendJsonError(req, res, 403, 'forbidden');
+      return;
+    }
+    if (!checkRate(clientIp(req), 'session', 60)) {
+      sendJsonError(req, res, 429, 'rate_limited', { 'retry-after': '60' });
+      return;
+    }
+    const issued = signSessionToken(req);
+    res.writeHead(200, apiHeaders(req, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    }));
+    res.end(JSON.stringify(issued));
     return;
   }
 
@@ -214,16 +394,28 @@ const server = http.createServer(async (req, res) => {
         'content-length': String(stat.size),
         'cache-control': 'public, max-age=300',
       });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
       fs.createReadStream(filePath).pipe(res);
       return;
     }
   }
 
-  /* Optional fallback TMDB Image proxy (/img/w342/abc.jpg) for ISP-blocked networks */
+  /* Fallback TMDB Image proxy (/img/w342/abc.jpg) guarded by origin/referer + rate limit */
   if (url.pathname.startsWith('/img/')) {
+    if (!isAuthorizedOrigin(req)) {
+      sendJsonError(req, res, 403, 'forbidden');
+      return;
+    }
+    if (!checkRate(clientIp(req), 'img', 240)) {
+      sendJsonError(req, res, 429, 'rate_limited', { 'retry-after': '60' });
+      return;
+    }
     const imgPath = url.pathname.slice('/img'.length);
     if (!/^\/(w185|w300|w342|w500|w780|w1280|original)\/[a-zA-Z0-9._-]+$/.test(imgPath)) {
-      res.writeHead(400);
+      res.writeHead(400, apiHeaders(req));
       res.end('bad image path');
       return;
     }
@@ -231,25 +423,24 @@ const server = http.createServer(async (req, res) => {
       const r = await apiCache.getOrLoad(`img:${imgPath}`, 6 * 3600 * 1000, () =>
         fetchUpstream(`https://image.tmdb.org/t/p${imgPath}`, 12000, 'image/*'),
       );
-      res.writeHead(r.status, {
+      res.writeHead(r.status, apiHeaders(req, {
         'content-type': r.ct || 'image/jpeg',
-        'access-control-allow-origin': '*',
         'cache-control': 'public, max-age=604800',
-      });
+      }));
       res.end(r.body);
     } catch {
-      res.writeHead(502);
+      res.writeHead(502, apiHeaders(req));
       res.end();
     }
     return;
   }
 
-  /* Server-cached TMDB proxy (/api/tmdb/*) with CORS for APK WebView */
+  /* Server-cached TMDB proxy (/api/tmdb/*) */
   if (url.pathname.startsWith('/api/tmdb/')) {
+    if (!requireApiGuard(req, res, 'tmdb', 180)) return;
     const tmdbPath = url.pathname.slice('/api/tmdb'.length);
     if (!/^\/[a-zA-Z0-9/_-]+$/.test(tmdbPath) || tmdbPath.includes('..')) {
-      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
-      res.end('{"error":"invalid_path"}');
+      sendJsonError(req, res, 400, 'invalid_path');
       return;
     }
     const qs = new URLSearchParams(url.searchParams);
@@ -265,23 +456,22 @@ const server = http.createServer(async (req, res) => {
       });
       const useGz = Boolean(r.gz && String(req.headers['accept-encoding'] || '').includes('gzip'));
       const payload = useGz ? r.gz : r.body;
-      res.writeHead(r.status, {
+      res.writeHead(r.status, apiHeaders(req, {
         'content-type': 'application/json; charset=utf-8',
         'content-length': String(payload.length),
-        ...(useGz ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding' } : {}),
-        'access-control-allow-origin': '*',
-        'cache-control': 'public, max-age=180',
-      });
+        ...(useGz ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding, Origin' } : {}),
+        'cache-control': 'private, max-age=180',
+      }));
       res.end(payload);
     } catch {
-      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
-      res.end('{"error":"tmdb_upstream"}');
+      sendJsonError(req, res, 502, 'tmdb_upstream');
     }
     return;
   }
 
   /* Batch verified OTT provider lookup (/api/providers?ids=movie:123,tv:456) */
   if (url.pathname === '/api/providers') {
+    if (!requireApiGuard(req, res, 'providers', 120)) return;
     const rawIds = String(url.searchParams.get('ids') || '')
       .split(',')
       .map((s) => s.trim())
@@ -323,12 +513,11 @@ const server = http.createServer(async (req, res) => {
       }),
     );
     const body = Buffer.from(JSON.stringify(out));
-    res.writeHead(200, {
+    res.writeHead(200, apiHeaders(req, {
       'content-type': 'application/json; charset=utf-8',
       'content-length': String(body.length),
-      'access-control-allow-origin': '*',
-      'cache-control': 'public, max-age=600',
-    });
+      'cache-control': 'private, max-age=600',
+    }));
     res.end(body);
     return;
   }
@@ -337,6 +526,8 @@ const server = http.createServer(async (req, res) => {
   for (const rule of PROXY_RULES) {
     const clean = rule.prefix.replace(/\/$/, '');
     if (url.pathname === rule.prefix || url.pathname === clean || url.pathname.startsWith(rule.prefix)) {
+      const isSub = rule.prefix === '/api/subs/vtt';
+      if (!requireApiGuard(req, res, isSub ? 'subs' : 'stream', isSub ? 80 : 30)) return;
       const rest = url.pathname.startsWith(rule.prefix) ? url.pathname.slice(rule.prefix.length) : '';
       const sp = new URLSearchParams(url.searchParams);
       sp.delete('fresh');
@@ -369,31 +560,46 @@ const server = http.createServer(async (req, res) => {
           }
           return primary || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
         });
-        res.writeHead(r.status, {
+        const outBody = isExtractor && r.status === 200 ? sanitizeExtractorPayload(r.body) : r.body;
+        res.writeHead(r.status, apiHeaders(req, {
           'content-type': r.ct,
-          'access-control-allow-origin': '*',
-          'cache-control': r.status === 200 ? 'public, max-age=300' : 'no-store',
-        });
-        res.end(r.body);
+          'cache-control': r.status === 200 ? 'private, max-age=300' : 'no-store',
+        }));
+        res.end(outBody);
       } catch {
-        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
-        res.end('{"error":"upstream"}');
+        sendJsonError(req, res, 502, 'upstream');
       }
       return;
     }
   }
 
-  /* Static SPA serving */
-  const reqPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
-  const safePath = path.resolve(ROOT, '.' + reqPath);
-  if (!safePath.startsWith(ROOT)) {
-    res.writeHead(403);
-    res.end('forbidden');
+  /* Block unknown /api routes cleanly */
+  if (url.pathname.startsWith('/api')) {
+    sendJsonError(req, res, 404, 'not_found');
     return;
   }
-  const finalFile =
-    fs.existsSync(safePath) && !fs.statSync(safePath).isDirectory() ? safePath : path.join(ROOT, 'index.html');
-  sendStatic(req, res, readStaticAsset(finalFile));
+
+  /* Locked static SPA serving (only whitelisted public assets + SPA routes) */
+  let reqPath = '/';
+  try {
+    reqPath = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+  } catch {
+    res.writeHead(400);
+    res.end('bad path');
+    return;
+  }
+  const rel = reqPath.replace(/^\/+/, '');
+  if (!rel || PUBLIC_FILES.has(rel)) {
+    const filePath = path.join(ROOT, rel || 'index.html');
+    sendStatic(req, res, readStaticAsset(filePath));
+    return;
+  }
+  if (rel.includes('.') || rel.startsWith('__')) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+    res.end('Not found');
+    return;
+  }
+  sendStatic(req, res, readStaticAsset(path.join(ROOT, 'index.html')));
 });
 
 /* Background pre-warm homepage TMDB catalogs on boot for instant first load */
