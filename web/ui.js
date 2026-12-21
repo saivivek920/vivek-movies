@@ -1635,6 +1635,11 @@ const Player = {
       document.removeEventListener('webkitfullscreenchange', this.fsHandler);
       this.fsHandler = null;
     }
+    if (this.vpHandler) {
+      window.removeEventListener('resize', this.vpHandler);
+      window.visualViewport?.removeEventListener('resize', this.vpHandler);
+      this.vpHandler = null;
+    }
 
     const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
     if (fsEl && (fsEl === this.el || fsEl.contains(this.el))) {
@@ -2298,6 +2303,22 @@ const Player = {
     $('#pfull', el).addEventListener('click', () => toggleFullscreen(el, stage));
     $('#psheetClose', el).addEventListener('click', () => this.closeSheet());
 
+    /* Sync Player height cleanly to mobile visualViewport (prevents Chrome toolbar/fullscreen bottom drop) */
+    const syncViewport = () => {
+      if (!this.el) return;
+      const inNativeFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      if (inNativeFs) {
+        this.el.style.height = '';
+        return;
+      }
+      const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+      if (vh > 180) this.el.style.height = `${Math.round(vh)}px`;
+    };
+    this.vpHandler = syncViewport;
+    syncViewport();
+    window.addEventListener('resize', this.vpHandler, { passive: true });
+    window.visualViewport?.addEventListener('resize', this.vpHandler, { passive: true });
+
     /* Sync symbol + landscape orientation on browser fullscreenchange */
     this.fsHandler = () => {
       const nativeFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
@@ -2309,6 +2330,7 @@ const Player = {
           /* noop */
         }
       }
+      syncViewport();
       this.syncFullscreenIcon();
     };
     document.addEventListener('fullscreenchange', this.fsHandler);
@@ -2915,6 +2937,7 @@ function bindHeader() {
     const q = input.value.trim();
     if (!q) {
       form.classList.add('is-open');
+      header?.classList.add('is-searching');
       input.focus();
       return;
     }
@@ -2927,9 +2950,15 @@ function bindHeader() {
     input.focus();
   });
 
-  input?.addEventListener('focus', () => form.classList.add('is-open'));
+  input?.addEventListener('focus', () => {
+    form.classList.add('is-open');
+    header?.classList.add('is-searching');
+  });
   input?.addEventListener('blur', () => {
-    if (!input.value) form.classList.remove('is-open');
+    if (!input.value) {
+      form.classList.remove('is-open');
+      header?.classList.remove('is-searching');
+    }
   });
 
   $('#profileBtn')?.addEventListener('click', openProfileModal);
