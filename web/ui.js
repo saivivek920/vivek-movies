@@ -1180,8 +1180,8 @@ async function viewTitle(type, id, sig) {
           const subsEl = $('#specSubs', root);
 
           if (!streams.length) {
-            if (audioEl) audioEl.innerHTML = '<span class="spec-pill">Audio information unavailable (tap Watch Now for fallback server)</span>';
-            if (qualEl) qualEl.innerHTML = '<span class="spec-pill">Unavailable until stream resolves</span>';
+            if (audioEl) audioEl.innerHTML = '<span class="spec-pill spec-pill--note">Audio information unavailable (tap Watch Now for fallback server)</span>';
+            if (qualEl) qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Unavailable until stream resolves</span>';
             if (subsEl) subsEl.innerHTML = '<span class="spec-pill">None detected</span>';
             return;
           }
@@ -1191,7 +1191,7 @@ async function viewTitle(type, id, sig) {
             audioEl.innerHTML = groups.length
               ? groups
                   .map(
-                    (g) => `<button type="button" class="spec-pill spec-pill--action" data-play-lang="${esc(g.key)}">${icon('audio')} ${esc(g.region ? `${g.lang} (${g.region})` : g.lang)}</button>`,
+                    (g) => `<button type="button" class="spec-pill spec-pill--action" data-play-lang="${esc(g.key)}">${icon('audio')}<span>${esc(g.region ? `${g.lang} (${g.region})` : g.lang)}</span></button>`,
                   )
                   .join('')
               : '<span class="spec-pill">Unavailable</span>';

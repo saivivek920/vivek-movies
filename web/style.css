@@ -569,8 +569,8 @@ h1, h2, h3, h4, p { margin: 0; }
   letter-spacing: 0.03em;
   text-transform: uppercase;
   text-shadow: 0 6px 28px rgba(0, 0, 0, 0.65);
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
   max-width: 100%;
 }
 
@@ -666,7 +666,8 @@ h1, h2, h3, h4, p { margin: 0; }
   align-items: center;
   gap: 8px;
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .section__title svg { width: 16px; height: 16px; flex: 0 0 auto; color: var(--accent-hi); }
@@ -1039,8 +1040,8 @@ h1, h2, h3, h4, p { margin: 0; }
 }
 
 .studio-hero__eyebrow { display: block; font-size: 10px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--txt-2); }
-.studio-hero__title { margin-top: 2px; font-size: clamp(23px, 5vw, 36px); font-weight: 800; letter-spacing: -0.025em; overflow-wrap: anywhere; }
-.studio-hero__sub { margin-top: 3px; font-size: 12px; color: var(--txt-2); overflow-wrap: anywhere; }
+.studio-hero__title { margin-top: 2px; font-size: clamp(23px, 5vw, 36px); font-weight: 800; letter-spacing: -0.025em; overflow-wrap: break-word; word-break: normal; }
+.studio-hero__sub { margin-top: 3px; font-size: 12px; color: var(--txt-2); overflow-wrap: break-word; word-break: normal; }
 
 /* Distinct OTT Visual Identities */
 .page--studio .section__title svg,
@@ -1248,34 +1249,65 @@ h1, h2, h3, h4, p { margin: 0; }
 
 .detail__poster img { width: 100%; height: 100%; object-fit: cover; }
 .detail__headline { min-width: 0; flex: 1 1 auto; overflow: hidden; }
-.detail__title { font-size: clamp(20px, 5.6vw, 40px); font-weight: 800; line-height: 1.08; letter-spacing: -0.025em; overflow-wrap: anywhere; word-break: break-word; }
-.detail__tagline { margin-top: 5px; font-size: 12px; font-style: italic; color: var(--txt-3); overflow-wrap: anywhere; }
+.detail__title { font-size: clamp(20px, 5.6vw, 40px); font-weight: 800; line-height: 1.08; letter-spacing: -0.025em; overflow-wrap: break-word; word-break: normal; }
+.detail__tagline { margin-top: 5px; font-size: 12px; font-style: italic; color: var(--txt-3); overflow-wrap: break-word; word-break: normal; }
 .detail__meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 10px; font-size: 12px; color: var(--txt-2); font-weight: 600; }
 .detail__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 16px; }
-.detail__overview { margin-top: 15px; font-size: 13.5px; line-height: 1.6; color: rgba(235, 238, 248, 0.84); max-width: 70ch; overflow-wrap: anywhere; }
+.detail__overview { margin-top: 15px; font-size: 13.5px; line-height: 1.6; color: rgba(235, 238, 248, 0.84); max-width: 70ch; overflow-wrap: break-word; word-break: normal; }
 .detail__overview.is-clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .detail__morebtn { margin-top: 6px; font-size: 12px; font-weight: 700; color: var(--accent-hi); }
 
 .detail__specs {
   margin-top: 16px;
-  padding: 14px 16px;
+  padding: 15px 16px;
   border-radius: var(--r-l);
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 13px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 14px 18px;
   overflow: hidden;
 }
 
-.spec-group__label { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--txt-3); margin-bottom: 6px; display: block; }
-.spec-pills { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.spec-pill { padding: 5px 10px; border-radius: var(--r-pill); font-size: 11.5px; font-weight: 600; background: rgba(255, 255, 255, 0.08); border: 1px solid var(--glass-border); color: var(--txt); display: inline-flex; align-items: center; gap: 5px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
-.spec-pill--action { cursor: pointer; }
-.spec-pill--action:hover { background: rgba(229, 9, 20, 0.24); border-color: var(--accent-hi); }
+.spec-group { min-width: 0; }
+.spec-group__label { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--txt-3); margin-bottom: 8px; display: block; }
+.spec-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
+.spec-pill {
+  padding: 6px 12px;
+  min-height: 30px;
+  border-radius: var(--r-pill);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--glass-border);
+  color: var(--txt);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+.spec-pill svg { width: 13px; height: 13px; flex: 0 0 auto; color: var(--accent-hi); }
+.spec-pill--note {
+  flex: 1 1 auto;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
+  border-radius: var(--r-m);
+  padding: 8px 12px;
+  line-height: 1.4;
+}
+.spec-pill--action { cursor: pointer; transition: background-color 0.18s, border-color 0.18s; }
+.spec-pill--action:hover,
+.spec-pill--action:focus-visible { background: rgba(229, 9, 20, 0.22); border-color: var(--accent-hi); }
 
-.detail__facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 14px; }
-.fact { padding: 11px 13px; border-radius: var(--r-m); background: rgba(255, 255, 255, 0.045); border: 1px solid var(--line); min-width: 0; overflow: hidden; }
+.detail__facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-top: 14px; }
+.fact { padding: 12px 14px; border-radius: var(--r-m); background: rgba(255, 255, 255, 0.045); border: 1px solid var(--line); min-width: 0; overflow: hidden; }
 .fact dt { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--txt-3); }
-.fact dd { margin: 4px 0 0; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+.fact dd { margin: 5px 0 0; font-size: 12.5px; font-weight: 600; line-height: 1.38; overflow-wrap: break-word; word-break: normal; }
 
 /* Episodes & Cast ---------------------------------------------------------- */
 .eps, .cast { display: flex; gap: 11px; overflow-x: auto; padding: 0 var(--gutter) 6px; }
@@ -1284,13 +1316,13 @@ h1, h2, h3, h4, p { margin: 0; }
 .ep__thumb img { width: 100%; height: 100%; object-fit: cover; }
 .ep__body { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; overflow: hidden; }
 .ep__no { font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent-hi); }
-.ep__name { margin-top: 2px; font-size: 12.5px; font-weight: 600; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.ep__name { margin-top: 2px; font-size: 12.5px; font-weight: 600; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: break-word; word-break: normal; }
 .ep__meta { margin-top: 3px; font-size: 10.5px; color: var(--txt-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .cast__item { flex: 0 0 auto; width: 76px; text-align: center; overflow: hidden; }
 .cast__pic { width: 62px; height: 62px; margin: 0 auto; border-radius: 50%; overflow: hidden; background: var(--ink-3); border: 1px solid var(--glass-border); }
 .cast__pic img { width: 100%; height: 100%; object-fit: cover; }
-.cast__name { margin-top: 6px; font-size: 11px; font-weight: 600; line-height: 1.2; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.cast__name { margin-top: 6px; font-size: 11px; font-weight: 600; line-height: 1.2; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: break-word; word-break: normal; }
 .cast__role { font-size: 9.5px; color: var(--txt-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Cinematic Video Player --------------------------------------------------- */
