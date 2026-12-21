@@ -7,7 +7,33 @@ const NATIVE = Boolean(window.VIVEK_NATIVE);
 if (NATIVE) document.body.classList.add('is-native');
 
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-const RECO_PREF_FALLBACK_AUDIO = ['English', 'Hindi', 'Telugu', 'Tamil', 'Japanese'];
+const RECO_PREF_FALLBACK_AUDIO = [
+  { val: 'original', label: 'Original Movie Language (Recommended)' },
+  { val: 'Telugu', label: 'Telugu' },
+  { val: 'Hindi', label: 'Hindi' },
+  { val: 'Tamil', label: 'Tamil' },
+  { val: 'English', label: 'English' },
+  { val: 'Japanese', label: 'Japanese' },
+];
+
+async function annotateOttBadges(root, items, sig) {
+  if (!root || !items || !items.length || typeof fetchWatchProviders !== 'function') return;
+  const provMap = await fetchWatchProviders(items.slice(0, 24), sig).catch(() => ({}));
+  if (sig && sig.aborted) return;
+  $$('.card[data-go]', root).forEach((card) => {
+    const key = String(card.dataset.go || '').replace('/', ':');
+    const hits = provMap[key];
+    if (!hits || !hits.length) return;
+    const box = $('.card__badges', card);
+    if (!box || box.querySelector('.chip--ott')) return;
+    const top = hits[0];
+    const badge = document.createElement('span');
+    badge.className = 'chip chip--ott';
+    badge.style.setProperty('--ott', top.color || '#fff');
+    badge.textContent = top.name;
+    box.appendChild(badge);
+  });
+}
 
 /* 1. Helpers --------------------------------------------------------------- */
 const timers = [];
@@ -432,6 +458,7 @@ async function viewHome(sig) {
       cleanupHero = bindHero(root);
       bindRows(root);
       hydrateImages(root);
+      annotateOttBadges(root, [...trendingItems.slice(0, 14), ...dayItems.slice(0, 10)], sig);
 
       /* Stream remaining shelves asynchronously without blocking Hero interactions */
       const moreWrap = $('#homeMoreRows', root);
@@ -1007,6 +1034,19 @@ async function viewTitle(type, id, sig) {
   const cast = (data.credits?.cast || []).slice(0, 14);
   const director = (data.credits?.crew || []).find((c) => c.job === 'Director');
   const resume = Progress.get({ type, id: data.id, season: 1, episode: 1 });
+  const origLangCode = data.original_language || '';
+  const spokenCodes = (data.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
+  const titleCtx = {
+    type,
+    id: data.id,
+    season: 1,
+    episode: 1,
+    title,
+    originalTitle,
+    year,
+    originalLanguage: origLangCode,
+    spokenLanguages: spokenCodes,
+  };
 
   const html = `
     <div class="detail">
@@ -1053,6 +1093,10 @@ async function viewTitle(type, id, sig) {
           <div>
             <div class="spec-group__label">Subtitles</div>
             <div class="spec-pills" id="specSubs"><span class="spec-pill">Checking streams...</span></div>
+          </div>
+          <div>
+            <div class="spec-group__label">Streaming On OTT</div>
+            <div class="spec-pills" id="specProviders"><span class="spec-pill">Checking OTT...</span></div>
           </div>
         </section>
 
@@ -1106,8 +1150,28 @@ async function viewTitle(type, id, sig) {
         mountSeasons(root, data, detailCtrl.signal);
       }
 
+      /* Resolve real OTT streaming providers from TMDB */
+      if (typeof fetchWatchProviders === 'function') {
+        fetchWatchProviders([{ id: data.id, type }], detailCtrl.signal)
+          .then((map) => {
+            if (detailCtrl.signal.aborted) return;
+            const provEl = $('#specProviders', root);
+            const hits = map[`${type}:${data.id}`] || [];
+            if (!provEl) return;
+            provEl.innerHTML = hits.length
+              ? hits
+                  .map(
+                    (h) =>
+                      `<a class="spec-pill spec-pill--action" href="#/platform/${esc(h.slug)}" style="border-color:${esc(h.color)}">${esc(h.name)}</a>`,
+                  )
+                  .join('')
+              : '<span class="spec-pill">Not listed on regional OTTs</span>';
+          })
+          .catch(() => {});
+      }
+
       /* Inspect actual source tracks honestly (never invent 4K or fake languages) */
-      resolveStreams({ type, id: data.id, season: 1, episode: 1, title, originalTitle, year }, { signal: detailCtrl.signal })
+      resolveStreams(titleCtx, { signal: detailCtrl.signal })
         .then((res) => {
           if (detailCtrl.signal.aborted) return;
           const streams = res.streams || [];
@@ -1122,7 +1186,7 @@ async function viewTitle(type, id, sig) {
             return;
           }
 
-          const groups = groupByAudio(streams);
+          const groups = groupByAudio(streams, titleCtx);
           if (audioEl) {
             audioEl.innerHTML = groups.length
               ? groups
@@ -1130,7 +1194,7 @@ async function viewTitle(type, id, sig) {
                     (g) => `<button type="button" class="spec-pill spec-pill--action" data-play-lang="${esc(g.key)}">${icon('audio')} ${esc(g.region ? `${g.lang} (${g.region})` : g.lang)}</button>`,
                   )
                   .join('')
-              : '<span class="spec-pill">Original audio</span>';
+              : '<span class="spec-pill">Unavailable</span>';
             $$('[data-play-lang]', audioEl).forEach((btn) => {
               btn.addEventListener('click', () => startPlayback(type, data.id, 1, 1, btn.dataset.playLang));
             });
@@ -1483,6 +1547,7 @@ const Player = {
   subNodes: [],
   sheetOpen: false,
   locked: false,
+  mini: false,
   fitMode: 0,
   zoom: 1,
   brightness: 100,
@@ -1499,6 +1564,7 @@ const Player = {
     this.badUrls = new Set();
     this.activeSub = 0;
     this.locked = false;
+    this.mini = false;
     this.fitMode = 0;
     this.zoom = 1;
     this.brightness = 100;
@@ -1512,6 +1578,17 @@ const Player = {
         <div class="player__tap" id="ptap">
           <div class="player__tapzone player__tapzone--l" id="pzl">${icon('rw10')}<span>-10s</span></div>
           <div class="player__tapzone player__tapzone--r" id="pzr">${icon('ff10')}<span>+10s</span></div>
+        </div>
+
+        <div class="pmini" id="pmini" aria-label="Minimized Player">
+          <div class="pmini__top">
+            <button type="button" class="pmini__btn" id="pminiExpand" aria-label="Expand player" title="Expand">${icon('expand')}</button>
+            <button type="button" class="pmini__btn" id="pminiClose" aria-label="Close mini player" title="Close">${icon('x')}</button>
+          </div>
+          <div class="pmini__bottom">
+            <span class="pmini__title">${esc(ctx.title)}</span>
+            <button type="button" class="pmini__btn" id="pminiPlay" aria-label="Play or Pause">${icon('play')}</button>
+          </div>
         </div>
 
         <div class="player__overlay" id="poverlay">
@@ -1536,7 +1613,7 @@ const Player = {
 
         <div class="pc" id="pcontrols">
           <div class="pc__top">
-            <button type="button" class="pcbtn" id="pback" aria-label="Close player">${icon('arrowLeft')}</button>
+            <button type="button" class="pcbtn" id="pback" aria-label="Minimize to mini player" title="Minimize">${icon('minimize')}</button>
             <div class="pc__title">
               <b>${esc(ctx.title)}</b>
               <span id="psub">${ctx.type === 'tv' ? `Season ${ctx.season || 1} · Episode ${ctx.episode || 1}` : esc(ctx.year || 'VIVEK CINEMA')}</span>
@@ -1544,6 +1621,7 @@ const Player = {
             <button type="button" class="pcbtn" id="plock" aria-label="Lock screen touches" title="Lock Controls">${icon('lock')}</button>
             ${ctx.type === 'tv' ? `<button type="button" class="pcbtn" id="pnext" aria-label="Next episode" title="Next Episode">${icon('forward')}</button>` : ''}
             <button type="button" class="pcbtn" id="psettings" aria-label="Playback settings" title="Settings">${icon('settings')}</button>
+            <button type="button" class="pcbtn" id="pcloseFull" aria-label="Close player" title="Close">${icon('x')}</button>
           </div>
 
           <div class="pc__center" aria-label="Playback Transport">
@@ -1600,6 +1678,41 @@ const Player = {
     this.bind();
     this.syncFullscreenIcon();
     this.load(this.loadSeq);
+  },
+
+  minimize() {
+    if (!this.el || this.mini) return;
+    this.mini = true;
+    if (this.sheetOpen) this.closeSheet();
+    if (this.locked) this.setLock(false);
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl && (fsEl === this.el || fsEl.contains(this.el))) {
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+    }
+    try {
+      screen.orientation?.unlock?.();
+    } catch {
+      /* noop */
+    }
+    this.el.classList.remove('is-fullscreen');
+    this.el.classList.add('is-mini');
+    this.el.style.height = '';
+    document.body.classList.remove('is-locked');
+    const mt = $('.pmini__title', this.el);
+    if (mt && this.ctx?.title) mt.textContent = this.ctx.title;
+  },
+
+  expand() {
+    if (!this.el || !this.mini) return;
+    this.mini = false;
+    this.el.classList.remove('is-mini');
+    document.body.classList.add('is-locked');
+    this.vpHandler?.();
+    this.showControls();
+    if (!playerPushed) {
+      history.pushState({ vp: 1 }, '', location.hash);
+      playerPushed = true;
+    }
   },
 
   close() {
@@ -1683,6 +1796,7 @@ const Player = {
     this.el = null;
     this.sheetOpen = false;
     this.locked = false;
+    this.mini = false;
     document.body.classList.remove('is-locked');
   },
 
@@ -1690,8 +1804,26 @@ const Player = {
     const ctx = this.ctx;
     this.loadCtrl = new AbortController();
     try {
-      const res = await resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal });
+      const metaPromise = ctx.originalLanguage
+        ? Promise.resolve(null)
+        : safe(tmdb(`/${ctx.type}/${ctx.id}`, {}, this.loadCtrl.signal));
+      const [res, meta] = await Promise.all([
+        resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal }),
+        metaPromise,
+      ]);
       if (seq !== this.loadSeq || !this.el) return;
+      if (meta && meta.id) {
+        ctx.title = meta.title || meta.name || ctx.title;
+        ctx.originalTitle = meta.original_title || meta.original_name || ctx.originalTitle || '';
+        ctx.originalLanguage = meta.original_language || ctx.originalLanguage || '';
+        ctx.spokenLanguages = (meta.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
+        ctx.poster = meta.poster_path || ctx.poster || '';
+        ctx.backdrop = meta.backdrop_path || ctx.backdrop || '';
+        const bEl = $('.pc__title b', this.el);
+        if (bEl) bEl.textContent = ctx.title;
+        const mEl = $('.pmini__title', this.el);
+        if (mEl) mEl.textContent = ctx.title;
+      }
       this.streams = res.streams || [];
       if (!this.streams.length) {
         this.streams = await resolveFromCatalogue(ctx, this.loadCtrl.signal);
@@ -1711,7 +1843,7 @@ const Player = {
   },
 
   pickDefault() {
-    const groups = groupByAudio(this.streams || []);
+    const groups = groupByAudio(this.streams || [], this.ctx);
     if (this.audioKey) {
       const exact = groups.find((g) => g.key === this.audioKey);
       if (exact && exact.streams.length) return exact.streams[0];
@@ -1727,7 +1859,7 @@ const Player = {
     const seqAtStart = this.loadSeq;
     const keep = opts.keep || null;
     this.current = stream;
-    this.audioKey = audioInfo(stream).key;
+    this.audioKey = audioInfo(stream, this.ctx).key;
     this.hlsNetRetries = 0;
     this.hlsMediaRetries = 0;
     clearTimeout(this.watchdogTimer);
@@ -1828,7 +1960,7 @@ const Player = {
   },
 
   audioMenu() {
-    return groupByAudio(this.streams || []);
+    return groupByAudio(this.streams || [], this.ctx);
   },
 
   activeGroup() {
@@ -2173,7 +2305,32 @@ const Player = {
     const video = this.video;
     const stage = $('#pstage', el);
 
-    $('#pback', el).addEventListener('click', () => closePlayerUI());
+    $('#pback', el).addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      minimizePlayerUI();
+    });
+    $('#pcloseFull', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closePlayerUI();
+    });
+    $('#pminiExpand', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.expand();
+    });
+    $('#pminiClose', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closePlayerUI();
+    });
+    $('#pminiPlay', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.togglePlay();
+    });
+    stage.addEventListener('click', (ev) => {
+      if (this.mini && !ev.target.closest('.pmini__btn, .pchrome, .pcbtn')) {
+        this.expand();
+      }
+    });
+
     $('#pplay', el).addEventListener('click', () => this.togglePlay());
     $('#pplayCenter', el)?.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -2306,6 +2463,10 @@ const Player = {
     /* Sync Player height cleanly to mobile visualViewport (prevents Chrome toolbar/fullscreen bottom drop) */
     const syncViewport = () => {
       if (!this.el) return;
+      if (this.mini) {
+        this.el.style.height = '';
+        return;
+      }
       const inNativeFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
       if (inNativeFs) {
         this.el.style.height = '';
@@ -2340,8 +2501,10 @@ const Player = {
       const html = icon(playing ? 'pause' : 'play');
       const b = $('#pplay', el);
       const c = $('#pplayCenter', el);
+      const m = $('#pminiPlay', el);
       if (b) b.innerHTML = html;
       if (c) c.innerHTML = html;
+      if (m) m.innerHTML = html;
     };
 
     /* Single Video Event Pipeline */
@@ -2391,8 +2554,9 @@ const Player = {
       if (!this.el) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
       const k = ev.key;
-      if (k === 'Escape') closePlayerUI();
-      else if (k === ' ' || k === 'k') {
+      if (k === 'Escape') {
+        if (!this.mini) minimizePlayerUI();
+      } else if (k === ' ' || k === 'k') {
         ev.preventDefault();
         this.togglePlay();
       } else if (k === 'ArrowRight') this.seekBy(10);
@@ -2638,6 +2802,7 @@ function toggleFullscreen(el, stage) {
 
 /* Player History Stack Integration */
 let playerPushed = false;
+let ignoreNextPop = false;
 function openPlayer(ctx, { push = true } = {}) {
   if (Player.el) Player.close();
   if (push) {
@@ -2647,9 +2812,23 @@ function openPlayer(ctx, { push = true } = {}) {
   Player.open(ctx);
 }
 
+function minimizePlayerUI() {
+  if (!Player.el) return;
+  if (playerPushed) {
+    playerPushed = false;
+    ignoreNextPop = true;
+    history.back();
+  }
+  Player.minimize();
+}
+
 function closePlayerUI() {
-  if (playerPushed) history.back();
-  else Player.close();
+  if (playerPushed) {
+    playerPushed = false;
+    ignoreNextPop = true;
+    history.back();
+  }
+  Player.close();
 }
 
 /* 12. Hash Router & Navigation --------------------------------------------- */
@@ -2679,11 +2858,11 @@ function setActiveTab(path) {
 }
 
 async function renderRoute() {
-  if (Player.el) {
+  if (Player.el && !Player.mini) {
     playerPushed = false;
-    Player.close();
+    Player.minimize();
   }
-  document.body.classList.remove('is-locked');
+  if (!Player.el || Player.mini) document.body.classList.remove('is-locked');
 
   const { path, params, parts } = parseHash();
   const root = viewRoot();
@@ -2844,6 +3023,8 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     preferredAudioKey,
     title: domTitle,
     originalTitle: cachedDetail?.original_title || cachedDetail?.original_name || '',
+    originalLanguage: cachedDetail?.original_language || '',
+    spokenLanguages: (cachedDetail?.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean),
     poster: cachedDetail?.poster_path || '',
     backdrop: cachedDetail?.backdrop_path || '',
     year: (cachedDetail?.release_date || cachedDetail?.first_air_date || '').slice(0, 4),
@@ -2860,11 +3041,15 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
         if (!d || !Player.el || !Player.ctx || Player.ctx.id !== id) return;
         Player.ctx.title = d.title || d.name || Player.ctx.title;
         Player.ctx.originalTitle = d.original_title || d.original_name || '';
+        Player.ctx.originalLanguage = d.original_language || '';
+        Player.ctx.spokenLanguages = (d.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
         Player.ctx.poster = d.poster_path || '';
         Player.ctx.backdrop = d.backdrop_path || '';
         Player.ctx.year = (d.release_date || d.first_air_date || '').slice(0, 4);
         const titleEl = $('.pc__title b', Player.el);
+        const miniTitleEl = $('.pmini__title', Player.el);
         if (titleEl) titleEl.textContent = Player.ctx.title;
+        if (miniTitleEl) miniTitleEl.textContent = Player.ctx.title;
       })
       .catch(() => {});
   }
@@ -2881,7 +3066,7 @@ function openProfileModal() {
     <div>
       <label class="spec-group__label" for="prefAudio">Default Audio Preference</label>
       <select id="prefAudio" class="filter-select" style="width:100%">
-        ${RECO_PREF_FALLBACK_AUDIO.map((a) => `<option value="${a}" ${prefs.audio === a ? 'selected' : ''}>${a}</option>`).join('')}
+        ${RECO_PREF_FALLBACK_AUDIO.map((a) => `<option value="${esc(a.val)}" ${prefs.audio === a.val ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}
       </select>
     </div>
     <div>
@@ -2969,12 +3154,12 @@ function bindHeader() {
     }),
   );
 
-  /* Ensure header/tabbar links always dismiss player if active */
+  /* Ensure header/tabbar links minimize expanded player instead of killing mini playback */
   $$('#topbar a, #tabbar a, #foot a').forEach((a) =>
     a.addEventListener('click', () => {
-      if (Player.el) {
+      if (Player.el && !Player.mini) {
         playerPushed = false;
-        Player.close();
+        Player.minimize();
       }
     }),
   );
@@ -3029,9 +3214,13 @@ function boot() {
 
   window.addEventListener('hashchange', () => renderRoute());
   window.addEventListener('popstate', () => {
-    if (Player.el) {
+    if (ignoreNextPop) {
+      ignoreNextPop = false;
+      return;
+    }
+    if (Player.el && !Player.mini) {
       playerPushed = false;
-      Player.close();
+      Player.minimize();
       return;
     }
     navFromPop = true;
@@ -3041,7 +3230,7 @@ function boot() {
   window.addEventListener('scroll', () => {
     clearTimeout(saveScrollTimer);
     saveScrollTimer = setTimeout(() => {
-      if (!Player.el) scrollMem.set(location.hash || '#/', window.scrollY);
+      if (!Player.el || Player.mini) scrollMem.set(location.hash || '#/', window.scrollY);
     }, 120);
   }, { passive: true });
 

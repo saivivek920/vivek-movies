@@ -212,6 +212,8 @@ const ICONS = {
   settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.08A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.08A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.08A1.7 1.7 0 0 0 10.1 3V3a2 2 0 1 1 4 0v.08a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.08a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.08A1.7 1.7 0 0 0 19.4 15z"/>',
   fullscreen: '<path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/>',
   fullscreenExit: '<path d="M8 3v3a2 2 0 0 1-2 2H3M16 3v3a2 2 0 0 0 2 2h3M8 21v-3a2 2 0 0 0-2-2H3M16 21v-3a2 2 0 0 1 2-2h3"/>',
+  minimize: '<path d="M6 9l6 6 6-6"/>',
+  expand: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   unlock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.8"/>',
   fit: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10v4M17 10v4M7 12h2M15 12h2"/>',
@@ -392,7 +394,7 @@ const Quality = {
 const Prefs = {
   defaults() {
     return {
-      audio: 'English',
+      audio: 'original',
       language: '',
       autoplayNext: true,
     };
@@ -651,7 +653,7 @@ const DISPLAY_LANG = {
   de: 'German', it: 'Italian', pt: 'Portuguese', zh: 'Chinese',
 };
 
-function audioInfo(stream) {
+function audioInfo(stream, ctx = null) {
   const raw = String((stream && stream.label) || '').trim();
   const match = raw.match(/^([^-–—()]+?)\s*[-–—]\s*(.+)$/);
   const code = ((match ? match[1] : raw) || 'Original').trim();
@@ -659,6 +661,13 @@ function audioInfo(stream) {
   const region = lang.match(/\(([^)]+)\)/);
   lang = lang.replace(/\([^)]*\)/g, '').replace(/\s+/g, ' ').trim() || 'Original';
   if (/^(stream|catalogue|server|auto)$/i.test(lang)) lang = 'Original';
+
+  const origCode = ctx && ctx.originalLanguage ? String(ctx.originalLanguage).toLowerCase() : '';
+  const origName = DISPLAY_LANG[origCode] || '';
+  if (lang === 'Original' && origName) {
+    lang = origName;
+  }
+
   const key = lang.toLowerCase() + (region ? `:${region[1].toLowerCase()}` : '');
   return { code, lang, region: region ? region[1] : '', key };
 }
@@ -670,28 +679,103 @@ function langCode(name) {
   return (LANG_CODES[word] || word.slice(0, 2) || 'AU').toUpperCase();
 }
 
-function groupByAudio(streams) {
+function groupByAudio(streams, ctx = null) {
+  const origCode = ctx && ctx.originalLanguage ? String(ctx.originalLanguage).toLowerCase() : '';
+  const spoken = Array.isArray(ctx && ctx.spokenLanguages)
+    ? ctx.spokenLanguages.map((x) => String(x).toLowerCase())
+    : [];
+  const INDIAN_LANGS = new Set(['te', 'hi', 'ta', 'ml', 'kn', 'mr', 'bn', 'pa', 'gu', 'ur']);
+  const origName = DISPLAY_LANG[origCode] || '';
+
+  /* Upstream MovieBox often tags default/non-dubbed Indian rips as "Alpha - English".
+     Never show bogus "English" unless TMDB confirms English OR English is the sole stream for non-Indian dubs. */
+  const englishLikelyVerified =
+    !origCode ||
+    origCode === 'en' ||
+    spoken.includes('en');
+
+  const rawEntries = (streams || [])
+    .filter((s) => s && s.url)
+    .map((s) => ({ stream: s, info: audioInfo(s, ctx) }));
+
+  const hasNonEnglishTrack = rawEntries.some((e) => e.info.lang.toLowerCase() !== 'english');
+  const shouldSuppressFalseEnglish =
+    !englishLikelyVerified &&
+    INDIAN_LANGS.has(origCode);
+
   const map = new Map();
-  (streams || []).forEach((s) => {
-    if (!s || !s.url) return;
-    const info = audioInfo(s);
-    let group = map.get(info.key);
-    if (!group) {
-      group = { key: info.key, code: info.code, lang: info.lang, region: info.region, streams: [] };
-      map.set(info.key, group);
+  rawEntries.forEach(({ stream, info }) => {
+    let fixedInfo = info;
+    if (shouldSuppressFalseEnglish && fixedInfo.lang.toLowerCase() === 'english') {
+      if (hasNonEnglishTrack) return; /* Drop bogus duplicate English slot when real Indian tracks exist */
+      if (origName) {
+        fixedInfo = { ...fixedInfo, lang: `${origName} (Original)`, key: origName.toLowerCase() };
+      }
     }
-    group.streams.push(s);
+    let group = map.get(fixedInfo.key);
+    if (!group) {
+      group = { key: fixedInfo.key, code: fixedInfo.code, lang: fixedInfo.lang, region: fixedInfo.region, streams: [] };
+      map.set(fixedInfo.key, group);
+    }
+    group.streams.push(stream);
   });
+
+  /* Fallback safety: if filtering somehow removed everything, keep original un-filtered streams */
+  if (!map.size && rawEntries.length) {
+    rawEntries.forEach(({ stream, info }) => {
+      let group = map.get(info.key);
+      if (!group) {
+        group = { key: info.key, code: info.code, lang: info.lang, region: info.region, streams: [] };
+        map.set(info.key, group);
+      }
+      group.streams.push(stream);
+    });
+  }
+
   const groups = [...map.values()];
   groups.forEach((g) => g.streams.sort((a, b) => (b.height || 0) - (a.height || 0)));
-  const prefLang = Prefs.get().audio || 'English';
+  const prefLang = Prefs.get().audio || 'original';
+  const targetLang = prefLang === 'original' ? (origName || 'English') : prefLang;
+
   groups.sort((a, b) => {
-    const aPref = new RegExp(prefLang, 'i').test(a.lang) ? 2 : /english|hindi|telugu|tamil/i.test(a.lang) ? 1 : 0;
-    const bPref = new RegExp(prefLang, 'i').test(b.lang) ? 2 : /english|hindi|telugu|tamil/i.test(b.lang) ? 1 : 0;
+    const aOrig = origName && a.lang.toLowerCase().startsWith(origName.toLowerCase()) ? 1 : 0;
+    const bOrig = origName && b.lang.toLowerCase().startsWith(origName.toLowerCase()) ? 1 : 0;
+    const aPref = new RegExp(targetLang, 'i').test(a.lang) ? 3 : aOrig ? 2 : /telugu|hindi|tamil|english/i.test(a.lang) ? 1 : 0;
+    const bPref = new RegExp(targetLang, 'i').test(b.lang) ? 3 : bOrig ? 2 : /telugu|hindi|tamil|english/i.test(b.lang) ? 1 : 0;
     if (aPref !== bPref) return bPref - aPref;
     return (b.streams[0]?.height || 0) - (a.streams[0]?.height || 0);
   });
   return groups;
+}
+
+const providerCache = new Map();
+async function fetchWatchProviders(items, signal = null) {
+  const keys = [...new Set((items || []).filter((x) => x && x.id).map((x) => `${x.type}:${x.id}`))];
+  const missing = keys.filter((k) => !providerCache.has(k));
+  if (missing.length) {
+    const base = USE_LOCAL_TMDB_PROXY ? '/api/providers' : `${RENDER_HOST}/api/providers`;
+    try {
+      const ctrl = new AbortController();
+      const onAbort = () => ctrl.abort();
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => ctrl.abort(), 9000);
+      const res = await fetch(`${base}?ids=${encodeURIComponent(missing.slice(0, 24).join(','))}`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (res.ok) {
+        const json = await res.json();
+        missing.slice(0, 24).forEach((k) => cacheSetBounded(providerCache, k, json[k] || [], 400));
+      }
+    } catch {
+      /* ignore non-critical enrichment failure */
+    }
+  }
+  const out = {};
+  keys.forEach((k) => {
+    const v = providerCache.get(k);
+    if (v && v.length) out[k] = v;
+  });
+  return out;
 }
 
 function closestQuality(group, height) {

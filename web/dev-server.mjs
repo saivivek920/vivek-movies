@@ -279,6 +279,59 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  /* Batch verified OTT provider lookup (/api/providers?ids=movie:123,tv:456) */
+  if (url.pathname === '/api/providers') {
+    const rawIds = String(url.searchParams.get('ids') || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^(movie|tv):\d+$/.test(s))
+      .slice(0, 24);
+    const PROVIDER_MAP = {
+      8: { slug: 'netflix', name: 'Netflix', mark: 'N', color: '#e50914' },
+      119: { slug: 'prime', name: 'Prime', mark: 'PV', color: '#00a8e1' },
+      9: { slug: 'prime', name: 'Prime', mark: 'PV', color: '#00a8e1' },
+      2336: { slug: 'jiohotstar', name: 'Hotstar', mark: 'JH', color: '#3b82f6' },
+      122: { slug: 'jiohotstar', name: 'Hotstar', mark: 'JH', color: '#3b82f6' },
+      232: { slug: 'zee5', name: 'ZEE5', mark: 'Z5', color: '#a855f7' },
+      237: { slug: 'sonyliv', name: 'SonyLIV', mark: 'SL', color: '#f97316' },
+      350: { slug: 'appletv', name: 'Apple TV+', mark: 'TV+', color: '#e2e8f0' },
+      1899: { slug: 'hbomax', name: 'Max', mark: 'MAX', color: '#7c3aed' },
+      283: { slug: 'crunchyroll', name: 'Crunchyroll', mark: 'CR', color: '#ff6d00' },
+    };
+    const out = {};
+    await Promise.allSettled(
+      rawIds.map(async (key) => {
+        const [kind, id] = key.split(':');
+        const r = await apiCache.getOrLoad(`wp:${key}`, 6 * 3600 * 1000, async () => {
+          return await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${id}/watch/providers?api_key=${TMDB_KEY}`, 9000);
+        });
+        if (!r || r.status !== 200) return;
+        const parsed = JSON.parse(r.body.toString('utf8'));
+        const resMap = parsed?.results || {};
+        const pool = [...(resMap.IN?.flatrate || []), ...(resMap.US?.flatrate || [])];
+        const seen = new Set();
+        const hits = [];
+        for (const p of pool) {
+          const mapped = PROVIDER_MAP[p.provider_id];
+          if (mapped && !seen.has(mapped.slug)) {
+            seen.add(mapped.slug);
+            hits.push(mapped);
+          }
+        }
+        if (hits.length) out[key] = hits.slice(0, 3);
+      }),
+    );
+    const body = Buffer.from(JSON.stringify(out));
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(body.length),
+      'access-control-allow-origin': '*',
+      'cache-control': 'public, max-age=600',
+    });
+    res.end(body);
+    return;
+  }
+
   /* Resolver, VOD & Subtitle Proxies */
   for (const rule of PROXY_RULES) {
     const clean = rule.prefix.replace(/\/$/, '');
