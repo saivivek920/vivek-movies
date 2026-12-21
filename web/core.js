@@ -15,7 +15,11 @@ const CFG = {
   BRAND: 'VIVEK CINEMA',
   KEY: '0cf86c54213b53cde3a962cefaa89d90',
   API: USE_LOCAL_TMDB_PROXY ? '/api/tmdb' : 'https://api.themoviedb.org/3',
-  IMG: 'https://image.tmdb.org/t/p',
+  IMG: USE_LOCAL_TMDB_PROXY
+    ? '/img'
+    : typeof window !== 'undefined' && window.VIVEK_NATIVE
+      ? 'https://vivek-movies.onrender.com/img'
+      : 'https://image.tmdb.org/t/p',
   LANG: 'en-US',
   RESOLVERS: ['/api2/', '/api3/'],
   SUBS: 'https://embed.reelsdownload.online/api/subs/vtt?',
@@ -25,6 +29,22 @@ const CFG = {
   MAX_PROGRESS: 40,
   MAX_CACHE: 320,
 };
+
+let hlsLoaderPromise = null;
+function ensureHls() {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (hlsLoaderPromise) return hlsLoaderPromise;
+  hlsLoaderPromise = new Promise((resolve) => {
+    const s = document.createElement('script');
+    s.src = 'hls.min.js';
+    s.async = true;
+    s.onload = () => resolve(window.Hls || null);
+    s.onerror = () => resolve(null);
+    document.head.appendChild(s);
+  });
+  return hlsLoaderPromise;
+}
 
 const PLATFORMS = [
   {
@@ -449,7 +469,7 @@ function peekTmdb(path, params = {}) {
   return null;
 }
 
-async function fetchJsonTimed(url, timeoutMs = 8000) {
+async function fetchJsonTimed(url, timeoutMs = 15000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -492,15 +512,15 @@ async function tmdb(path, params = {}, signal = null) {
       let data = null;
       if (urls.length > 1 && typeof Promise.any === 'function') {
         try {
-          data = await Promise.any(urls.map((u) => fetchJsonTimed(u, 9000)));
+          data = await Promise.any(urls.map((u) => fetchJsonTimed(u, 12000)));
         } catch {
-          data = await fetchJsonTimed(urls[0], 10000);
+          data = await fetchJsonTimed(urls[0], 15000);
         }
       } else {
         try {
-          data = await fetchJsonTimed(urls[0], 8000);
+          data = await fetchJsonTimed(urls[0], 15000);
         } catch {
-          data = await fetchJsonTimed(urls[0], 8000);
+          data = await fetchJsonTimed(urls[0], 15000);
         }
       }
       cacheSetBounded(tmdbResolved, key, data);

@@ -258,15 +258,20 @@ const server = http.createServer(async (req, res) => {
     const upstreamUrl = `https://api.themoviedb.org/3${tmdbPath}?${sorted.toString()}`;
     const cacheKey = `tmdb:${tmdbPath}?${sorted.toString()}`;
     try {
-      const r = await apiCache.getOrLoad(cacheKey, 15 * 60 * 1000, () => fetchWithRetry(upstreamUrl, 12000));
-      const gz = zlib.gzipSync(r.body);
+      const r = await apiCache.getOrLoad(cacheKey, 15 * 60 * 1000, async () => {
+        const resUp = await fetchWithRetry(upstreamUrl, 12000);
+        return { ...resUp, gz: resUp.status === 200 ? zlib.gzipSync(resUp.body) : null };
+      });
+      const useGz = Boolean(r.gz && String(req.headers['accept-encoding'] || '').includes('gzip'));
+      const payload = useGz ? r.gz : r.body;
       res.writeHead(r.status, {
         'content-type': 'application/json; charset=utf-8',
-        'content-encoding': 'gzip',
+        'content-length': String(payload.length),
+        ...(useGz ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding' } : {}),
         'access-control-allow-origin': '*',
         'cache-control': 'public, max-age=180',
       });
-      res.end(gz);
+      res.end(payload);
     } catch {
       res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
       res.end('{"error":"tmdb_upstream"}');

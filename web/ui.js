@@ -343,14 +343,24 @@ function studioTilesHTML() {
 async function viewHome(sig) {
   const prefLang = Prefs.get().language || '';
   const historySeed = Progress.list()[0] || Object.values(MyList.all() || {})[0] || null;
+  const snap = LS.get('vm.homeSnap', null);
 
   /* Critical Fold Only: 2 fast calls (or 0ms cache hit) */
-  const [trending, trendingDay] = await Promise.all([
+  let [trending, trendingDay] = await Promise.all([
     safe(LISTS.trending(sig)),
     safe(LISTS.trendingDay(sig)),
   ]);
 
-  const trendingItems = normList(trending);
+  let trendingItems = normList(trending);
+  let dayItems = normList(trendingDay);
+
+  if (trendingItems.length && dayItems.length) {
+    LS.set('vm.homeSnap', { ts: Date.now(), trending, trendingDay });
+  } else if (!trendingItems.length && snap && snap.trending) {
+    trendingItems = normList(snap.trending);
+    if (!dayItems.length && snap.trendingDay) dayItems = normList(snap.trendingDay);
+  }
+
   const continueList = Progress.list().filter((p) => p.d > 0 && p.t > 10 && p.t / p.d < 0.97);
 
   const continueRow = continueList.length
@@ -386,13 +396,22 @@ async function viewHome(sig) {
       <a class="chipbtn" href="#/hubs">Studios</a>
     </div>`;
 
+  const offlineBanner = !trendingItems.length
+    ? `<div style="padding:calc(var(--header-h) + 28px) var(--gutter) 12px">${emptyHTML(
+        'Connecting to VIVEK CINEMA...',
+        'Server is waking up or mobile data is slow. Tap Retry to load the latest titles.',
+        '<button type="button" class="btn btn--primary btn--sm" data-reload>Retry Now</button>',
+        'refresh',
+      )}</div>`
+    : '';
+
   const html = `
     <div class="view--flush">
-      ${heroHTML(trendingItems)}
+      ${trendingItems.length ? heroHTML(trendingItems) : offlineBanner}
       <main class="main">
         ${quickCats}
         ${rowHTML('Trending Now', trendingItems.slice(0, 14), { wide: true, icon: 'flame', more: '#/browse' })}
-        ${rowHTML('Top 10 Today', normList(trendingDay).slice(0, 10), { ranked: true, icon: 'trend' })}
+        ${rowHTML('Top 10 Today', dayItems.slice(0, 10), { ranked: true, icon: 'trend' })}
         ${continueRow}
         <section class="section">
           <div class="section__head">
@@ -401,7 +420,7 @@ async function viewHome(sig) {
           </div>
           ${studioTilesHTML()}
         </section>
-        <div id="homeMoreRows">${skeletonRows(2)}</div>
+        <div id="homeMoreRows">${trendingItems.length ? skeletonRows(2) : ''}</div>
       </main>
     </div>`;
 
@@ -1534,9 +1553,10 @@ const Player = {
     return [...pool].sort((a, b) => (b.height || 0) - (a.height || 0))[0] || this.streams[0];
   },
 
-  playStream(stream, opts = {}) {
+  async playStream(stream, opts = {}) {
     const video = this.video;
     if (!video || !stream) return;
+    const seqAtStart = this.loadSeq;
     const keep = opts.keep || null;
     this.current = stream;
     this.audioKey = audioInfo(stream).key;
@@ -1588,8 +1608,11 @@ const Player = {
     video.addEventListener('loadedmetadata', onReady, { once: true });
 
     const isHls = stream.type === 'hls' || /\.m3u8(\?|$)/i.test(stream.url);
-    if (isHls && window.Hls && window.Hls.isSupported()) {
-      const hls = new window.Hls({
+    const HlsCtor = isHls ? await ensureHls() : null;
+    if (seqAtStart !== this.loadSeq || !this.video || this.current !== stream) return;
+
+    if (isHls && HlsCtor && HlsCtor.isSupported()) {
+      const hls = new HlsCtor({
         maxBufferLength: 45,
         maxMaxBufferLength: 120,
         enableWorker: true,
@@ -1599,17 +1622,17 @@ const Player = {
       this.hls = hls;
       hls.loadSource(stream.url);
       hls.attachMedia(video);
-      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
         if (!keep) video.play().catch(() => this.showControls());
       });
-      hls.on(window.Hls.Events.ERROR, (_e, d) => {
+      hls.on(HlsCtor.Events.ERROR, (_e, d) => {
         if (!d || !d.fatal) return;
-        if (d.type === window.Hls.ErrorTypes.NETWORK_ERROR && this.hlsNetRetries < 1) {
+        if (d.type === HlsCtor.ErrorTypes.NETWORK_ERROR && this.hlsNetRetries < 1) {
           this.hlsNetRetries += 1;
           hls.startLoad();
           return;
         }
-        if (d.type === window.Hls.ErrorTypes.MEDIA_ERROR && this.hlsMediaRetries < 1) {
+        if (d.type === HlsCtor.ErrorTypes.MEDIA_ERROR && this.hlsMediaRetries < 1) {
           this.hlsMediaRetries += 1;
           hls.recoverMediaError();
           return;
@@ -2353,6 +2376,12 @@ function setActiveTab(path) {
 }
 
 async function renderRoute() {
+  if (Player.el) {
+    playerPushed = false;
+    Player.close();
+  }
+  document.body.classList.remove('is-locked');
+
   const { path, params, parts } = parseHash();
   const root = viewRoot();
   if (!root) return;
@@ -2414,7 +2443,6 @@ async function renderRoute() {
   root.classList.toggle('view--flush', Boolean(view.flush));
   if (view.mount) view.mount(root);
   if (view.unmount) activeUnmount = view.unmount;
-  bindClicks(root);
   hydrateImages(root);
 
   if (savedY > 0) requestAnimationFrame(() => window.scrollTo({ top: savedY, behavior: 'auto' }));
@@ -2631,6 +2659,16 @@ function bindHeader() {
     }),
   );
 
+  /* Ensure header/tabbar links always dismiss player if active */
+  $$('#topbar a, #tabbar a, #foot a').forEach((a) =>
+    a.addEventListener('click', () => {
+      if (Player.el) {
+        playerPushed = false;
+        Player.close();
+      }
+    }),
+  );
+
   document.addEventListener('keydown', (ev) => {
     if (ev.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
       ev.preventDefault();
@@ -2643,9 +2681,10 @@ function bindHeader() {
 function boot() {
   bindHeader();
 
-  /* Single capture-phase image fade-in & broken-artwork handler (0 per-card listeners) */
+  /* Single capture-phase click/image delegation bound ONCE for lifetime of app */
   const rootEl = viewRoot();
   if (rootEl) {
+    bindClicks(rootEl);
     rootEl.addEventListener(
       'load',
       (ev) => {
@@ -2696,8 +2735,9 @@ function boot() {
     }, 120);
   }, { passive: true });
 
-  if (!location.hash) location.hash = '#/';
+  if (!location.hash) history.replaceState(null, '', '#/');
   renderRoute();
+  window.__vivekReady = true;
 
   if (NATIVE && window.VivekNative && window.VivekNative.ready) {
     try {

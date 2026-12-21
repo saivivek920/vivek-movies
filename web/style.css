@@ -777,6 +777,7 @@ h1, h2, h3, h4, p { margin: 0; }
   background: rgba(255, 255, 255, 0.94);
   color: #12060a;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.2s, transform 0.2s var(--ease);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
   z-index: 3;
@@ -882,6 +883,7 @@ h1, h2, h3, h4, p { margin: 0; }
   width: 34px;
   height: 34px;
   opacity: 0.95;
+  pointer-events: auto;
   background: rgba(255, 255, 255, 0.16);
   border: 1px solid rgba(255, 255, 255, 0.3);
   color: #fff;
@@ -894,7 +896,7 @@ h1, h2, h3, h4, p { margin: 0; }
     border-color: rgba(255, 255, 255, 0.3);
     box-shadow: 0 16px 38px rgba(0, 0, 0, 0.72), 0 0 20px rgba(229, 9, 20, 0.18);
   }
-  .card:hover .card__play { opacity: 1; background: var(--accent); color: #fff; }
+  .card:hover .card__play { opacity: 1; pointer-events: auto; background: var(--accent); color: #fff; }
 }
 
 /* Explore Studios Translucent Glass Pills (Zero scroll blur overhead) ---- */
