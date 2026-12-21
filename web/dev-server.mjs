@@ -522,6 +522,30 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  /* Protected Live TV Channels catalog (/api/live) */
+  if (url.pathname === '/api/live') {
+    if (!requireApiGuard(req, res, 'live', 120)) return;
+    try {
+      const liveAsset = readStaticAsset(path.join(ROOT, 'live.json'));
+      if (!liveAsset) {
+        sendJsonError(req, res, 404, 'live_unavailable');
+        return;
+      }
+      const useGz = Boolean(liveAsset.gz && String(req.headers['accept-encoding'] || '').includes('gzip'));
+      const payload = useGz ? liveAsset.gz : liveAsset.buf;
+      res.writeHead(200, apiHeaders(req, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(payload.length),
+        ...(useGz ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding, Origin' } : {}),
+        'cache-control': 'private, max-age=1800',
+      }));
+      res.end(payload);
+    } catch {
+      sendJsonError(req, res, 500, 'live_error');
+    }
+    return;
+  }
+
   /* Resolver, VOD & Subtitle Proxies */
   for (const rule of PROXY_RULES) {
     const clean = rule.prefix.replace(/\/$/, '');

@@ -227,6 +227,8 @@ const ICONS = {
   download: '<path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/>',
   dots: '<circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.6" fill="currentColor" stroke="none"/>',
   trash: '<path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/><path d="M9 7V4h6v3"/>',
+  radio: '<circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.5 18.5a9 9 0 0 1 0-13M18.5 5.5a9 9 0 0 1 0 13"/>',
+  tv: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 21h8M12 18v3"/>',
 };
 
 function icon(name, cls = '') {
@@ -1128,4 +1130,46 @@ function pickBestTrailer(videos, data = {}) {
   }
   return best;
 }
+
+/* --------------------------------------------------------------------------
+   7. Live TV Channels Catalogue & Helpers
+   -------------------------------------------------------------------------- */
+let liveCache = null;
+let liveInflight = null;
+
+async function loadLiveChannels(signal = null) {
+  if (liveCache) return liveCache;
+  if (liveInflight) return raceCallerSignal(liveInflight, signal);
+  liveInflight = (async () => {
+    try {
+      const res = await apiFetch(`${SERVER_ORIGIN}/api/live`, { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const list = await res.json();
+      liveCache = Array.isArray(list) ? list.filter((c) => c && c.id && Array.isArray(c.urls) && c.urls.length) : [];
+      return liveCache;
+    } finally {
+      liveInflight = null;
+    }
+  })();
+  return raceCallerSignal(liveInflight, signal);
+}
+
+function liveBucketCounts(list) {
+  const counts = new Map();
+  (list || []).forEach((c) => {
+    const b = c.bucket || 'More';
+    counts.set(b, (counts.get(b) || 0) + 1);
+  });
+  return Array.from(counts.entries())
+    .map(([bucket, count]) => ({ bucket, count }))
+    .sort((a, b) => b.count - a.count);
+}
+
+function channelInitials(name) {
+  const words = String(name || '').replace(/[^A-Za-z0-9 ]/g, ' ').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return 'TV';
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
+
 

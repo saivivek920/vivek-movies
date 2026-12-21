@@ -26,7 +26,7 @@
       media="print"
       onload="this.media='all'"
     />
-    <link rel="stylesheet" href="style.css?v=31" />
+    <link rel="stylesheet" href="style.css?v=32" />
   </head>
   <body>
     <header class="topbar" id="topbar">
@@ -46,6 +46,7 @@
           <a class="topnav__link" href="#/movies">Movies</a>
           <a class="topnav__link" href="#/series">Series</a>
           <a class="topnav__link" href="#/anime">Anime</a>
+          <a class="topnav__link topnav__link--live" href="#/live"><span class="live-dot" aria-hidden="true"></span>Live TV</a>
           <a class="topnav__link" href="#/hubs">Studios</a>
         </nav>
 
@@ -106,6 +107,7 @@
             <a href="#/movies">Movies</a>
             <a href="#/series">Series</a>
             <a href="#/anime">Anime</a>
+            <a href="#/live">Live TV</a>
             <a href="#/hubs">Studios</a>
             <a href="#/search">Search</a>
             <a href="#/list">My List</a>
@@ -134,6 +136,15 @@
           </svg>
         </span>
         <span class="tabbar__label">Search</span>
+      </a>
+      <a class="tabbar__item tabbar__item--live" href="#/live" data-tab="/live">
+        <span class="tabbar__ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
+            <path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.5 18.5a9 9 0 0 1 0-13M18.5 5.5a9 9 0 0 1 0 13" />
+          </svg>
+        </span>
+        <span class="tabbar__label">Live TV</span>
       </a>
       <a class="tabbar__item" href="#/hubs" data-tab="/hubs">
         <span class="tabbar__ico" aria-hidden="true">
@@ -171,7 +182,7 @@
 
     <div class="toasts" id="toasts" aria-live="polite"></div>
 
-    <script src="core.js?v=31"></script>
-    <script src="ui.js?v=31"></script>
+    <script src="core.js?v=32"></script>
+    <script src="ui.js?v=32"></script>
   </body>
 </html>

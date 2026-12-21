@@ -414,6 +414,7 @@ async function viewHome(sig) {
   const quickCats = `
     <div class="quick-cats" aria-label="Quick Categories">
       <a class="chipbtn is-active" href="#/">All</a>
+      <a class="chipbtn chipbtn--live" href="#/live"><span class="live-dot" aria-hidden="true"></span>Live TV</a>
       <a class="chipbtn" href="#/movies">Movies</a>
       <a class="chipbtn" href="#/series">Series</a>
       <a class="chipbtn" href="#/anime">Anime</a>
@@ -474,14 +475,19 @@ async function viewHome(sig) {
         safe(LISTS.tamil(sig)),
         safe(LISTS.moviesTop(sig)),
         historySeed ? safe(tmdb(`/${historySeed.type}/${historySeed.id}/recommendations`, {}, sig)) : Promise.resolve({}),
-      ]).then(([movies, newReleases, series, anime, telugu, hindi, tamil, topMovies, recs]) => {
+        safe(loadLiveChannels(sig)),
+      ]).then(([movies, newReleases, series, anime, telugu, hindi, tamil, topMovies, recs, liveList]) => {
         if (sig.aborted || !document.body.contains(moreWrap)) return;
         const recItems = normList(recs);
         const madeForYou = recItems.length
           ? rowHTML(`Recommended · Because You Watched ${historySeed.title || 'Recently'}`, recItems.slice(0, 14), { icon: 'sparkles' })
           : rowHTML('Made for Your Screen', normList(topMovies).slice(0, 14), { icon: 'sparkles', more: '#/movies?sort=top' });
 
+        const channels = Array.isArray(liveList) ? liveList : [];
+        const liveHtml = channels.length ? homeLiveSectionHTML(channels) : '';
+
         moreWrap.innerHTML = [
+          liveHtml,
           madeForYou,
           rowHTML('Popular Movies', normList(movies).slice(0, 14), { more: '#/movies' }),
           rowHTML('New Releases', normList(newReleases).slice(0, 14), { more: '#/movies' }),
@@ -497,6 +503,7 @@ async function viewHome(sig) {
         ].join('');
 
         bindRows(moreWrap);
+        if (channels.length) bindHomeLiveShelf(moreWrap, channels);
         hydrateImages(moreWrap);
       });
     },
@@ -1510,6 +1517,273 @@ async function viewList() {
   };
 }
 
+/* 9b. Live TV Channels Hub & Home Shelf ------------------------------------ */
+function channelCardHTML(c, compact = false) {
+  const init = esc(channelInitials(c.name));
+  const sub = [c.bucket || c.cat, c.lang].filter(Boolean).join(' · ');
+  return `
+    <button type="button" class="ch-card ${compact ? 'ch-card--compact' : ''}" data-live="${esc(c.id)}" aria-label="Watch ${esc(c.name)} Live">
+      <span class="ch-card__thumb">
+        ${
+          c.logo
+            ? `<img src="${esc(c.logo)}" alt="${esc(c.name)}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
+            : `<span class="ch-card__initials">${init}</span>`
+        }
+        <span class="ch-card__badge"><i></i>LIVE</span>
+      </span>
+      <span class="ch-card__name">${esc(c.name)}</span>
+      ${sub ? `<span class="ch-card__meta">${esc(sub)}</span>` : ''}
+    </button>`;
+}
+
+function pickHomeLiveChannels(channels, cat = 'Featured') {
+  const list = Array.isArray(channels) ? channels : [];
+  if (cat === 'Telugu' || cat === 'Hindi' || cat === 'Tamil' || cat === 'English') {
+    const byLang = list.filter((c) => String(c.lang || '').toLowerCase() === cat.toLowerCase());
+    return byLang.sort((a, b) => (b.logo ? 1 : 0) - (a.logo ? 1 : 0)).slice(0, 18);
+  }
+  if (cat !== 'Featured') {
+    const byBucket = list.filter((c) => String(c.bucket || '').toLowerCase() === cat.toLowerCase());
+    return byBucket.sort((a, b) => (b.logo ? 1 : 0) - (a.logo ? 1 : 0)).slice(0, 18);
+  }
+  const mix = ['Sports', 'News', 'Movies', 'Entertainment', 'Music'];
+  const out = [];
+  const seen = new Set();
+  mix.forEach((b) => {
+    list
+      .filter((c) => c.bucket === b && c.logo && !seen.has(c.id))
+      .slice(0, 4)
+      .forEach((c) => {
+        if (out.length < 18) {
+          seen.add(c.id);
+          out.push(c);
+        }
+      });
+  });
+  return out;
+}
+
+function homeLiveSectionHTML(channels) {
+  const cats = ['Featured', 'Sports', 'News', 'Movies', 'Entertainment', 'Music', 'Telugu', 'Hindi'];
+  const items = pickHomeLiveChannels(channels, 'Featured');
+  return `
+    <section class="section" id="homeLiveSection">
+      <div class="section__head">
+        <h2 class="section__title">${icon('radio')}Live TV Channels</h2>
+        <a class="section__more" href="#/live">All ${channels.length} Channels ${icon('chevronRight')}</a>
+      </div>
+      <div class="chips live-pills" role="tablist" aria-label="Live Channel Categories">
+        ${cats
+          .map(
+            (cat, i) =>
+              `<button type="button" class="chipbtn ${i === 0 ? 'is-active' : ''}" data-live-home-cat="${esc(cat)}">${cat === 'Featured' ? 'All Live' : esc(cat)}</button>`,
+          )
+          .join('')}
+      </div>
+      <div class="row">
+        <button class="row__nav row__nav--prev" type="button" data-scroll="-1" aria-label="Scroll left">${icon('chevronLeft')}</button>
+        <div class="row__track" id="homeLiveTrack">
+          ${items.map((c) => channelCardHTML(c, true)).join('')}
+        </div>
+        <button class="row__nav row__nav--next" type="button" data-scroll="1" aria-label="Scroll right">${icon('chevronRight')}</button>
+      </div>
+    </section>`;
+}
+
+function bindHomeLiveShelf(root, channels) {
+  const sec = $('#homeLiveSection', root);
+  if (!sec) return;
+  const track = $('#homeLiveTrack', sec);
+  const btns = $$('[data-live-home-cat]', sec);
+  btns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      btns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      const picked = pickHomeLiveChannels(channels, btn.dataset.liveHomeCat || 'Featured');
+      if (track) {
+        track.innerHTML = picked.map((c) => channelCardHTML(c, true)).join('');
+        track.scrollTo({ left: 0, behavior: 'auto' });
+      }
+    });
+  });
+}
+
+async function startLivePlayback(channelId) {
+  let channels = [];
+  try {
+    channels = await loadLiveChannels();
+  } catch {
+    channels = [];
+  }
+  const ch = channels.find((c) => c.id === channelId);
+  if (!ch || !ch.urls || !ch.urls.length) {
+    toast('Channel stream not found');
+    return;
+  }
+  openPlayer({
+    type: 'live',
+    id: ch.id,
+    title: ch.name,
+    category: ch.bucket || ch.cat || 'Live',
+    lang: ch.lang || '',
+    year: `${ch.bucket || ch.cat || 'Live'} · ${ch.lang || 'TV'} · LIVE`,
+    poster: ch.logo || '',
+    backdrop: ch.logo || '',
+    liveUrls: ch.urls,
+  });
+}
+
+async function viewLive(params, sig, directId = '') {
+  const channels = await safe(loadLiveChannels(sig));
+  if (sig.aborted) return { html: '', mount() {} };
+
+  const list = Array.isArray(channels) ? channels : [];
+  if (!list.length) {
+    return {
+      html: `<div class="page" style="padding-top:40px">${emptyHTML('Live TV Unavailable', 'Channel guide could not be loaded right now. Please try again.', '<button type="button" class="btn btn--primary btn--sm" data-reload>Retry</button>', 'radio')}</div>`,
+      mount() {},
+    };
+  }
+
+  let activeBucket = params.get('bucket') || 'All';
+  let activeLang = params.get('lang') || 'All';
+  let queryTerm = params.get('q') || '';
+  let limit = 120;
+
+  const buckets = liveBucketCounts(list);
+  const langCounts = new Map();
+  list.forEach((c) => {
+    const l = c.lang || 'Other';
+    langCounts.set(l, (langCounts.get(l) || 0) + 1);
+  });
+  const languages = Array.from(langCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([name]) => name);
+  const quickLangs = ['All', 'Telugu', 'Hindi', 'English', 'Tamil', 'Malayalam', 'Kannada'].filter(
+    (l) => l === 'All' || langCounts.has(l),
+  );
+
+  const html = `
+    <div class="page">
+      <div class="live-head-row">
+        <div>
+          <h1 class="page__title" style="display:flex;align-items:center;gap:10px">
+            <span class="live-dot" style="width:10px;height:10px" aria-hidden="true"></span> Live TV
+          </h1>
+          <p class="page__sub" id="liveSub">${list.length} live channels across Sports, News, Movies, Music &amp; Regional</p>
+        </div>
+        <label class="live-search" aria-label="Search live channels">
+          ${icon('search')}
+          <input type="search" id="liveSearchInput" placeholder="Search channel, sports, news..." value="${esc(queryTerm)}" />
+        </label>
+      </div>
+
+      <div class="chips" id="liveBucketBar" style="margin-inline:calc(-1 * var(--gutter));padding-inline:var(--gutter)" role="tablist" aria-label="Live TV Categories">
+        <button type="button" class="chipbtn ${activeBucket === 'All' ? 'is-active' : ''}" data-live-bucket="All">All (${list.length})</button>
+        ${buckets
+          .map(
+            (b) =>
+              `<button type="button" class="chipbtn ${activeBucket === b.bucket ? 'is-active' : ''}" data-live-bucket="${esc(b.bucket)}">${esc(b.bucket)} (${b.count})</button>`,
+          )
+          .join('')}
+      </div>
+
+      <div class="filter-bar" style="margin-top:10px">
+        <div class="chips" id="liveLangBar" style="margin:0;padding:0">
+          ${quickLangs
+            .map(
+              (l) =>
+                `<button type="button" class="chipbtn ${activeLang === l ? 'is-active' : ''}" data-live-lang="${esc(l)}">${l === 'All' ? 'All Languages' : esc(l)}</button>`,
+            )
+            .join('')}
+        </div>
+        <select class="filter-select" id="liveLangSelect" aria-label="Filter channel language">
+          <option value="All">All Languages (${languages.length})</option>
+          ${languages.map((l) => `<option value="${esc(l)}" ${activeLang === l ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+        </select>
+      </div>
+
+      <div class="channel-grid" id="liveGrid"></div>
+      <div id="liveMoreBox" style="display:flex;justify-content:center;margin-top:20px"></div>
+    </div>`;
+
+  return {
+    html,
+    mount(root) {
+      const grid = $('#liveGrid', root);
+      const moreBox = $('#liveMoreBox', root);
+      const subEl = $('#liveSub', root);
+      const searchEl = $('#liveSearchInput', root);
+      const langSel = $('#liveLangSelect', root);
+
+      const render = () => {
+        const q = queryTerm.trim().toLowerCase();
+        const filtered = list.filter((c) => {
+          if (activeBucket !== 'All' && c.bucket !== activeBucket) return false;
+          if (activeLang !== 'All' && String(c.lang || '').toLowerCase() !== activeLang.toLowerCase()) return false;
+          if (q && !`${c.name} ${c.cat} ${c.bucket} ${c.lang}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+
+        if (subEl) subEl.textContent = `Showing ${filtered.length} of ${list.length} channels`;
+        if (!filtered.length) {
+          grid.innerHTML = `<div style="grid-column:1/-1">${emptyHTML('No channels match', 'Try clearing filters or choosing another language.', '', 'radio')}</div>`;
+          moreBox.innerHTML = '';
+          return;
+        }
+        const visible = filtered.slice(0, limit);
+        grid.innerHTML = visible.map((c) => channelCardHTML(c, false)).join('');
+        moreBox.innerHTML =
+          filtered.length > limit
+            ? `<button type="button" class="btn btn--glass btn--sm" id="liveShowMore">Show More (${filtered.length - limit} remaining)</button>`
+            : '';
+        $('#liveShowMore', moreBox)?.addEventListener('click', () => {
+          limit += 120;
+          render();
+        });
+      };
+
+      $$('[data-live-bucket]', root).forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeBucket = btn.dataset.liveBucket || 'All';
+          limit = 120;
+          $$('[data-live-bucket]', root).forEach((b) => b.classList.toggle('is-active', b === btn));
+          render();
+        });
+      });
+
+      const setLang = (val) => {
+        activeLang = val || 'All';
+        limit = 120;
+        if (langSel) langSel.value = activeLang;
+        $$('[data-live-lang]', root).forEach((b) => b.classList.toggle('is-active', b.dataset.liveLang === activeLang));
+        render();
+      };
+
+      $$('[data-live-lang]', root).forEach((btn) => {
+        btn.addEventListener('click', () => setLang(btn.dataset.liveLang));
+      });
+      langSel?.addEventListener('change', () => setLang(langSel.value));
+
+      let deb = null;
+      searchEl?.addEventListener('input', () => {
+        clearTimeout(deb);
+        deb = setTimeout(() => {
+          queryTerm = searchEl.value || '';
+          limit = 120;
+          render();
+        }, 120);
+      });
+
+      render();
+
+      if (directId) {
+        const decodedId = decodeURIComponent(directId);
+        startLivePlayback(decodedId);
+      }
+    },
+  };
+}
+
 /* 10. Fixed Catalogue Fallback (splits $$$ groups & skips recaps/share pages) */
 async function resolveFromCatalogue(ctx, signal = null) {
   if (!CFG.CMS) return [];
@@ -1638,7 +1912,7 @@ const Player = {
     this.brightness = 100;
 
     const root = document.createElement('div');
-    root.className = 'player show-controls';
+    root.className = `player show-controls${ctx.type === 'live' ? ' is-live' : ''}`;
     root.id = 'playerRoot';
     root.innerHTML = `
       <div class="player__stage" id="pstage">
@@ -1663,7 +1937,7 @@ const Player = {
         <div class="player__overlay" id="poverlay">
           <div class="player__overlay-inner">
             <div class="spinner"></div>
-            <h3>Connecting stream...</h3>
+            <h3>${ctx.type === 'live' ? 'Tuning Live Channel...' : 'Connecting stream...'}</h3>
             <p id="poverlayMsg">${esc(ctx.title)}</p>
           </div>
         </div>
@@ -1688,7 +1962,7 @@ const Player = {
               <span id="psub">${ctx.type === 'tv' ? `Season ${ctx.season || 1} · Episode ${ctx.episode || 1}` : esc(ctx.year || 'VIVEK CINEMA')}</span>
             </div>
             <button type="button" class="pcbtn" id="plock" aria-label="Lock screen touches" title="Lock Controls">${icon('lock')}</button>
-            ${ctx.type === 'tv' ? `<button type="button" class="pcbtn" id="pnext" aria-label="Next episode" title="Next Episode">${icon('forward')}</button>` : ''}
+            ${ctx.type === 'tv' || ctx.type === 'live' ? `<button type="button" class="pcbtn" id="pnext" aria-label="${ctx.type === 'live' ? 'Next channel' : 'Next episode'}" title="${ctx.type === 'live' ? 'Next Channel' : 'Next Episode'}">${icon('forward')}</button>` : ''}
             <button type="button" class="pcbtn" id="psettings" aria-label="Playback settings" title="Settings">${icon('settings')}</button>
             <button type="button" class="pcbtn" id="pcloseFull" aria-label="Close player" title="Close">${icon('x')}</button>
           </div>
@@ -1882,6 +2156,25 @@ const Player = {
 
   async load(seq) {
     const ctx = this.ctx;
+    if (ctx.type === 'live') {
+      const rawUrls = Array.isArray(ctx.liveUrls) ? ctx.liveUrls : [];
+      this.streams = rawUrls.map((u, idx) => ({
+        url: u,
+        type: /\.m3u8(\?|$)/i.test(u) || !/\.mp4(\?|$)/i.test(u) ? 'hls' : 'mp4',
+        label: ctx.lang || 'Live',
+        quality: idx === 0 ? 'LIVE' : `LIVE ${idx + 1}`,
+        height: 1080,
+        tracks: [],
+        provider: ctx.category || 'Live TV',
+        isMirror: idx > 0,
+      }));
+      if (!this.streams.length) {
+        this.fail('Channel offline', 'No live stream URL is available for this channel right now.');
+        return;
+      }
+      this.playStream(this.streams[0]);
+      return;
+    }
     this.loadCtrl = new AbortController();
     try {
       const metaPromise = ctx.originalLanguage
@@ -2354,7 +2647,7 @@ const Player = {
   saveProgress(force = false) {
     const video = this.video;
     const ctx = this.ctx;
-    if (!video || !ctx) return;
+    if (!video || !ctx || ctx.type === 'live') return;
     const t = video.currentTime;
     const d = video.duration;
     if (!Number.isFinite(t) || t < 3 || !Number.isFinite(d) || d <= 0) return;
@@ -3043,7 +3336,16 @@ const Player = {
 
   async playNext() {
     const ctx = this.ctx;
-    if (!ctx || ctx.type !== 'tv') return;
+    if (!ctx) return;
+    if (ctx.type === 'live') {
+      const list = await safe(loadLiveChannels());
+      if (!Array.isArray(list) || !list.length) return;
+      const curIdx = list.findIndex((c) => c.id === ctx.id);
+      const nextCh = list[(curIdx + 1) % list.length];
+      if (nextCh) startLivePlayback(nextCh.id);
+      return;
+    }
+    if (ctx.type !== 'tv') return;
     openPlayer({ ...ctx, episode: (ctx.episode || 1) + 1, episodeTitle: '' }, { push: false });
   },
 
@@ -3227,6 +3529,7 @@ async function renderRoute() {
     else if (parts[0] === 'movies') view = await viewBrowse('movies', params, sig);
     else if (parts[0] === 'series') view = await viewBrowse('series', params, sig);
     else if (parts[0] === 'anime') view = await viewBrowse('anime', params, sig);
+    else if (parts[0] === 'live') view = await viewLive(params, sig, parts[1] || '');
     else if (parts[0] === 'browse') view = await viewBrowse(params.get('type') === 'tv' ? 'series' : 'movies', params, sig);
     else if (parts[0] === 'hubs') view = await viewHubs(sig);
     else if (parts[0] === 'platform') view = await viewPlatform(parts[1] || 'netflix', sig);
@@ -3262,6 +3565,14 @@ function bindClicks(root) {
     const reload = ev.target.closest('[data-reload]');
     if (reload) {
       renderRoute();
+      return;
+    }
+
+    const liveBtn = ev.target.closest('[data-live]');
+    if (liveBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      startLivePlayback(liveBtn.dataset.live);
       return;
     }
 
@@ -3531,6 +3842,14 @@ function boot() {
           return;
         }
         imgNode.style.opacity = '0';
+        const thumb = imgNode.closest('.ch-card__thumb');
+        if (thumb && !thumb.querySelector('.ch-card__initials')) {
+          const fb = document.createElement('span');
+          fb.className = 'ch-card__initials';
+          fb.textContent = channelInitials(imgNode.getAttribute('alt') || 'TV');
+          thumb.appendChild(fb);
+          return;
+        }
         const frame = imgNode.closest('.card__frame');
         if (frame && !frame.querySelector('.card__fallback')) {
           const fb = document.createElement('div');
