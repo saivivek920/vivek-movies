@@ -1656,6 +1656,9 @@ const Player = {
           </div>
 
           <div class="pc__bottom">
+            <div class="pc__mob-meta">
+              <span class="pc__time pc__time--mob" id="ptimeMob"><b>0:00</b> / 0:00</span>
+            </div>
             <div class="pc__bar" id="pbar" role="slider" aria-label="Seek timeline">
               <div class="pc__bar-track">
                 <div class="pc__buffered" id="pbuf"></div>
@@ -1719,9 +1722,12 @@ const Player = {
     } catch {
       /* noop */
     }
-    this.el.classList.remove('is-fullscreen');
+    this.el.classList.remove('is-fullscreen', 'is-rotated-fs');
     this.el.classList.add('is-mini');
     this.el.style.height = '';
+    this.el.style.top = '';
+    this.el.style.removeProperty('--fs-w');
+    this.el.style.removeProperty('--fs-h');
     document.body.classList.remove('is-locked');
     const mt = $('.pmini__title', this.el);
     if (mt && this.ctx?.title) mt.textContent = this.ctx.title;
@@ -1775,7 +1781,9 @@ const Player = {
     }
     if (this.vpHandler) {
       window.removeEventListener('resize', this.vpHandler);
+      window.removeEventListener('orientationchange', this.vpHandler);
       window.visualViewport?.removeEventListener('resize', this.vpHandler);
+      window.visualViewport?.removeEventListener('scroll', this.vpHandler);
       this.vpHandler = null;
     }
 
@@ -2414,8 +2422,10 @@ const Player = {
         return;
       }
       const rect = tap.getBoundingClientRect();
-      const x = ev.clientX - rect.left;
-      const zone = x < rect.width * 0.3 ? 'l' : x > rect.width * 0.7 ? 'r' : 'c';
+      const rot = el.classList.contains('is-rotated-fs');
+      const span = rot ? rect.height : rect.width;
+      const pos = rot ? ev.clientY - rect.top : ev.clientX - rect.left;
+      const zone = pos < span * 0.3 ? 'l' : pos > span * 0.7 ? 'r' : 'c';
       const now = Date.now();
       if (zone !== 'c' && zone === lastZone && now - lastAt < 340) {
         clearTimeout(tapTimer);
@@ -2439,8 +2449,11 @@ const Player = {
     let dragging = false;
     const ratioFrom = (ev) => {
       const rect = bar.getBoundingClientRect();
-      const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
-      return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const p = ev.touches ? ev.touches[0] : ev;
+      if (el.classList.contains('is-rotated-fs')) {
+        return Math.min(1, Math.max(0, (p.clientY - rect.top) / (rect.height || 1)));
+      }
+      return Math.min(1, Math.max(0, (p.clientX - rect.left) / (rect.width || 1)));
     };
     const preview = (ratio) => {
       const d = video.duration || 0;
@@ -2485,31 +2498,54 @@ const Player = {
     $('#pfull', el).addEventListener('click', () => toggleFullscreen(el, stage));
     $('#psheetClose', el).addEventListener('click', () => this.closeSheet());
 
-    /* Sync Player height cleanly to mobile visualViewport (prevents Chrome toolbar/fullscreen bottom drop) */
+    /* Sync Player cleanly to mobile visualViewport & handle CSS rotated landscape fallback */
     const syncViewport = () => {
       if (!this.el) return;
       if (this.mini) {
+        this.el.classList.remove('is-rotated-fs');
+        this.el.style.removeProperty('--fs-w');
+        this.el.style.removeProperty('--fs-h');
+        this.el.style.height = '';
+        this.el.style.top = '';
+        return;
+      }
+      const vv = window.visualViewport;
+      const vw = vv ? vv.width : window.innerWidth;
+      const vh = vv ? vv.height : window.innerHeight;
+      const isFs = this.el.classList.contains('is-fullscreen');
+      if (isFs && vh > vw && vw > 120) {
+        this.el.classList.add('is-rotated-fs');
+        this.el.style.setProperty('--fs-w', `${Math.round(vh)}px`);
+        this.el.style.setProperty('--fs-h', `${Math.round(vw)}px`);
+        this.el.style.top = '';
         this.el.style.height = '';
         return;
       }
+      this.el.classList.remove('is-rotated-fs');
+      this.el.style.removeProperty('--fs-w');
+      this.el.style.removeProperty('--fs-h');
       const inNativeFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
       if (inNativeFs) {
+        this.el.style.top = '';
         this.el.style.height = '';
         return;
       }
-      const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+      this.el.style.top = vv && vv.offsetTop ? `${Math.round(vv.offsetTop)}px` : '';
       if (vh > 180) this.el.style.height = `${Math.round(vh)}px`;
     };
     this.vpHandler = syncViewport;
     syncViewport();
     window.addEventListener('resize', this.vpHandler, { passive: true });
+    window.addEventListener('orientationchange', this.vpHandler, { passive: true });
     window.visualViewport?.addEventListener('resize', this.vpHandler, { passive: true });
+    window.visualViewport?.addEventListener('scroll', this.vpHandler, { passive: true });
 
     /* Sync symbol + landscape orientation on browser fullscreenchange */
     this.fsHandler = () => {
       const nativeFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
       el.classList.toggle('is-fullscreen', nativeFs);
       if (!nativeFs) {
+        el.classList.remove('is-rotated-fs');
         try {
           screen.orientation?.unlock?.();
         } catch {
@@ -2552,7 +2588,10 @@ const Player = {
       const pct = d ? (video.currentTime / d) * 100 : 0;
       $('#pplayed', el).style.width = `${pct}%`;
       $('#pthumb', el).style.left = `${pct}%`;
-      $('#ptime', el).innerHTML = `<b>${fmtClock(video.currentTime)}</b> / ${fmtClock(d)}`;
+      const clockHtml = `<b>${fmtClock(video.currentTime)}</b> / ${fmtClock(d)}`;
+      $('#ptime', el).innerHTML = clockHtml;
+      const tm = $('#ptimeMob', el);
+      if (tm) tm.innerHTML = clockHtml;
       this.maybeUpNext();
     });
     video.addEventListener('progress', () => {
@@ -2776,7 +2815,7 @@ function toggleFullscreen(el, stage) {
   const active = Boolean(fsEl || target?.classList?.contains('is-fullscreen'));
 
   if (active) {
-    target?.classList?.remove('is-fullscreen');
+    target?.classList?.remove('is-fullscreen', 'is-rotated-fs');
     if (fsEl) {
       (doc.exitFullscreen || doc.webkitExitFullscreen)?.call(doc)?.catch?.(() => {});
     }
@@ -2785,6 +2824,7 @@ function toggleFullscreen(el, stage) {
     } catch {
       /* noop */
     }
+    Player.vpHandler?.();
     Player.syncFullscreenIcon();
     return;
   }
@@ -2823,6 +2863,9 @@ function toggleFullscreen(el, stage) {
       /* noop */
     }
   }
+
+  Player.vpHandler?.();
+  setTimeout(() => Player.vpHandler?.(), 160);
 }
 
 /* Player History Stack Integration */
