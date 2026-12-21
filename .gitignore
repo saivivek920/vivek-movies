@@ -1,7 +1,5 @@
-node_modules/
-dist/
-.env
-.env.local
-server/data/
+apk-orig/
+apk-unpacked/
+out-app/
 *.log
 .DS_Store

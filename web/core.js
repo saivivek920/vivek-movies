@@ -1,0 +1,821 @@
+/* ==========================================================================
+   VIVEK CINEMA — Core Data, Stores, Metadata & Multi-Mirror Stream Engine
+   Vanilla ES2020, bounded LRU caches, AbortController support, multi-audio MP4/HLS.
+   ========================================================================== */
+
+const USE_LOCAL_TMDB_PROXY =
+  typeof window !== 'undefined' &&
+  !window.VIVEK_NATIVE &&
+  typeof location !== 'undefined' &&
+  (location.hostname === '127.0.0.1' ||
+    location.hostname === 'localhost' ||
+    location.hostname.endsWith('.onrender.com'));
+
+const CFG = {
+  BRAND: 'VIVEK CINEMA',
+  KEY: '0cf86c54213b53cde3a962cefaa89d90',
+  API: USE_LOCAL_TMDB_PROXY ? '/api/tmdb' : 'https://api.themoviedb.org/3',
+  IMG: 'https://image.tmdb.org/t/p',
+  LANG: 'en-US',
+  RESOLVERS: ['/api2/', '/api3/'],
+  SUBS: 'https://embed.reelsdownload.online/api/subs/vtt?',
+  CMS: '/api/provide/vod/',
+  STREAM_HOST: 'https://embed.reelsdownload.online',
+  REGION: 'IN',
+  MAX_PROGRESS: 40,
+  MAX_CACHE: 320,
+};
+
+const PLATFORMS = [
+  {
+    slug: 'netflix',
+    name: 'Netflix',
+    mark: 'NETFLIX',
+    short: 'N',
+    providers: '8',
+    region: 'IN',
+    accent: '#e50914',
+    accent2: '#b20710',
+    glow: 'rgba(229, 9, 20, 0.42)',
+    tag: 'Trending · Top 10 · Originals',
+    eyebrow: 'Studio Collection · Cinema & Series',
+    theme: 'netflix',
+  },
+  {
+    slug: 'prime',
+    name: 'Prime Video',
+    mark: 'PRIME',
+    short: 'PV',
+    providers: '119|9',
+    region: 'IN',
+    accent: '#00a8e1',
+    accent2: '#1d4ed8',
+    glow: 'rgba(0, 168, 225, 0.42)',
+    tag: 'Originals · Multi-Language',
+    eyebrow: 'Studio Collection · Prime Cinema',
+    theme: 'prime',
+    langs: [
+      { code: '', name: 'All Languages' },
+      { code: 'hi', name: 'Hindi' },
+      { code: 'te', name: 'Telugu' },
+      { code: 'ta', name: 'Tamil' },
+      { code: 'en', name: 'English' },
+    ],
+  },
+  {
+    slug: 'jiohotstar',
+    name: 'JioHotstar',
+    mark: 'HOTSTAR',
+    short: 'JH',
+    providers: '2336|122',
+    region: 'IN',
+    accent: '#2563eb',
+    accent2: '#7c3aed',
+    glow: 'rgba(59, 130, 246, 0.42)',
+    tag: 'Specials · Regional · Blockbusters',
+    eyebrow: 'Studio Collection · India Hub',
+    theme: 'jiohotstar',
+    langs: [
+      { code: '', name: 'All Languages' },
+      { code: 'hi', name: 'Hindi' },
+      { code: 'te', name: 'Telugu' },
+      { code: 'ta', name: 'Tamil' },
+      { code: 'ml', name: 'Malayalam' },
+      { code: 'en', name: 'English' },
+    ],
+  },
+  {
+    slug: 'zee5',
+    name: 'ZEE5',
+    mark: 'ZEE5',
+    short: 'Z5',
+    providers: '232',
+    region: 'IN',
+    accent: '#a855f7',
+    accent2: '#6d28d9',
+    glow: 'rgba(168, 85, 247, 0.42)',
+    tag: 'Regional Cinema · Originals',
+    eyebrow: 'Studio Collection · Indian Hits',
+    theme: 'zee5',
+    langs: [
+      { code: '', name: 'All Languages' },
+      { code: 'hi', name: 'Hindi' },
+      { code: 'te', name: 'Telugu' },
+      { code: 'ta', name: 'Tamil' },
+      { code: 'mr', name: 'Marathi' },
+    ],
+  },
+  {
+    slug: 'sonyliv',
+    name: 'SonyLIV',
+    mark: 'SONYLIV',
+    short: 'SL',
+    providers: '237',
+    region: 'IN',
+    accent: '#f97316',
+    accent2: '#ea580c',
+    glow: 'rgba(249, 115, 22, 0.42)',
+    tag: 'Thrillers · Drama · Originals',
+    eyebrow: 'Studio Collection · High-Stakes Drama',
+    theme: 'sonyliv',
+  },
+  {
+    slug: 'appletv',
+    name: 'Apple TV+',
+    mark: 'APPLE TV+',
+    short: 'TV+',
+    providers: '350',
+    region: 'US',
+    accent: '#e5e7eb',
+    accent2: '#94a3b8',
+    glow: 'rgba(226, 232, 240, 0.3)',
+    tag: 'Apple Originals · Prestige',
+    eyebrow: 'Studio Collection · Minimalist Prestige',
+    theme: 'appletv',
+  },
+  {
+    slug: 'hbomax',
+    name: 'HBO Max',
+    mark: 'MAX',
+    short: 'MAX',
+    providers: '1899',
+    region: 'US',
+    accent: '#7c3aed',
+    accent2: '#4338ca',
+    glow: 'rgba(124, 58, 237, 0.42)',
+    tag: 'Max Originals · Award Winners',
+    eyebrow: 'Studio Collection · Prestige Series',
+    theme: 'hbomax',
+  },
+  {
+    slug: 'crunchyroll',
+    name: 'Crunchyroll',
+    mark: 'CRUNCHYROLL',
+    short: 'CR',
+    providers: '283',
+    region: 'US',
+    accent: '#ff6d00',
+    accent2: '#f47521',
+    glow: 'rgba(244, 117, 33, 0.45)',
+    tag: 'Anime · Simulcasts · Films',
+    eyebrow: 'Studio Collection · Anime Universe',
+    theme: 'crunchyroll',
+  },
+];
+
+/* --------------------------------------------------------------------------
+   1. Vector Icons (Lucide-inspired crisp strokes)
+   -------------------------------------------------------------------------- */
+const ICONS = {
+  play: '<path d="M7 4.5v15l13-7.5z" fill="currentColor" stroke="none"/>',
+  pause: '<rect x="6.5" y="4.5" width="4" height="15" rx="1" fill="currentColor" stroke="none"/><rect x="13.5" y="4.5" width="4" height="15" rx="1" fill="currentColor" stroke="none"/>',
+  back: '<path d="M15 18l-6-6 6-6"/>',
+  forward: '<path d="M9 18l6-6-6-6"/>',
+  arrowLeft: '<path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/>',
+  arrowRight: '<path d="M5 12h14"/><path d="M12 5l7 7-7 7"/>',
+  chevronLeft: '<path d="M15 18l-6-6 6-6"/>',
+  chevronRight: '<path d="M9 18l6-6-6-6"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+  home: '<path d="M4 10.5L12 4l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z"/>',
+  film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
+  tv: '<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 3l4 4 4-4"/>',
+  sparkles: '<path d="M12 3l1.8 4.7L18.5 9.5 13.8 11.3 12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
+  bookmark: '<path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4.2L5 20V5a1 1 0 0 1 1-1z"/>',
+  bookmarkFill: '<path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4.2L5 20V5a1 1 0 0 1 1-1z" fill="currentColor"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  check: '<path d="M20 6L9 17l-5-5"/>',
+  x: '<path d="M18 6L6 18M6 6l12 12"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
+  star: '<path d="M12 3.5l2.7 5.7 6.3.9-4.6 4.4 1.1 6.2L12 17.8l-5.5 2.9 1.1-6.2L3 10.1l6.3-.9z" fill="currentColor" stroke="none"/>',
+  volume: '<path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 6a9 9 0 0 1 0 12"/>',
+  mute: '<path d="M11 5L6 9H3v6h3l5 4z"/><path d="M16 9l5 6M21 9l-5 6"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.08A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.08A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.08A1.7 1.7 0 0 0 10.1 3V3a2 2 0 1 1 4 0v.08a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.08a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.08A1.7 1.7 0 0 0 19.4 15z"/>',
+  fullscreen: '<path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/>',
+  fullscreenExit: '<path d="M8 3v3a2 2 0 0 1-2 2H3M16 3v3a2 2 0 0 0 2 2h3M8 21v-3a2 2 0 0 0-2-2H3M16 21v-3a2 2 0 0 1 2-2h3"/>',
+  pip: '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="6" rx="1" fill="currentColor" stroke="none"/>',
+  subtitle: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 14h4M13 14h4M7 10h2M11 10h6"/>',
+  audio: '<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/>',
+  quality: '<path d="M3 7h18v10H3z"/><path d="M7 12h2M11 12h2M15 12h2"/>',
+  speed: '<path d="M12 21a9 9 0 1 0-9-9"/><path d="M12 12l4-3"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18z"/>',
+  trend: '<path d="M3 17l6-6 4 4 7-7"/><path d="M14 8h6v6"/>',
+  flame: '<path d="M12 3c3 4 5 5.5 5 9a5 5 0 0 1-10 0c0-1.5.5-2.6 1.5-4 .3 1.2 1 2 2 2.4C10 8.6 11 5.6 12 3z"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
+  share: '<path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7"/><path d="M12 16V3M8 7l4-4 4 4"/>',
+  layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/>',
+  rw10: '<path d="M11.5 5.5A7.5 7.5 0 1 0 19 13"/><path d="M11.5 2.5L8 5.5l3.5 3"/><text x="12" y="16.5" font-size="7.5" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">10</text>',
+  ff10: '<path d="M12.5 5.5A7.5 7.5 0 1 1 5 13"/><path d="M12.5 2.5L16 5.5l-3.5 3"/><text x="12" y="16.5" font-size="7.5" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">10</text>',
+  alert: '<path d="M12 9v5M12 17h.01"/><circle cx="12" cy="12" r="9"/>',
+  download: '<path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/>',
+  dots: '<circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.6" fill="currentColor" stroke="none"/>',
+  trash: '<path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/><path d="M9 7V4h6v3"/>',
+};
+
+function icon(name, cls = '') {
+  const body = ICONS[name] || '';
+  return `<svg viewBox="0 0 24 24" aria-hidden="true" class="${cls}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+}
+
+/* --------------------------------------------------------------------------
+   2. Utils
+   -------------------------------------------------------------------------- */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function img(path, size = 'w500') {
+  if (!path) return '';
+  if (/^https?:\/\//.test(path)) return path;
+  return `${CFG.IMG}/${size}${path}`;
+}
+
+function fmtClock(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${p(m)}:${p(ss)}` : `${m}:${p(ss)}`;
+}
+
+function fmtRuntime(min) {
+  const n = Number(min) || 0;
+  if (!n) return '';
+  const h = Math.floor(n / 60);
+  const m = n % 60;
+  return h ? `${h}h ${m}m` : `${m}m`;
+}
+
+function fmtDate(str) {
+  if (!str) return '';
+  const d = new Date(str);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+/* In-memory backed localStorage wrapper to avoid sync parse bottlenecks */
+const LS = {
+  _mem: new Map(),
+  get(key, fallback) {
+    if (this._mem.has(key)) return this._mem.get(key);
+    try {
+      const raw = localStorage.getItem(key);
+      const val = raw == null ? fallback : JSON.parse(raw);
+      this._mem.set(key, val);
+      return val;
+    } catch {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    this._mem.set(key, value);
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      /* quota / private mode */
+    }
+  },
+};
+
+/* --------------------------------------------------------------------------
+   3. Stores (Backwards compatible with existing My List & Watch History)
+   -------------------------------------------------------------------------- */
+const Progress = {
+  key(ctx) {
+    return `${ctx.type}:${ctx.id}${ctx.type === 'tv' ? `:${ctx.season || 1}:${ctx.episode || 1}` : ''}`;
+  },
+  all() {
+    return LS.get('vm.progress', {});
+  },
+  list() {
+    return Object.entries(this.all())
+      .map(([k, v]) => ({ key: k, ...v }))
+      .filter((v) => v && v.ts)
+      .sort((a, b) => b.ts - a.ts);
+  },
+  get(ctx) {
+    const all = this.all();
+    return all[this.key(ctx)] || null;
+  },
+  set(ctx, payload) {
+    const all = { ...this.all() };
+    const key = this.key(ctx);
+    all[key] = { ...payload, ts: Date.now() };
+    const entries = Object.entries(all).sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+    const trimmed = {};
+    entries.slice(0, CFG.MAX_PROGRESS).forEach(([k, v]) => {
+      trimmed[k] = v;
+    });
+    LS.set('vm.progress', trimmed);
+  },
+  remove(ctx) {
+    const all = { ...this.all() };
+    delete all[this.key(ctx)];
+    LS.set('vm.progress', all);
+  },
+  clear() {
+    LS.set('vm.progress', {});
+  },
+};
+
+const MyList = {
+  all() {
+    return LS.get('vm.mylist', {});
+  },
+  has(ctx) {
+    return Boolean(this.all()[`${ctx.type}:${ctx.id}`]);
+  },
+  toggle(item) {
+    const all = { ...this.all() };
+    const key = `${item.type}:${item.id}`;
+    if (all[key]) {
+      delete all[key];
+      LS.set('vm.mylist', all);
+      return false;
+    }
+    all[key] = item;
+    LS.set('vm.mylist', all);
+    return true;
+  },
+};
+
+const Quality = {
+  all() {
+    return LS.get('vm.quality', {});
+  },
+  get(id) {
+    return this.all()[String(id)] || '';
+  },
+  set(id, label) {
+    if (!id || !label) return;
+    const all = { ...this.all() };
+    if (all[String(id)] === label) return;
+    all[String(id)] = label;
+    LS.set('vm.quality', all);
+  },
+};
+
+const Prefs = {
+  defaults() {
+    return {
+      audio: 'English',
+      language: '',
+      autoplayNext: true,
+    };
+  },
+  get() {
+    return { ...this.defaults(), ...(LS.get('vc.prefs', {}) || {}) };
+  },
+  set(patch) {
+    const next = { ...this.get(), ...patch };
+    LS.set('vc.prefs', next);
+    return next;
+  },
+};
+
+/* --------------------------------------------------------------------------
+   4. TMDB API Client (Bounded LRU + Instant Sync Peek + AbortSignal support)
+   -------------------------------------------------------------------------- */
+const tmdbCache = new Map();
+const tmdbResolved = new Map();
+
+function cacheSetBounded(map, key, val, max = CFG.MAX_CACHE) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function tmdbUrlFor(path, params = {}) {
+  const search = new URLSearchParams({ language: CFG.LANG });
+  if (!USE_LOCAL_TMDB_PROXY) search.set('api_key', CFG.KEY);
+  Object.keys(params || {})
+    .sort()
+    .forEach((k) => {
+      const v = params[k];
+      if (v !== undefined && v !== null && v !== '') search.set(k, String(v));
+    });
+  return `${CFG.API}${path}?${search.toString()}`;
+}
+
+function peekTmdb(path, params = {}) {
+  const url = tmdbUrlFor(path, params);
+  if (tmdbResolved.has(url)) return tmdbResolved.get(url);
+  try {
+    const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('vc.t:' + url) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.ts && Date.now() - parsed.ts < 15 * 60 * 1000) {
+        cacheSetBounded(tmdbResolved, url, parsed.data);
+        return parsed.data;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+async function tmdb(path, params = {}, signal = null) {
+  const url = tmdbUrlFor(path, params);
+  const fast = peekTmdb(path, params);
+  if (fast) return fast;
+  if (tmdbCache.has(url)) {
+    return tmdbCache.get(url);
+  }
+  const run = (async () => {
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      try {
+        const res = await fetch(url, {
+          headers: { Accept: 'application/json' },
+          signal: signal || undefined,
+        });
+        if (!res.ok) throw new Error(`TMDB ${res.status}`);
+        const data = await res.json();
+        cacheSetBounded(tmdbResolved, url, data);
+        try {
+          if (typeof sessionStorage !== 'undefined' && path.startsWith('/trending')) {
+            sessionStorage.setItem('vc.t:' + url, JSON.stringify({ ts: Date.now(), data }));
+          }
+        } catch {
+          /* ignore */
+        }
+        return data;
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        lastError = err;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+    throw lastError || new Error('TMDB failed');
+  })();
+  cacheSetBounded(tmdbCache, url, run);
+  run.catch(() => tmdbCache.delete(url));
+  return run;
+}
+
+const GENRE_NAMES = {
+  28: 'Action', 12: 'Adventure', 16: 'Anime / Animation', 35: 'Comedy',
+  80: 'Crime', 99: 'Documentary', 18: 'Drama', 10751: 'Family',
+  14: 'Fantasy', 36: 'History', 27: 'Horror', 10402: 'Music',
+  9648: 'Mystery', 10749: 'Romance', 878: 'Sci-Fi', 10770: 'TV Movie',
+  53: 'Thriller', 10752: 'War', 37: 'Western', 10759: 'Action & Adventure',
+  10765: 'Sci-Fi & Fantasy', 10768: 'War & Politics',
+};
+
+function norm(item) {
+  if (!item) return null;
+  const type =
+    item.media_type === 'tv' || item.first_air_date
+      ? 'tv'
+      : item.media_type === 'movie'
+        ? 'movie'
+        : item.name && !item.title
+          ? 'tv'
+          : 'movie';
+  const date = item.release_date || item.first_air_date || '';
+  return {
+    id: item.id,
+    type,
+    title: item.title || item.name || item.original_title || item.original_name || 'Untitled',
+    originalTitle: item.original_title || item.original_name || '',
+    poster: item.poster_path,
+    backdrop: item.backdrop_path,
+    year: date ? date.slice(0, 4) : '',
+    rating: typeof item.vote_average === 'number' ? Math.round(item.vote_average * 10) / 10 : 0,
+    votes: item.vote_count || 0,
+    overview: item.overview || '',
+    lang: item.original_language || '',
+    genres: item.genre_ids || (item.genres ? item.genres.map((g) => g.id) : []),
+    raw: item,
+  };
+}
+
+function normList(data) {
+  return (data && data.results ? data.results : [])
+    .map(norm)
+    .filter((x) => x && x.id && (x.poster || x.backdrop));
+}
+
+function genreTags(ids = []) {
+  return (ids || [])
+    .map((id) => GENRE_NAMES[id])
+    .filter(Boolean)
+    .slice(0, 2);
+}
+
+/* --------------------------------------------------------------------------
+   5. Stream Resolution, Mirrors, Multi-Audio & Subtitle Engine
+   -------------------------------------------------------------------------- */
+function absStreamUrl(u) {
+  if (!u) return '';
+  if (/^https?:\/\//i.test(u)) return u;
+  if (u.startsWith('/')) return CFG.STREAM_HOST + u;
+  return u;
+}
+
+function heightFrom(quality) {
+  const q = String(quality || '');
+  if (/2160|4k|uhd/i.test(q)) return 2160;
+  const m = q.match(/\b(1440|1080|720|540|480|360|240)\b/);
+  if (m) return parseInt(m[1], 10);
+  const anyNum = q.match(/(\d{3,4})p?/i);
+  if (anyNum) return parseInt(anyNum[1], 10);
+  return 0;
+}
+
+/* Clean online playback quality label — never shows file sizes */
+function cleanQualityLabel(height, rawQuality) {
+  if (height >= 2160) return '2160p';
+  if (height >= 1440) return '1440p';
+  if (height >= 1080) return '1080p';
+  if (height >= 720) return '720p';
+  if (height >= 480) return '480p';
+  if (height >= 360) return '360p';
+  const s = String(rawQuality || '')
+    .replace(/\b\d+(\.\d+)?\s*(gb|mb|gib|mib)\b/gi, '')
+    .trim();
+  return s && !/^stream$/i.test(s) ? s : 'HD';
+}
+
+function qualityTag(height, quality) {
+  if (height >= 2000 || /4k|uhd|2160/i.test(String(quality))) return '4K';
+  if (height >= 1080) return '1080p';
+  if (height >= 720) return '720p';
+  if (height >= 480) return '480p';
+  return '';
+}
+
+const LANG_CODES = {
+  english: 'EN', hindi: 'HI', telugu: 'TE', tamil: 'TA', malayalam: 'ML',
+  kannada: 'KN', marathi: 'MR', bengali: 'BN', punjabi: 'PA', urdu: 'UR',
+  gujarati: 'GU', arabic: 'AR', spanish: 'ES', french: 'FR',
+  portuguese: 'PT', russian: 'RU', chinese: 'ZH', japanese: 'JA',
+  korean: 'KO', german: 'DE', italian: 'IT', turkish: 'TR',
+  indonesian: 'ID', malay: 'MS', filipino: 'FIL', thai: 'TH',
+  vietnamese: 'VI', ukrainian: 'UK', hausa: 'HA', swahili: 'SW',
+  dutch: 'NL', polish: 'PL', persian: 'FA',
+};
+
+const DISPLAY_LANG = {
+  en: 'English', hi: 'Hindi', te: 'Telugu', ta: 'Tamil', ml: 'Malayalam',
+  kn: 'Kannada', ja: 'Japanese', ko: 'Korean', es: 'Spanish', fr: 'French',
+  de: 'German', it: 'Italian', pt: 'Portuguese', zh: 'Chinese',
+};
+
+function audioInfo(stream) {
+  const raw = String((stream && stream.label) || '').trim();
+  const match = raw.match(/^([^-–—()]+?)\s*[-–—]\s*(.+)$/);
+  const code = ((match ? match[1] : raw) || 'Original').trim();
+  let lang = ((match ? match[2] : raw) || 'Original').trim();
+  const region = lang.match(/\(([^)]+)\)/);
+  lang = lang.replace(/\([^)]*\)/g, '').replace(/\s+/g, ' ').trim() || 'Original';
+  if (/^(stream|catalogue|server|auto)$/i.test(lang)) lang = 'Original';
+  const key = lang.toLowerCase() + (region ? `:${region[1].toLowerCase()}` : '');
+  return { code, lang, region: region ? region[1] : '', key };
+}
+
+function langCode(name) {
+  const key = String(name || '').toLowerCase().trim();
+  if (LANG_CODES[key]) return LANG_CODES[key];
+  const word = key.split(/[\s(]/)[0] || '';
+  return (LANG_CODES[word] || word.slice(0, 2) || 'AU').toUpperCase();
+}
+
+function groupByAudio(streams) {
+  const map = new Map();
+  (streams || []).forEach((s) => {
+    if (!s || !s.url) return;
+    const info = audioInfo(s);
+    let group = map.get(info.key);
+    if (!group) {
+      group = { key: info.key, code: info.code, lang: info.lang, region: info.region, streams: [] };
+      map.set(info.key, group);
+    }
+    group.streams.push(s);
+  });
+  const groups = [...map.values()];
+  groups.forEach((g) => g.streams.sort((a, b) => (b.height || 0) - (a.height || 0)));
+  const prefLang = Prefs.get().audio || 'English';
+  groups.sort((a, b) => {
+    const aPref = new RegExp(prefLang, 'i').test(a.lang) ? 2 : /english|hindi|telugu|tamil/i.test(a.lang) ? 1 : 0;
+    const bPref = new RegExp(prefLang, 'i').test(b.lang) ? 2 : /english|hindi|telugu|tamil/i.test(b.lang) ? 1 : 0;
+    if (aPref !== bPref) return bPref - aPref;
+    return (b.streams[0]?.height || 0) - (a.streams[0]?.height || 0);
+  });
+  return groups;
+}
+
+function closestQuality(group, height) {
+  const list = (group && group.streams) || [];
+  if (!list.length) return null;
+  const want = Number(height) || 0;
+  let best = list[0];
+  let bestDiff = Infinity;
+  list.forEach((s) => {
+    const diff = Math.abs((s.height || 0) - want);
+    if (diff < bestDiff) {
+      best = s;
+      bestDiff = diff;
+    }
+  });
+  return best;
+}
+
+function parseSourcePayload(text, acc) {
+  const pushEntry = (url, s, isMirror = false) => {
+    const cleanUrl = absStreamUrl(url);
+    if (!cleanUrl || /\/share\//i.test(cleanUrl)) return;
+    const height = heightFrom(s.quality);
+    const quality = cleanQualityLabel(height, s.quality);
+    const tracks = Array.isArray(s.tracks)
+      ? s.tracks
+          .filter((t) => t && typeof t.url === 'string' && t.url.trim())
+          .map((t) => ({
+            label: t.label || DISPLAY_LANG[t.lang] || t.lang || 'Subtitle',
+            lang: t.lang || 'en',
+            url: absStreamUrl(t.url),
+          }))
+      : [];
+    acc.push({
+      url: cleanUrl,
+      type: /\.m3u8(\?|$)/i.test(cleanUrl) || s.type === 'hls' ? 'hls' : 'mp4',
+      label: s.label || s.scraperName || 'Original',
+      quality,
+      height,
+      tracks,
+      provider: (s.scraperName || s.scraperId || 'Server') + (isMirror ? ' (Mirror)' : ''),
+      isMirror,
+    });
+  };
+
+  const consume = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    const list = Array.isArray(obj.sources)
+      ? obj.sources
+      : obj.source
+        ? [obj.source]
+        : obj.url
+          ? [obj]
+          : [];
+    list.forEach((s) => {
+      if (!s || typeof s.url !== 'string' || !s.url) return;
+      pushEntry(s.url, s, false);
+      if (Array.isArray(s.mirrors)) {
+        s.mirrors.forEach((mUrl) => {
+          if (typeof mUrl === 'string' && mUrl && mUrl !== s.url) {
+            pushEntry(mUrl, s, true);
+          }
+        });
+      }
+    });
+  };
+
+  const raw = String(text || '').trim();
+  if (!raw) return acc;
+
+  /* Direct JSON payload fallback */
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) parsed.forEach(consume);
+      else consume(parsed);
+      if (acc.length) return acc;
+    } catch {
+      /* NDJSON path below */
+    }
+  }
+
+  raw.split('\n').forEach((line) => {
+    const cleaned = line.trim().replace(/^data:\s*/i, '');
+    if (!cleaned.startsWith('{')) return;
+    try {
+      consume(JSON.parse(cleaned));
+    } catch {
+      /* ignore malformed partial chunk */
+    }
+  });
+  return acc;
+}
+
+const resolveCache = new Map();
+
+async function resolveStreams(ctx, { force = false, signal = null } = {}) {
+  const cacheKey = `${ctx.type}:${ctx.id}:${ctx.season || ''}:${ctx.episode || ''}`;
+  if (!force && resolveCache.has(cacheKey)) {
+    const hit = resolveCache.get(cacheKey);
+    if (hit && hit.streams && hit.streams.length && Date.now() - hit.at < 20 * 60 * 1000) {
+      return hit;
+    }
+  }
+
+  const query = new URLSearchParams({ type: ctx.type, tmdb_id: String(ctx.id) });
+  if (ctx.type === 'tv') {
+    query.set('season', String(ctx.season || 1));
+    query.set('episode', String(ctx.episode || 1));
+  }
+  if (ctx.title) query.set('title', ctx.title);
+  if (ctx.year) query.set('year', String(ctx.year));
+
+  const collected = [];
+  for (const base of CFG.RESOLVERS) {
+    if (signal && signal.aborted) break;
+    try {
+      const ctrl = new AbortController();
+      const onOuterAbort = () => ctrl.abort();
+      if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
+      const timer = setTimeout(() => ctrl.abort(), 20000);
+      const res = await fetch(`${base}?${query.toString()}`, {
+        headers: { Accept: 'application/json, text/plain, */*' },
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
+      if (!res.ok) continue;
+      const text = await res.text();
+      parseSourcePayload(text, collected);
+      if (collected.length) break;
+    } catch {
+      /* advance to next resolver */
+    }
+  }
+
+  /* Deduplicate URLs while preferring primary URLs before mirrors and higher resolution */
+  const seen = new Set();
+  const unique = collected.filter((s) => {
+    if (!s.url || seen.has(s.url)) return false;
+    seen.add(s.url);
+    return true;
+  });
+  unique.sort((a, b) => {
+    if (a.isMirror !== b.isMirror) return a.isMirror ? 1 : -1;
+    return (b.height || 0) - (a.height || 0);
+  });
+
+  const result = { streams: unique, at: Date.now() };
+  if (unique.length) {
+    cacheSetBounded(resolveCache, cacheKey, result, 120);
+    const best = qualityTag(unique[0].height, unique[0].quality);
+    if (ctx.type === 'movie' && best) Quality.set(ctx.id, best);
+  }
+  return result;
+}
+
+/* Subtitle proxy -> CORS-safe WebVTT Blob URL (handles VTT and SRT) */
+const subCache = new Map();
+async function subtitleUrl(trackUrl) {
+  if (!trackUrl) return '';
+  if (subCache.has(trackUrl)) return subCache.get(trackUrl);
+
+  const candidates = [];
+  if (/[?&]c=/.test(trackUrl)) {
+    const q = trackUrl.split('?')[1] || '';
+    if (!window.VIVEK_NATIVE) candidates.push(`/api/subs/vtt?${q}`);
+    candidates.push(`${CFG.SUBS}${q}`);
+  } else {
+    candidates.push(trackUrl);
+    candidates.push(`${CFG.SUBS}c=${encodeURIComponent(trackUrl)}`);
+  }
+
+  for (const target of candidates) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      const res = await fetch(target, {
+        headers: { Accept: 'text/vtt,text/plain,*/*' },
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      let text = await res.text();
+      if (!text || text.trim().startsWith('<')) continue;
+      /* Convert SRT comma decimals cleanly into valid WebVTT cues */
+      text = text.replace(/\r\n/g, '\n').replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+      if (!/^\uFEFF?WEBVTT/i.test(text.trim().slice(0, 20))) {
+        text = 'WEBVTT\n\n' + text;
+      }
+      const blob = new Blob([text], { type: 'text/vtt' });
+      const blobUrl = URL.createObjectURL(blob);
+      subCache.set(trackUrl, blobUrl);
+      return blobUrl;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return '';
+}

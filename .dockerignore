@@ -1,10 +1,6 @@
-node_modules
-dist
 .git
-.env
-server/data
-tests
-loadtests
-docs
+apk-orig
+apk-unpacked
+out-app
 *.log
 .DS_Store

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>VIVEK CINEMA — Stream Without Limits</title>
+    <meta
+      name="description"
+      content="VIVEK CINEMA — ultra-fast cinematic OTT discovery & adaptive streaming for movies, series, anime, and studio hubs."
+    />
+    <meta name="theme-color" content="#05060a" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="VIVEK CINEMA" />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="preconnect" href="https://image.tmdb.org" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="style.css?v=9" />
+  </head>
+  <body>
+    <header class="topbar" id="topbar">
+      <div class="topbar__inner">
+        <a class="logo" href="#/" aria-label="VIVEK CINEMA home">
+          <span class="logo__mark" aria-hidden="true">
+            <svg viewBox="0 0 36 36" fill="none">
+              <path d="M5 7h7.6L18 22.8 23.4 7H31L20.8 30h-5.6z" fill="#e50914" />
+              <path d="M12.2 7L18 24.4 23.8 7h-2.7L18 16.8 14.9 7z" fill="#ff7c89" opacity="0.6" />
+            </svg>
+          </span>
+          <span class="logo__word">VIVEK <span class="logo__accent">CINEMA</span></span>
+        </a>
+
+        <nav class="topnav" aria-label="Primary Navigation">
+          <a class="topnav__link" href="#/">Home</a>
+          <a class="topnav__link" href="#/movies">Movies</a>
+          <a class="topnav__link" href="#/series">Series</a>
+          <a class="topnav__link" href="#/anime">Anime</a>
+          <a class="topnav__link" href="#/hubs">Studios</a>
+        </nav>
+
+        <div class="topbar__actions">
+          <form class="searchbar" id="searchForm" role="search" autocomplete="off">
+            <button class="searchbar__icon" type="submit" aria-label="Open search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-3.6-3.6" />
+              </svg>
+            </button>
+            <input
+              id="searchInput"
+              type="search"
+              name="q"
+              placeholder="Search movies, series, anime..."
+              aria-label="Search titles"
+              enterkeyhint="search"
+            />
+            <button class="searchbar__clear" type="button" id="searchClear" aria-label="Clear search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="M18 6L6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </form>
+
+          <a class="iconpill" href="#/list" aria-label="My List Watchlist" title="My List">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4.2L5 20V5a1 1 0 0 1 1-1z" />
+            </svg>
+          </a>
+
+          <button class="avatar" type="button" id="profileBtn" aria-label="Viewer Profile & App Download" title="Profile & Preferences">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="8.5" r="3.6" />
+              <path d="M5 19.5c.8-3.2 3.5-5 7-5s6.2 1.8 7 5" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="view" class="view" tabindex="-1"></main>
+
+    <footer class="foot" id="foot">
+      <div class="foot__inner">
+        <div class="foot__top">
+          <div class="foot__brand">
+            <span class="logo__mark" aria-hidden="true">
+              <svg viewBox="0 0 36 36" fill="none">
+                <path d="M5 7h7.6L18 22.8 23.4 7H31L20.8 30h-5.6z" fill="#e50914" />
+              </svg>
+            </span>
+            <span class="logo__word">VIVEK <span class="logo__accent">CINEMA</span></span>
+          </div>
+          <nav class="foot__links" aria-label="Footer Navigation">
+            <a href="#/">Home</a>
+            <a href="#/movies">Movies</a>
+            <a href="#/series">Series</a>
+            <a href="#/anime">Anime</a>
+            <a href="#/hubs">Studios</a>
+            <a href="#/search">Search</a>
+            <a href="#/list">My List</a>
+          </nav>
+        </div>
+        <p class="foot__note">
+          Metadata and artwork provided by TMDB. VIVEK CINEMA does not host video files directly; streams are resolved dynamically from publicly reachable third-party sources.
+        </p>
+      </div>
+    </footer>
+
+    <nav class="tabbar" id="tabbar" aria-label="Mobile Navigation">
+      <a class="tabbar__item" href="#/" data-tab="/">
+        <span class="tabbar__ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 10.6L12 4l8 6.6V20a1 1 0 0 1-1 1h-4.4v-6H9.4v6H5a1 1 0 0 1-1-1z" />
+          </svg>
+        </span>
+        <span class="tabbar__label">Home</span>
+      </a>
+      <a class="tabbar__item" href="#/search" data-tab="/search">
+        <span class="tabbar__ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.6-3.6" />
+          </svg>
+        </span>
+        <span class="tabbar__label">Search</span>
+      </a>
+      <a class="tabbar__item" href="#/hubs" data-tab="/hubs">
+        <span class="tabbar__ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3.5" y="3.5" width="7" height="7" rx="2" />
+            <rect x="13.5" y="3.5" width="7" height="7" rx="2" />
+            <rect x="3.5" y="13.5" width="7" height="7" rx="2" />
+            <rect x="13.5" y="13.5" width="7" height="7" rx="2" />
+          </svg>
+        </span>
+        <span class="tabbar__label">Studios</span>
+      </a>
+      <a class="tabbar__item" href="#/list" data-tab="/list">
+        <span class="tabbar__ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4.2L5 20V5a1 1 0 0 1 1-1z" />
+          </svg>
+        </span>
+        <span class="tabbar__label">My List</span>
+      </a>
+    </nav>
+
+    <div class="modal" id="profileModal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+      <div class="modal__backdrop" data-modal-close></div>
+      <div class="modal__card glass-panel">
+        <div class="modal__head">
+          <h2 id="profileModalTitle">VIVEK CINEMA Settings</h2>
+          <button class="modal__close" type="button" data-modal-close aria-label="Close preferences">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="modal__body" id="profileModalBody"></div>
+      </div>
+    </div>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+
+    <script src="hls.min.js" defer></script>
+    <script src="core.js?v=9" defer></script>
+    <script src="ui.js?v=9" defer></script>
+  </body>
+</html>
