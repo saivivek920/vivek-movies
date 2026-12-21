@@ -159,7 +159,7 @@ function sendStatic(req, res, entry) {
     'content-type': entry.mime,
     'content-length': String(body.length),
     etag: entry.etag,
-    'cache-control': entry.immutable ? 'public, max-age=86400' : 'no-cache',
+    'cache-control': entry.immutable ? 'public, max-age=86400' : 'no-cache, no-store, must-revalidate',
     ...(useGz ? { 'content-encoding': 'gzip', vary: 'Accept-Encoding' } : {}),
   });
   res.end(body);
