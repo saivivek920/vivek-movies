@@ -1537,10 +1537,12 @@ async function resolveFromCatalogue(ctx, signal = null) {
 
       const cleanStr = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
       const target = cleanStr(q);
+      const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const targetRe = target ? new RegExp(`(?:^|\\s)${escRe(target)}(?:\\s|$)`) : null;
       const row = rows.find((r) =>
         [r.vod_name, r.vod_en, r.vod_sub].some((n) => {
           const v = cleanStr(n);
-          return v && (v === target || v.includes(target) || (target.length > 4 && target.includes(v)));
+          return v && targetRe && (v === target || targetRe.test(v));
         }),
       );
       if (!row) continue;
