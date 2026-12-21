@@ -976,3 +976,76 @@ async function subtitleUrl(trackUrl) {
   }
   return '';
 }
+
+const VIDEO_LANG_QUERY = 'te,hi,ta,ml,kn,bn,mr,pa,gu,ja,ko,en,es,fr,de,zh,pt,it,null';
+
+function pickBestTrailer(videos, data = {}) {
+  const list = (videos || []).filter(
+    (v) => v && v.site === 'YouTube' && /^[a-zA-Z0-9_-]{6,20}$/.test(v.key || ''),
+  );
+  if (!list.length) return null;
+
+  const rejectRe =
+    /\b(fan\s*(?:made|trailer|edit|cut)|concept|spoof|parody|reaction|review|breakdown|explained|lyrical|full\s*song|video\s*song|jukebox|making\s*of|behind\s*the\s*scenes|interview|speech|press\s*(?:meet|room)|audio\s*launch|pre[\s-]*release\s*event|birthday\s*(?:glimpse|teaser|special))\b/i;
+
+  const candidates = list.filter((v) => /^(Trailer|Teaser)$/i.test(v.type || '') && !rejectRe.test(v.name || ''));
+  if (!candidates.length) return null;
+
+  const origLang = String(data.original_language || data.originalLanguage || '').toLowerCase();
+  const prefs = Prefs.get();
+  const prefAudioCode =
+    prefs.audio === 'Hindi'
+      ? 'hi'
+      : prefs.audio === 'Telugu'
+        ? 'te'
+        : prefs.audio === 'Tamil'
+          ? 'ta'
+          : prefs.audio === 'English'
+            ? 'en'
+            : prefs.audio === 'Japanese'
+              ? 'ja'
+              : '';
+  const wantLang = prefs.language || prefAudioCode || origLang;
+
+  const titleTokens = `${data.title || data.name || ''} ${data.original_title || data.original_name || ''}`
+    .toLowerCase()
+    .split(/[^a-z0-9\u0900-\u0d7f]+/)
+    .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'with', 'part', 'movie', 'film'].includes(w));
+
+  const inferLang = (v) => {
+    const nm = (v.name || '').toLowerCase();
+    if (/\btelugu\b|\(te\)/i.test(nm)) return 'te';
+    if (/\bhindi\b|\(hi\)/i.test(nm)) return 'hi';
+    if (/\btamil\b|\(ta\)/i.test(nm)) return 'ta';
+    if (/\bmalayalam\b|\(ml\)/i.test(nm)) return 'ml';
+    if (/\bkannada\b|\(kn\)/i.test(nm)) return 'kn';
+    if (/\bjapanese\b/i.test(nm)) return 'ja';
+    return String(v.iso_639_1 || '').toLowerCase();
+  };
+
+  let best = null;
+  let bestScore = -1e9;
+  for (const v of candidates) {
+    const nm = (v.name || '').toLowerCase();
+    const isTrailer = /^trailer$/i.test(v.type || '');
+    const effLang = inferLang(v);
+    let score = isTrailer ? 200 : 80;
+    if (v.official === true) score += 90;
+    else if (v.official === false) score -= 25;
+    if (/\b(official\s*trailer|theatrical\s*trailer|release\s*trailer|main\s*trailer)\b/i.test(nm)) score += 50;
+    if (/\b(promo|motion\s*poster|first\s*look|glimpse|announcement)\b/i.test(nm)) score -= 45;
+    if (/\bdub(?:bed)?\s*trailer\b/i.test(nm)) score -= 40;
+    if (titleTokens.some((t) => nm.includes(t))) score += 25;
+    if (origLang && effLang === origLang) score += 70;
+    if (wantLang && wantLang !== origLang && effLang === wantLang) score += 55;
+    if (effLang === 'en' && origLang !== 'en') score += 20;
+    const ts = Date.parse(v.published_at || '') || 0;
+    score += ts / 1e13;
+    if (score > bestScore) {
+      bestScore = score;
+      best = v;
+    }
+  }
+  return best;
+}
+

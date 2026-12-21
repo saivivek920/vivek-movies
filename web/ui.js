@@ -1010,7 +1010,11 @@ async function viewPlatform(slug, sig) {
 
 /* 8. Movie / Series Details Page ------------------------------------------- */
 async function viewTitle(type, id, sig) {
-  const data = await tmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations' }, sig);
+  const data = await tmdb(
+    `/${type}/${id}`,
+    { append_to_response: 'credits,videos,similar,recommendations', include_video_language: VIDEO_LANG_QUERY },
+    sig,
+  );
   if (!data || !data.id) throw new Error('Title not found');
 
   const title = data.title || data.name || 'Untitled';
@@ -1026,7 +1030,7 @@ async function viewTitle(type, id, sig) {
   const genres = (data.genres || []).map((g) => g.name);
   const tag = Quality.get(data.id);
   const inList = MyList.has({ type, id: data.id });
-  const trailer = (data.videos?.results || []).find((v) => v.site === 'YouTube' && /Trailer|Teaser/i.test(v.type));
+  const trailer = pickBestTrailer(data.videos?.results, data);
   const related = (data.recommendations?.results?.length ? data.recommendations.results : data.similar?.results || [])
     .map(norm)
     .filter((x) => x && (x.poster || x.backdrop))
@@ -3005,7 +3009,10 @@ function bindClicks(root) {
 }
 
 function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = '', triggerEl = null) {
-  const cachedDetail = peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations' }) || peekTmdb(`/${type}/${id}`, {});
+  const cachedDetail =
+    peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations', include_video_language: VIDEO_LANG_QUERY }) ||
+    peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations' }) ||
+    peekTmdb(`/${type}/${id}`, {});
   const domCard = triggerEl?.closest?.('.card');
   const domTitle =
     cachedDetail?.title ||
