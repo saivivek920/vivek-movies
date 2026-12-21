@@ -1606,7 +1606,7 @@ const Player = {
   sheetOpen: false,
   locked: false,
   mini: false,
-  fitMode: 0,
+  fitMode: 1,
   zoom: 1,
   brightness: 100,
   loadSeq: 0,
@@ -1630,7 +1630,7 @@ const Player = {
     this.activeSub = 0;
     this.locked = false;
     this.mini = false;
-    this.fitMode = 0;
+    this.fitMode = 1;
     this.zoom = 1;
     this.brightness = 100;
 
@@ -1744,6 +1744,7 @@ const Player = {
     document.body.classList.add('is-locked');
     this.el = root;
     this.video = $('#pvideo', root);
+    this.applyVideoTransform();
     this.bind();
     this.syncFullscreenIcon();
     this.load(this.loadSeq);
