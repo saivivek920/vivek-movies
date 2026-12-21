@@ -1929,13 +1929,11 @@ const Player = {
       pool = groups[0].streams;
     }
 
-    /* Cap initial quality so 10-22GB 4K/HEVC MP4s never stall/buffer on phones (4K stays in Quality menu) */
+    /* Pick crisp 720p->1080p on normal 4G/Wi-Fi (480p on slow nets); avoid heavy 10-22GB 4K auto-start */
     const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    const isPhone = window.innerWidth <= 900 || NATIVE;
     const isSlow = Boolean(
-      conn && (conn.saveData || /2g|3g/i.test(conn.effectiveType || '') || (conn.downlink && conn.downlink < 6)),
+      conn && (conn.saveData || /2g|3g/i.test(conn.effectiveType || '') || (conn.downlink && conn.downlink < 5)),
     );
-    const targetH = isSlow ? 480 : isPhone ? 720 : 1080;
 
     const scoreStream = (s) => {
       const h = s.height || 0;
@@ -1943,8 +1941,17 @@ const Player = {
       let sc = 0;
       if (s.isMirror) sc -= 80;
       if (is4k) sc -= 220;
-      if (h > 0 && h <= targetH) sc += 200 + h * 0.1;
-      else if (h > 0 && h < 2160) sc += 140 - Math.abs(h - targetH) * 0.05;
+      if (isSlow) {
+        if (h === 480) sc += 250;
+        else if (h === 720) sc += 220;
+        else if (h > 0 && h < 480) sc += 180;
+        else if (h === 1080) sc += 140;
+      } else {
+        if (h === 720) sc += 260;
+        else if (h === 1080) sc += 240;
+        else if (h === 480) sc += 200;
+        else if (h > 0 && h < 2160) sc += 160;
+      }
       if (s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url || '')) sc += 15;
       return sc;
     };

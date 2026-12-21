@@ -175,11 +175,12 @@ function resolveDownloadFile(name) {
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
 
+const ZAKA_HOST = 'https://vivekcinema-k7q2.web.zaka.live';
 const PROXY_RULES = [
-  { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
+  { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', fallbackTarget: ZAKA_HOST + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
   { prefix: '/api/provide/vod/', target: 'https://cj.lziapi.com/api.php/provide/vod/', ttl: 15 * 60 * 1000 },
-  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', ttl: 30 * 60 * 1000 },
-  { prefix: '/api3/', target: UP + '/api/stream', ttl: 30 * 60 * 1000 },
+  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 30 * 60 * 1000 },
+  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 30 * 60 * 1000 },
 ];
 
 const server = http.createServer(async (req, res) => {
@@ -346,7 +347,28 @@ const server = http.createServer(async (req, res) => {
         ? `px:${rule.prefix}:${sp.get('type') || ''}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`
         : `px:${upstreamUrl}`;
       try {
-        const r = await apiCache.getOrLoad(cacheKey, rule.ttl, () => fetchWithRetry(upstreamUrl, 20000));
+        const r = await apiCache.getOrLoad(cacheKey, rule.ttl, async () => {
+          let primary = null;
+          try {
+            primary = await fetchWithRetry(upstreamUrl, 15000);
+          } catch {
+            primary = null;
+          }
+          if (primary && primary.status === 200 && (rule.prefix !== '/api2/' || primary.body.length > 25)) {
+            return primary;
+          }
+          if (rule.fallbackTarget) {
+            const fbUrl = `${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`;
+            try {
+              const fb = await fetchWithRetry(fbUrl, 18000);
+              if (fb && fb.status === 200) return fb;
+              if (!primary) return fb;
+            } catch {
+              /* return primary status if fallback also fails */
+            }
+          }
+          return primary || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
+        });
         res.writeHead(r.status, {
           'content-type': r.ct,
           'access-control-allow-origin': '*',
@@ -354,7 +376,7 @@ const server = http.createServer(async (req, res) => {
         });
         res.end(r.body);
       } catch {
-        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*' });
         res.end('{"error":"upstream"}');
       }
       return;
