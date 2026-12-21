@@ -1602,7 +1602,7 @@ const Player = {
       } catch {
         /* noop */
       }
-      if (keep.playing) this.video.play().catch(() => this.showControls());
+      if (keep.playing) Promise.resolve(this.video.play()).catch(() => this.showControls());
       else this.showControls(true);
     };
     video.addEventListener('loadedmetadata', onReady, { once: true });
@@ -1623,7 +1623,7 @@ const Player = {
       hls.loadSource(stream.url);
       hls.attachMedia(video);
       hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
-        if (!keep) video.play().catch(() => this.showControls());
+        if (!keep) Promise.resolve(video.play()).catch(() => this.showControls());
       });
       hls.on(HlsCtor.Events.ERROR, (_e, d) => {
         if (!d || !d.fatal) return;
@@ -1648,7 +1648,7 @@ const Player = {
     } else {
       video.src = stream.url;
       video.load();
-      if (!keep) video.play().catch(() => this.showControls());
+      if (!keep) Promise.resolve(video.play()).catch(() => this.showControls());
     }
 
     this.attachTracks(stream);
@@ -1893,7 +1893,7 @@ const Player = {
   togglePlay() {
     const video = this.video;
     if (!video) return;
-    if (video.paused) video.play().catch(() => {});
+    if (video.paused) Promise.resolve(video.play()).catch(() => {});
     else video.pause();
   },
 
