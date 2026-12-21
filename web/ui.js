@@ -1930,29 +1930,16 @@ const Player = {
       pool = groups[0].streams;
     }
 
-    /* Pick crisp 720p->1080p on normal 4G/Wi-Fi (480p on slow nets); avoid heavy 10-22GB 4K auto-start */
-    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    const isSlow = Boolean(
-      conn && (conn.saveData || /2g|3g/i.test(conn.effectiveType || '') || (conn.downlink && conn.downlink < 5)),
-    );
-
+    /* Auto-select genuine 4K (2160p) where available, and 1080p by default for all other titles */
     const scoreStream = (s) => {
       const h = s.height || 0;
-      const is4k = h >= 2160 || /atlantic_4k|hevc|x265|2160/i.test(s.url || '');
-      let sc = 0;
-      if (s.isMirror) sc -= 80;
-      if (is4k) sc -= 220;
-      if (isSlow) {
-        if (h === 480) sc += 250;
-        else if (h === 720) sc += 220;
-        else if (h > 0 && h < 480) sc += 180;
-        else if (h === 1080) sc += 140;
-      } else {
-        if (h === 720) sc += 260;
-        else if (h === 1080) sc += 240;
-        else if (h === 480) sc += 200;
-        else if (h > 0 && h < 2160) sc += 160;
-      }
+      const is4k = h >= 2160 || /(^|\b)(4k|uhd|2160p?)(\b|$)/i.test(String(s.quality || ''));
+      let sc = s.isMirror ? -80 : 0;
+      if (is4k) sc += 400;
+      else if (h >= 1080) sc += 320;
+      else if (h >= 720) sc += 240;
+      else if (h >= 480) sc += 160;
+      else sc += h;
       if (s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url || '')) sc += 15;
       return sc;
     };
@@ -2396,8 +2383,9 @@ const Player = {
     const btn = this.el && $('#pquality', this.el);
     if (!btn || !this.current) return;
     const label = this.current.quality || (this.current.height ? `${this.current.height}p` : 'HD');
-    if (tag) tag.textContent = String(label).replace(/(\d{3,4})p/i, '$1');
-    btn.title = `Quality: ${label}`;
+    const is4k = (this.current.height || 0) >= 2000 || /4k|uhd|2160/i.test(String(label));
+    if (tag) tag.textContent = is4k ? '4K' : String(label);
+    btn.title = `Quality: ${is4k ? '4K' : label}`;
   },
 
   updateAudioLabel() {
