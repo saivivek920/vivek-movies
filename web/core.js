@@ -21,9 +21,12 @@ const CFG = {
       ? 'https://vivek-movies.onrender.com/img'
       : 'https://image.tmdb.org/t/p',
   LANG: 'en-US',
-  RESOLVERS: ['/api2/', '/api3/'],
+  RESOLVERS:
+    typeof window !== 'undefined' && window.VIVEK_NATIVE
+      ? ['https://vivek-movies.onrender.com/api2/', 'https://vivek-movies.onrender.com/api3/']
+      : ['/api2/', '/api3/'],
   SUBS: 'https://embed.reelsdownload.online/api/subs/vtt?',
-  CMS: '/api/provide/vod/',
+  CMS: typeof window !== 'undefined' && window.VIVEK_NATIVE ? 'https://vivek-movies.onrender.com/api/provide/vod/' : '/api/provide/vod/',
   STREAM_HOST: 'https://embed.reelsdownload.online',
   REGION: 'IN',
   MAX_PROGRESS: 40,
@@ -872,13 +875,18 @@ function parseSourcePayload(text, acc) {
 
 const resolveCache = new Map();
 
+function peekStreams(ctx) {
+  const cacheKey = `${ctx.type}:${ctx.id}:${ctx.season || ''}:${ctx.episode || ''}`;
+  if (!resolveCache.has(cacheKey)) return null;
+  const hit = resolveCache.get(cacheKey);
+  return hit && hit.streams && hit.streams.length && Date.now() - hit.at < 20 * 60 * 1000 ? hit : null;
+}
+
 async function resolveStreams(ctx, { force = false, signal = null } = {}) {
   const cacheKey = `${ctx.type}:${ctx.id}:${ctx.season || ''}:${ctx.episode || ''}`;
-  if (!force && resolveCache.has(cacheKey)) {
-    const hit = resolveCache.get(cacheKey);
-    if (hit && hit.streams && hit.streams.length && Date.now() - hit.at < 8 * 60 * 1000) {
-      return hit;
-    }
+  if (!force) {
+    const fast = peekStreams(ctx);
+    if (fast) return fast;
   }
 
   const query = new URLSearchParams({ type: ctx.type, tmdb_id: String(ctx.id) });
@@ -888,7 +896,6 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
   }
   if (ctx.title) query.set('title', ctx.title);
   if (ctx.year) query.set('year', String(ctx.year));
-  if (force) query.set('fresh', '1');
 
   const collected = [];
   for (const base of CFG.RESOLVERS) {

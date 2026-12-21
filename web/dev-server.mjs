@@ -178,8 +178,8 @@ function resolveDownloadFile(name) {
 const PROXY_RULES = [
   { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
   { prefix: '/api/provide/vod/', target: 'https://cj.lziapi.com/api.php/provide/vod/', ttl: 15 * 60 * 1000 },
-  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', ttl: 8 * 60 * 1000 },
-  { prefix: '/api3/', target: UP + '/api/stream', ttl: 8 * 60 * 1000 },
+  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', ttl: 30 * 60 * 1000 },
+  { prefix: '/api3/', target: UP + '/api/stream', ttl: 30 * 60 * 1000 },
 ];
 
 const server = http.createServer(async (req, res) => {
@@ -338,20 +338,19 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === rule.prefix || url.pathname === clean || url.pathname.startsWith(rule.prefix)) {
       const rest = url.pathname.startsWith(rule.prefix) ? url.pathname.slice(rule.prefix.length) : '';
       const sp = new URLSearchParams(url.searchParams);
-      const bypass = sp.get('fresh') === '1';
       sp.delete('fresh');
       const q = sp.toString();
       const upstreamUrl = `${rule.target}${rest}${q ? `?${q}` : ''}`;
-      const cacheKey = `px:${upstreamUrl}`;
+      const isExtractor = rule.prefix === '/api2/' || rule.prefix === '/api3/';
+      const cacheKey = isExtractor
+        ? `px:${rule.prefix}:${sp.get('type') || ''}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`
+        : `px:${upstreamUrl}`;
       try {
-        const r = bypass
-          ? await fetchWithRetry(upstreamUrl, 20000)
-          : await apiCache.getOrLoad(cacheKey, rule.ttl, () => fetchWithRetry(upstreamUrl, 20000));
-        if (bypass && r.status === 200) apiCache.store.set(cacheKey, { val: r, exp: Date.now() + rule.ttl });
+        const r = await apiCache.getOrLoad(cacheKey, rule.ttl, () => fetchWithRetry(upstreamUrl, 20000));
         res.writeHead(r.status, {
           'content-type': r.ct,
           'access-control-allow-origin': '*',
-          'cache-control': bypass ? 'no-store' : 'public, max-age=120',
+          'cache-control': r.status === 200 ? 'public, max-age=300' : 'no-store',
         });
         res.end(r.body);
       } catch {

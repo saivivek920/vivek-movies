@@ -1174,65 +1174,96 @@ async function viewTitle(type, id, sig) {
           .catch(() => {});
       }
 
-      /* Inspect actual source tracks honestly (never invent 4K or fake languages) */
-      resolveStreams(titleCtx, { signal: detailCtrl.signal })
-        .then((res) => {
-          if (detailCtrl.signal.aborted) return;
-          const streams = res.streams || [];
-          const audioEl = $('#specAudio', root);
-          const qualEl = $('#specQual', root);
-          const subsEl = $('#specSubs', root);
+      /* Show cached tracks/TMDB spoken languages immediately without triggering extractor scans while browsing */
+      const applySpecMeta = (res) => {
+        if (detailCtrl.signal.aborted) return;
+        const streams = res?.streams || [];
+        const audioEl = $('#specAudio', root);
+        const qualEl = $('#specQual', root);
+        const subsEl = $('#specSubs', root);
 
-          if (!streams.length) {
-            if (audioEl) audioEl.innerHTML = '<span class="spec-pill spec-pill--note">Audio information unavailable (tap Watch Now for fallback server)</span>';
-            if (qualEl) qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Unavailable until stream resolves</span>';
-            if (subsEl) subsEl.innerHTML = '<span class="spec-pill">None detected</span>';
-            return;
-          }
+        if (!streams.length) {
+          if (audioEl) audioEl.innerHTML = '<span class="spec-pill spec-pill--note">Audio information unavailable (tap Watch Now for fallback server)</span>';
+          if (qualEl) qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Unavailable until stream resolves</span>';
+          if (subsEl) subsEl.innerHTML = '<span class="spec-pill">None detected</span>';
+          return;
+        }
 
-          const groups = groupByAudio(streams, titleCtx);
-          if (audioEl) {
-            audioEl.innerHTML = groups.length
-              ? groups
-                  .map(
-                    (g) => `<button type="button" class="spec-pill spec-pill--action" data-play-lang="${esc(g.key)}">${icon('audio')}<span>${esc(g.region ? `${g.lang} (${g.region})` : g.lang)}</span></button>`,
-                  )
-                  .join('')
-              : '<span class="spec-pill">Unavailable</span>';
-            $$('[data-play-lang]', audioEl).forEach((btn) => {
-              btn.addEventListener('click', () => startPlayback(type, data.id, 1, 1, btn.dataset.playLang));
-            });
-          }
-
-          const heights = [...new Set(streams.map((s) => s.quality).filter(Boolean))];
-          if (qualEl) {
-            qualEl.innerHTML = heights.length
-              ? heights.map((q) => `<span class="spec-pill">${esc(q)}</span>`).join('')
-              : '<span class="spec-pill">Standard Stream</span>';
-          }
-
-          const subSet = new Map();
-          streams.forEach((s) => {
-            (s.tracks || []).forEach((t) => {
-              const name = t.label || t.lang || 'Subtitle';
-              if (!subSet.has(name.toLowerCase())) subSet.set(name.toLowerCase(), name);
-            });
+        const groups = groupByAudio(streams, titleCtx);
+        if (audioEl) {
+          audioEl.innerHTML = groups.length
+            ? groups
+                .map(
+                  (g) => `<button type="button" class="spec-pill spec-pill--action" data-play-lang="${esc(g.key)}">${icon('audio')}<span>${esc(g.region ? `${g.lang} (${g.region})` : g.lang)}</span></button>`,
+                )
+                .join('')
+            : '<span class="spec-pill">Unavailable</span>';
+          $$('[data-play-lang]', audioEl).forEach((btn) => {
+            btn.addEventListener('click', () => startPlayback(type, data.id, 1, 1, btn.dataset.playLang));
           });
-          if (subsEl) {
-            subsEl.innerHTML = subSet.size
-              ? [...subSet.values()].slice(0, 8).map((n) => `<span class="spec-pill">${esc(n)}</span>`).join('')
-              : '<span class="spec-pill">No subtitles reported</span>';
-          }
+        }
 
-          const best = streams[0];
-          const label = best ? qualityTag(best.height, best.quality) : '';
-          if (label) {
-            Quality.set(data.id, label);
-            const slot = $('#detailQualSlot', root);
-            if (slot) slot.outerHTML = `<span class="chip ${label === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(label)}</span>`;
-          }
-        })
-        .catch(() => {});
+        const heights = [...new Set(streams.map((s) => s.quality).filter(Boolean))];
+        if (qualEl) {
+          qualEl.innerHTML = heights.length
+            ? heights.map((q) => `<span class="spec-pill">${esc(q)}</span>`).join('')
+            : '<span class="spec-pill">Standard Stream</span>';
+        }
+
+        const subSet = new Map();
+        streams.forEach((s) => {
+          (s.tracks || []).forEach((t) => {
+            const name = t.label || t.lang || 'Subtitle';
+            if (!subSet.has(name.toLowerCase())) subSet.set(name.toLowerCase(), name);
+          });
+        });
+        if (subsEl) {
+          subsEl.innerHTML = subSet.size
+            ? [...subSet.values()].slice(0, 8).map((n) => `<span class="spec-pill">${esc(n)}</span>`).join('')
+            : '<span class="spec-pill">No subtitles reported</span>';
+        }
+
+        const best = streams[0];
+        const label = best ? qualityTag(best.height, best.quality) : '';
+        if (label) {
+          Quality.set(data.id, label);
+          const slot = $('#detailQualSlot', root);
+          if (slot) slot.outerHTML = `<span class="chip ${label === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(label)}</span>`;
+        }
+      };
+
+      const cachedRes = peekStreams(titleCtx);
+      if (cachedRes) {
+        applySpecMeta(cachedRes);
+      } else {
+        const audioEl = $('#specAudio', root);
+        const qualEl = $('#specQual', root);
+        const subsEl = $('#specSubs', root);
+        const tmdbLangs = [...new Set([origLangCode, ...spokenCodes].filter(Boolean))].map(
+          (c) => DISPLAY_LANG[c] || c.toUpperCase(),
+        );
+        if (audioEl) {
+          audioEl.innerHTML = tmdbLangs.length
+            ? tmdbLangs.map((l) => `<span class="spec-pill">${esc(l)}</span>`).join('')
+            : '<span class="spec-pill">Loads on Play</span>';
+        }
+        if (qualEl) {
+          qualEl.innerHTML = '<button type="button" class="spec-pill spec-pill--action" id="checkStreamsBtn">Check Available Streams</button>';
+          $('#checkStreamsBtn', qualEl)?.addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            btn.disabled = true;
+            btn.textContent = 'Checking...';
+            try {
+              const res = await resolveStreams(titleCtx, { signal: detailCtrl.signal });
+              applySpecMeta(res);
+            } catch {
+              btn.textContent = 'Tap Watch Now to Play';
+              btn.disabled = false;
+            }
+          });
+        }
+        if (subsEl) subsEl.innerHTML = '<span class="spec-pill">Available on Play</span>';
+      }
 
       const tr = $('[data-trailer]', root);
       if (tr) {
@@ -1506,13 +1537,13 @@ async function resolveFromCatalogue(ctx, signal = null) {
 
       const cleanStr = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
       const target = cleanStr(q);
-      const row =
-        rows.find((r) =>
-          [r.vod_name, r.vod_en, r.vod_sub].some((n) => {
-            const v = cleanStr(n);
-            return v && (v === target || v.includes(target) || (target.length > 4 && target.includes(v)));
-          }),
-        ) || rows[0];
+      const row = rows.find((r) =>
+        [r.vod_name, r.vod_en, r.vod_sub].some((n) => {
+          const v = cleanStr(n);
+          return v && (v === target || v.includes(target) || (target.length > 4 && target.includes(v)));
+        }),
+      );
+      if (!row) continue;
 
       const playFroms = String(row.vod_play_from || '').split('$$$');
       const playGroups = String(row.vod_play_url || '').split('$$$');
