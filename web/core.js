@@ -963,6 +963,25 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
     return (b.height || 0) - (a.height || 0);
   });
 
+  /* Backfill subtitle tracks onto variants that omitted them from sibling streams */
+  const sharedTracks = [];
+  const seenTrackKey = new Set();
+  for (const s of unique) {
+    if (!Array.isArray(s.tracks)) continue;
+    for (const tr of s.tracks) {
+      if (!tr || !tr.url) continue;
+      const k = `${String(tr.lang || '').toLowerCase()}|${String(tr.label || '').toLowerCase()}`;
+      if (seenTrackKey.has(k)) continue;
+      seenTrackKey.add(k);
+      sharedTracks.push(tr);
+    }
+  }
+  if (sharedTracks.length) {
+    unique.forEach((s) => {
+      if (!s.tracks || !s.tracks.length) s.tracks = sharedTracks;
+    });
+  }
+
   const result = { streams: unique, at: Date.now() };
   if (unique.length) {
     cacheSetBounded(resolveCache, cacheKey, result, 120);
@@ -972,11 +991,39 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
   return result;
 }
 
-/* Subtitle proxy -> CORS-safe WebVTT Blob URL (handles VTT and SRT) */
+/* Subtitle proxy -> CORS-safe WebVTT Blob URL (handles VTT and SRT, caches normalized VTT text) */
 const subCache = new Map();
+function normalizeVttText(raw) {
+  let text = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  /* Repair common double-encoded UTF-8 punctuation artifacts cleanly */
+  text = text
+    .replace(/â€™|â€˜/g, "'")
+    .replace(/â€œ|â€\x9d|â€/g, '"')
+    .replace(/â€”/g, '—')
+    .replace(/â€“/g, '–')
+    .replace(/â€¦/g, '…')
+    .replace(/Â\s?/g, '');
+  /* Convert SRT comma decimals cleanly into valid WebVTT cues (HH:MM:SS,mmm and MM:SS,mmm) */
+  text = text
+    .replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')
+    .replace(/(\b\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  const trimmed = text.trimStart();
+  if (!/^WEBVTT(?:\s|$)/i.test(trimmed.slice(0, 20))) {
+    text = 'WEBVTT\n\n' + trimmed;
+  } else if (/^WEBVTT[^\n]*\n(?!\n)/i.test(trimmed)) {
+    text = trimmed.replace(/^(WEBVTT[^\n]*\n)/i, '$1\n');
+  } else {
+    text = trimmed;
+  }
+  return text;
+}
+
 async function subtitleUrl(trackUrl) {
   if (!trackUrl) return '';
-  if (subCache.has(trackUrl)) return subCache.get(trackUrl);
+  if (subCache.has(trackUrl)) {
+    const cachedVtt = subCache.get(trackUrl);
+    return URL.createObjectURL(new Blob([cachedVtt], { type: 'text/vtt;charset=utf-8' }));
+  }
 
   const candidates = [];
   if (/[?&]c=/.test(trackUrl)) {
@@ -990,24 +1037,19 @@ async function subtitleUrl(trackUrl) {
   for (const target of candidates) {
     try {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 10000);
+      const timer = setTimeout(() => ctrl.abort(), 12000);
       const res = await apiFetch(target, {
         headers: { Accept: 'text/vtt,text/plain,*/*' },
         signal: ctrl.signal,
       });
       clearTimeout(timer);
       if (!res.ok) continue;
-      let text = await res.text();
-      if (!text || text.trim().startsWith('<')) continue;
-      /* Convert SRT comma decimals cleanly into valid WebVTT cues */
-      text = text.replace(/\r\n/g, '\n').replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
-      if (!/^\uFEFF?WEBVTT/i.test(text.trim().slice(0, 20))) {
-        text = 'WEBVTT\n\n' + text;
-      }
-      const blob = new Blob([text], { type: 'text/vtt' });
-      const blobUrl = URL.createObjectURL(blob);
-      subCache.set(trackUrl, blobUrl);
-      return blobUrl;
+      const raw = await res.text();
+      if (!raw || raw.trim().startsWith('<')) continue;
+      const vttText = normalizeVttText(raw);
+      if (!/\d{2}:\d{2}\.\d{3}/.test(vttText)) continue;
+      cacheSetBounded(subCache, trackUrl, vttText, 60);
+      return URL.createObjectURL(new Blob([vttText], { type: 'text/vtt;charset=utf-8' }));
     } catch {
       /* try next candidate */
     }

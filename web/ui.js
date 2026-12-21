@@ -1627,7 +1627,10 @@ const Player = {
     this.triedForceRefresh = false;
     this.triedCatalogueFallback = false;
     this.mp4NetRetries = 0;
-    this.activeSub = 0;
+    this.activeSub = 'off';
+    this.activeSubNode = null;
+    this.activeSubMeta = null;
+    this.subSeq = 0;
     this.locked = false;
     this.mini = false;
     this.fitMode = 1;
@@ -2021,6 +2024,9 @@ const Player = {
       hls.loadSource(stream.url);
       hls.attachMedia(video);
       hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+        if (this.activeSub === 'off') {
+          try { hls.subtitleTrack = -1; hls.subtitleDisplay = false; } catch {}
+        }
         if (!keep) Promise.resolve(video.play()).catch(() => this.showControls());
       });
       hls.on(HlsCtor.Events.ERROR, (_e, d) => {
@@ -2201,41 +2207,119 @@ const Player = {
     $$('track', video).forEach((t) => t.remove());
     this.subNodes.forEach((n) => {
       try {
-        URL.revokeObjectURL(n.src);
+        if (n.src && n.src.startsWith('blob:')) URL.revokeObjectURL(n.src);
       } catch {
         /* noop */
       }
     });
     this.subNodes = [];
+    this.activeSubNode = null;
+    Array.from(video.textTracks || []).forEach((tt) => {
+      tt.mode = 'disabled';
+    });
+
+    const tracks = Array.isArray(stream?.tracks) ? stream.tracks : [];
     const btn = $('#psubs', this.el);
-    if (!stream.tracks || !stream.tracks.length) {
+    if (!tracks.length) {
       if (btn) btn.style.opacity = '0.45';
+      this.activeSub = 'off';
       return;
     }
     if (btn) btn.style.opacity = '1';
-    for (let i = 0; i < stream.tracks.length; i += 1) {
-      const t = stream.tracks[i];
-      const url = await subtitleUrl(t.url);
-      if (!url || !this.video) continue;
-      const track = document.createElement('track');
-      track.kind = 'subtitles';
-      track.label = t.label || t.lang || `Subtitle ${i + 1}`;
-      track.srclang = t.lang || 'en';
-      track.src = url;
-      track.default = i === 0;
-      video.appendChild(track);
-      this.subNodes.push(track);
+
+    /* Only keep subtitles active across quality/audio switches if user explicitly enabled one */
+    if (typeof this.activeSub === 'number') {
+      const want = this.activeSubMeta;
+      let targetIdx = this.activeSub;
+      if (want) {
+        const byMatch = tracks.findIndex(
+          (tr) =>
+            (want.lang && String(tr.lang || '').toLowerCase() === String(want.lang).toLowerCase()) ||
+            (want.label && String(tr.label || '').toLowerCase() === String(want.label).toLowerCase()),
+        );
+        if (byMatch >= 0) targetIdx = byMatch;
+      }
+      if (tracks[targetIdx]) {
+        await this.applySubtitle(targetIdx);
+        return;
+      }
+      this.activeSub = 'off';
     }
-    this.applySubtitle(this.activeSub);
   },
 
-  applySubtitle(mode) {
+  async applySubtitle(mode) {
     const video = this.video;
     if (!video) return;
-    this.activeSub = mode;
-    Array.from(video.textTracks || []).forEach((t, i) => {
-      t.mode = mode === 'off' ? 'disabled' : i === mode ? 'showing' : 'disabled';
+    const seq = ++this.subSeq;
+    Array.from(video.textTracks || []).forEach((tt) => {
+      tt.mode = 'disabled';
     });
+    $$('track[data-vc-sub]', video).forEach((node) => node.remove());
+    this.subNodes.forEach((n) => {
+      try {
+        if (n.src && n.src.startsWith('blob:')) URL.revokeObjectURL(n.src);
+      } catch {
+        /* noop */
+      }
+    });
+    this.subNodes = [];
+    this.activeSubNode = null;
+
+    if (mode === 'off') {
+      this.activeSub = 'off';
+      this.activeSubMeta = null;
+      if (this.hls) {
+        try { this.hls.subtitleTrack = -1; } catch {}
+      }
+      return;
+    }
+
+    const tracks = this.current?.tracks || [];
+    const t = tracks[mode];
+    if (!t || !t.url) {
+      this.activeSub = 'off';
+      this.activeSubMeta = null;
+      toast('Selected subtitle is unavailable');
+      return;
+    }
+
+    this.activeSub = mode;
+    this.activeSubMeta = { label: t.label, lang: t.lang };
+    const url = await subtitleUrl(t.url);
+    if (seq !== this.subSeq || !this.video || !this.el) {
+      if (url && url.startsWith('blob:')) {
+        try { URL.revokeObjectURL(url); } catch {}
+      }
+      return;
+    }
+    if (!url) {
+      this.activeSub = 'off';
+      this.activeSubMeta = null;
+      toast(`Unable to load ${t.label || 'subtitle'}`);
+      return;
+    }
+
+    const track = document.createElement('track');
+    track.setAttribute('data-vc-sub', String(mode));
+    track.kind = 'subtitles';
+    track.label = t.label || t.lang || `Subtitle ${mode + 1}`;
+    track.srclang = String(t.lang || 'en').slice(0, 8);
+    track.default = false;
+    track.src = url;
+
+    const activateOnlyThis = () => {
+      if (!this.video || seq !== this.subSeq) return;
+      Array.from(this.video.textTracks || []).forEach((tt) => {
+        tt.mode = tt === track.track ? 'showing' : 'disabled';
+      });
+    };
+    track.addEventListener('load', activateOnlyThis, { once: true });
+    video.appendChild(track);
+    this.subNodes.push(track);
+    this.activeSubNode = track;
+    activateOnlyThis();
+    queueMicrotask(activateOnlyThis);
+    toast(`Subtitles: ${track.label}`);
   },
 
   restore() {
@@ -2600,6 +2684,15 @@ const Player = {
     $('#paudio', el).addEventListener('click', () => this.audioSheet());
     $('#pfull', el).addEventListener('click', () => toggleFullscreen(el, stage));
     $('#psheetClose', el).addEventListener('click', () => this.closeSheet());
+    try {
+      video.textTracks?.addEventListener?.('addtrack', (ev) => {
+        if (!this.el || !ev?.track) return;
+        const allowed = ev.track === this.activeSubNode?.track;
+        if (this.activeSub === 'off' || !allowed) ev.track.mode = 'disabled';
+      });
+    } catch {
+      /* ignore */
+    }
 
     /* Sync Player cleanly to mobile visualViewport & handle CSS rotated landscape fallback */
     const syncViewport = () => {
@@ -2839,9 +2932,25 @@ const Player = {
   subSheet() {
     const tracks = this.current?.tracks || [];
     const items = [{ label: 'Off', active: this.activeSub === 'off', run: () => this.applySubtitle('off') }];
+    const indexed = [];
+    const seen = new Set();
     tracks.forEach((t, i) => {
+      if (!t || !t.url) return;
+      const lbl = t.label || t.lang || `Subtitle ${i + 1}`;
+      const k = `${String(t.lang || '').toLowerCase()}|${lbl.toLowerCase()}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      const priority = /^en/i.test(String(t.lang || '')) || /\benglish\b/i.test(lbl)
+        ? 0
+        : /^(te|hi|ta|ml|kn)\b/i.test(String(t.lang || '')) || /\b(telugu|hindi|tamil|malayalam|kannada)\b/i.test(lbl)
+          ? 1
+          : 2;
+      indexed.push({ i, lbl, priority });
+    });
+    indexed.sort((a, b) => a.priority - b.priority || a.i - b.i);
+    indexed.forEach(({ i, lbl }) => {
       items.push({
-        label: t.label || t.lang || `Subtitle ${i + 1}`,
+        label: lbl,
         active: this.activeSub === i,
         run: () => this.applySubtitle(i),
       });
