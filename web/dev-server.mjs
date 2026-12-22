@@ -306,8 +306,8 @@ function resolveDownloadFile(name) {
 const PROXY_RULES = [
   { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', fallbackTarget: ZAKA_HOST + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
   { prefix: '/api/provide/vod/', target: 'https://cj.lziapi.com/api.php/provide/vod/', ttl: 15 * 60 * 1000 },
-  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 30 * 60 * 1000 },
-  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 30 * 60 * 1000 },
+  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 20 * 60 * 1000 },
+  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 20 * 60 * 1000 },
 ];
 
 function sendJsonError(req, res, status, code, extraHeaders = {}) {
@@ -532,7 +532,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const useGz = Boolean(liveAsset.gz && String(req.headers['accept-encoding'] || '').includes('gzip'));
-      const payload = useGz ? liveAsset.gz : liveAsset.buf;
+      const payload = useGz ? liveAsset.gz : liveAsset.raw;
       res.writeHead(200, apiHeaders(req, {
         'content-type': 'application/json; charset=utf-8',
         'content-length': String(payload.length),
@@ -626,32 +626,50 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
         ? `px:${rule.prefix}:${sp.get('type') || ''}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`
         : `px:${upstreamUrl}`;
       try {
-        const r = await apiCache.getOrLoad(cacheKey, rule.ttl, async () => {
-          let primary = null;
-          try {
-            primary = await fetchWithRetry(upstreamUrl, 15000);
-          } catch {
-            primary = null;
-          }
-          if (primary && primary.status === 200 && (rule.prefix !== '/api2/' || primary.body.length > 25)) {
-            return primary;
-          }
-          if (rule.fallbackTarget) {
-            const fbUrl = `${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`;
-            try {
-              const fb = await fetchWithRetry(fbUrl, 18000);
-              if (fb && fb.status === 200) return fb;
-              if (!primary) return fb;
-            } catch {
-              /* return primary status if fallback also fails */
+        const hasPlayableUrl = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"url"'));
+        const resolveWithHedge = async () => {
+          const primaryP = fetchUpstream(upstreamUrl, isExtractor ? 9500 : 12000).catch(() => null);
+          if (!rule.fallbackTarget) return (await primaryP) || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
+          const fbUrl = `${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`;
+          /* Start mirror hedge after 2.2s if primary hasn't returned valid streams yet */
+          const earlyPrimary = await Promise.race([
+            primaryP,
+            new Promise((resolve) => setTimeout(() => resolve('HEDGED'), 2200)),
+          ]);
+          if (earlyPrimary !== 'HEDGED') {
+            if (!isExtractor ? earlyPrimary && earlyPrimary.status === 200 : hasPlayableUrl(earlyPrimary)) {
+              return earlyPrimary;
             }
           }
-          return primary || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
-        });
+          const fbP = fetchUpstream(fbUrl, isExtractor ? 9500 : 12000).catch(() => null);
+          const firstValid = await new Promise((resolve) => {
+            let pending = 2;
+            let best = null;
+            const consider = (res) => {
+              if (res && (!isExtractor ? res.status === 200 : hasPlayableUrl(res))) {
+                resolve(res);
+                return;
+              }
+              if (res && !best) best = res;
+              pending -= 1;
+              if (pending <= 0) resolve(best);
+            };
+            Promise.resolve(earlyPrimary === 'HEDGED' ? primaryP : earlyPrimary).then(consider);
+            fbP.then(consider);
+          });
+          return firstValid || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
+        };
+
+        const r = await apiCache.getOrLoad(cacheKey, rule.ttl, resolveWithHedge);
+        if (isExtractor && !hasPlayableUrl(r)) {
+          /* Never hold empty/failed stream results in cache for 20 minutes */
+          const ent = apiCache.store.get(cacheKey);
+          if (ent) ent.exp = Math.min(ent.exp, Date.now() + 45 * 1000);
+        }
         const outBody = isExtractor && r.status === 200 ? sanitizeExtractorPayload(r.body) : r.body;
         res.writeHead(r.status, apiHeaders(req, {
           'content-type': r.ct,
-          'cache-control': r.status === 200 ? 'private, max-age=300' : 'no-store',
+          'cache-control': r.status === 200 && (!isExtractor || hasPlayableUrl(r)) ? 'private, max-age=180' : 'no-store',
         }));
         res.end(outBody);
       } catch {
@@ -690,19 +708,21 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
   sendStatic(req, res, readStaticAsset(path.join(ROOT, 'index.html')));
 });
 
-/* Background pre-warm homepage TMDB catalogs on boot for instant first load */
+/* Background pre-warm homepage TMDB catalogs + top stream extractions for <1s playback */
 async function warmCache() {
+  const todayIso = new Date().toISOString().slice(0, 10);
   const warmPaths = [
     '/trending/all/week?language=en-US',
     '/trending/all/day?language=en-US',
     '/movie/popular?language=en-US&page=1',
-    '/movie/now_playing?language=en-US',
+    `/discover/movie?language=en-US&page=1&primary_release_date.lte=${todayIso}&sort_by=primary_release_date.desc&vote_count.gte=5`,
     '/tv/popular?language=en-US',
     '/discover/tv?language=en-US&page=1&sort_by=popularity.desc&with_genres=16&with_origin_country=JP',
-    '/discover/movie?language=en-US&page=1&sort_by=popularity.desc&with_original_language=te',
-    '/discover/movie?language=en-US&page=1&sort_by=popularity.desc&with_original_language=hi',
-    '/discover/movie?language=en-US&page=1&sort_by=popularity.desc&with_original_language=ta',
+    `/discover/movie?language=en-US&page=1&primary_release_date.lte=${todayIso}&sort_by=popularity.desc&with_original_language=te`,
+    `/discover/movie?language=en-US&page=1&primary_release_date.lte=${todayIso}&sort_by=popularity.desc&with_original_language=hi`,
+    `/discover/movie?language=en-US&page=1&primary_release_date.lte=${todayIso}&sort_by=popularity.desc&with_original_language=ta`,
   ];
+  const warmSeeds = [];
   await Promise.allSettled(
     warmPaths.map(async (p) => {
       const [pathPart, qsPart] = p.split('?');
@@ -711,12 +731,52 @@ async function warmCache() {
       const sorted = new URLSearchParams([...sp.entries()].sort((a, b) => a[0].localeCompare(b[0])));
       const key = `tmdb:${pathPart}?${sorted.toString()}`;
       const url = `https://api.themoviedb.org/3${pathPart}?${sorted.toString()}`;
-      await apiCache.getOrLoad(key, 15 * 60 * 1000, () => fetchWithRetry(url, 12000)).catch(() => {});
+      const res = await apiCache.getOrLoad(key, 15 * 60 * 1000, () => fetchWithRetry(url, 12000)).catch(() => null);
+      if (res && res.status === 200) {
+        try {
+          const parsed = JSON.parse(res.body.toString('utf8'));
+          for (const item of (parsed.results || []).slice(0, 4)) {
+            if (!item || !item.id) continue;
+            const d = String(item.release_date || item.first_air_date || '').slice(0, 10);
+            if (!d || d > todayIso) continue;
+            const kind = item.media_type === 'tv' || (!item.title && item.name) ? 'tv' : 'movie';
+            warmSeeds.push({ type: kind, id: item.id, title: item.title || item.name || '' });
+          }
+        } catch {}
+      }
     }),
   );
+
+  /* Gently warm top 14 released titles' /api2/ stream lookups in batches of 3 */
+  const seenWarm = new Set();
+  const todo = warmSeeds.filter((x) => {
+    const k = `${x.type}:${x.id}`;
+    if (seenWarm.has(k)) return false;
+    seenWarm.add(k);
+    return true;
+  }).slice(0, 14);
+
+  for (let i = 0; i < todo.length; i += 3) {
+    await Promise.allSettled(
+      todo.slice(i, i + 3).map(async (item) => {
+        const rel = await isTmdbTitleReleased(item.type, item.id, item.type === 'tv' ? 1 : '', item.type === 'tv' ? 1 : '');
+        if (!rel.released) return;
+        const sp = new URLSearchParams({ type: item.type, tmdb_id: String(item.id), ...(item.type === 'tv' ? { season: '1', episode: '1' } : {}), ...(item.title ? { title: item.title } : {}) });
+        const cacheKey = `px:/api2/:${item.type}:${item.id}:${item.type === 'tv' ? '1' : ''}:${item.type === 'tv' ? '1' : ''}`;
+        await apiCache.getOrLoad(cacheKey, 20 * 60 * 1000, async () => {
+          const r = await fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 8500).catch(() => null);
+          if (r && r.status === 200 && r.body.includes('"url"')) return r;
+          const fb = await fetchUpstream(`${ZAKA_HOST}/api2/?${sp.toString()}`, 8500).catch(() => null);
+          return fb && fb.status === 200 ? fb : r || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
+        }).catch(() => {});
+      }),
+    );
+  }
 }
 
 server.listen(PORT, HOST, () => {
   console.log(`VIVEK CINEMA server listening at http://${HOST}:${PORT}`);
   void warmCache();
+  const warmTimer = setInterval(() => { void warmCache(); }, 14 * 60 * 1000);
+  if (warmTimer.unref) warmTimer.unref();
 });

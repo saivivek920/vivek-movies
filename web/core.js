@@ -452,6 +452,10 @@ async function ensureSessionToken(force = false) {
   return sessionInflight;
 }
 
+if (typeof window !== 'undefined') {
+  setTimeout(() => { ensureSessionToken(false); }, 0);
+}
+
 async function apiFetch(url, opts = {}) {
   const attach = isOwnApiUrl(url);
   if (!attach) return fetch(url, opts);
@@ -589,6 +593,8 @@ const GENRE_NAMES = {
   10765: 'Sci-Fi & Fantasy', 10768: 'War & Politics',
 };
 
+const itemMetaCache = new Map();
+
 function norm(item) {
   if (!item) return null;
   const type =
@@ -600,7 +606,7 @@ function norm(item) {
           ? 'tv'
           : 'movie';
   const date = item.release_date || item.first_air_date || '';
-  return {
+  const clean = {
     id: item.id,
     type,
     title: item.title || item.name || item.original_title || item.original_name || 'Untitled',
@@ -617,6 +623,8 @@ function norm(item) {
     genres: item.genre_ids || (item.genres ? item.genres.map((g) => g.id) : []),
     raw: item,
   };
+  if (clean.id) cacheSetBounded(itemMetaCache, `${clean.type}:${clean.id}`, clean, 400);
+  return clean;
 }
 
 function normList(data) {
@@ -946,11 +954,13 @@ function parseSourcePayload(text, acc) {
 
 const resolveCache = new Map();
 
+const resolveInflight = new Map();
+
 function peekStreams(ctx) {
   const cacheKey = `${ctx.type}:${ctx.id}:${ctx.season || ''}:${ctx.episode || ''}`;
   if (!resolveCache.has(cacheKey)) return null;
   const hit = resolveCache.get(cacheKey);
-  return hit && hit.streams && hit.streams.length && Date.now() - hit.at < 20 * 60 * 1000 ? hit : null;
+  return hit && hit.streams && hit.streams.length && Date.now() - hit.at < 15 * 60 * 1000 ? hit : null;
 }
 
 async function resolveStreams(ctx, { force = false, signal = null } = {}) {
@@ -961,6 +971,9 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
   if (!force) {
     const fast = peekStreams(ctx);
     if (fast) return fast;
+    if (resolveInflight.has(cacheKey)) {
+      return raceCallerSignal(resolveInflight.get(cacheKey), signal);
+    }
   }
 
   const query = new URLSearchParams({ type: ctx.type, tmdb_id: String(ctx.id) });
@@ -971,40 +984,74 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
   if (ctx.title) query.set('title', ctx.title);
   if (ctx.year) query.set('year', String(ctx.year));
 
-  const collected = [];
-  for (const base of CFG.RESOLVERS) {
-    if (signal && signal.aborted) break;
-    try {
+  const sharedPromise = (async () => {
+    const qs = query.toString();
+    const fetchResolver = async (base) => {
       const ctrl = new AbortController();
-      const onOuterAbort = () => ctrl.abort();
-      if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
-      const timer = setTimeout(() => ctrl.abort(), 20000);
-      const res = await apiFetch(`${base}?${query.toString()}`, {
-        headers: { Accept: 'application/json, text/plain, */*' },
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onOuterAbort);
-      if (!res.ok) continue;
-      const text = await res.text();
-      parseSourcePayload(text, collected);
-      if (collected.length) break;
-    } catch {
-      /* advance to next resolver */
-    }
-  }
+      const timer = setTimeout(() => ctrl.abort(), 18000);
+      try {
+        const res = await apiFetch(`${base}?${qs}`, {
+          headers: { Accept: 'application/json, text/plain, */*' },
+          signal: ctrl.signal,
+        });
+        clearTimeout(timer);
+        if (!res.ok) return { items: [], unreleased: false };
+        const text = await res.text();
+        if (text.includes('"unreleased":true')) return { items: [], unreleased: true };
+        const items = [];
+        parseSourcePayload(text, items);
+        return { items, unreleased: false };
+      } catch {
+        clearTimeout(timer);
+        return { items: [], unreleased: false };
+      }
+    };
 
-  /* Deduplicate URLs while preferring primary URLs before mirrors and higher resolution */
-  const seen = new Set();
-  const unique = collected.filter((s) => {
-    if (!s.url || seen.has(s.url)) return false;
-    seen.add(s.url);
-    return true;
-  });
-  unique.sort((a, b) => {
-    if (a.isMirror !== b.isMirror) return a.isMirror ? 1 : -1;
-    return (b.height || 0) - (a.height || 0);
-  });
+    const collected = [];
+    let isUnreleased = false;
+    const primaryBase = CFG.RESOLVERS[0];
+    const secondaryBase = CFG.RESOLVERS[1];
+    const primaryP = primaryBase ? fetchResolver(primaryBase) : Promise.resolve({ items: [], unreleased: false });
+
+    const fastPrimary = await Promise.race([
+      primaryP,
+      new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 2800)),
+    ]);
+
+    if (fastPrimary !== 'HEDGE') {
+      if (fastPrimary.unreleased) isUnreleased = true;
+      if (fastPrimary.items.length) collected.push(...fastPrimary.items);
+      else if (secondaryBase && !isUnreleased) {
+        const sec = await fetchResolver(secondaryBase);
+        if (sec.unreleased) isUnreleased = true;
+        if (sec.items.length) collected.push(...sec.items);
+      }
+    } else if (secondaryBase) {
+      const secP = fetchResolver(secondaryBase);
+      const [r1, r2] = await Promise.all([primaryP, secP]);
+      if (r1.unreleased || r2.unreleased) isUnreleased = true;
+      collected.push(...r1.items, ...r2.items);
+    } else {
+      const r1 = await primaryP;
+      if (r1.unreleased) isUnreleased = true;
+      collected.push(...r1.items);
+    }
+
+    if (isUnreleased && !collected.length) {
+      return { streams: [], unreleased: true, at: Date.now() };
+    }
+
+    /* Deduplicate URLs while preferring primary URLs before mirrors and higher resolution */
+    const seen = new Set();
+    const unique = collected.filter((s) => {
+      if (!s.url || seen.has(s.url)) return false;
+      seen.add(s.url);
+      return true;
+    });
+    unique.sort((a, b) => {
+      if (a.isMirror !== b.isMirror) return a.isMirror ? 1 : -1;
+      return (b.height || 0) - (a.height || 0);
+    });
 
   /* Backfill subtitle tracks onto variants that omitted them from sibling streams */
   const sharedTracks = [];
@@ -1025,13 +1072,20 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
     });
   }
 
-  const result = { streams: unique, at: Date.now() };
-  if (unique.length) {
-    cacheSetBounded(resolveCache, cacheKey, result, 120);
-    const best = qualityTag(unique[0].height, unique[0].quality);
-    if (ctx.type === 'movie' && best) Quality.set(ctx.id, best);
-  }
-  return result;
+    const result = { streams: unique, at: Date.now() };
+    if (unique.length) {
+      cacheSetBounded(resolveCache, cacheKey, result, 120);
+      const best = qualityTag(unique[0].height, unique[0].quality);
+      if (ctx.type === 'movie' && best) Quality.set(ctx.id, best);
+    }
+    return result;
+  })();
+
+  resolveInflight.set(cacheKey, sharedPromise);
+  sharedPromise.finally(() => {
+    if (resolveInflight.get(cacheKey) === sharedPromise) resolveInflight.delete(cacheKey);
+  });
+  return raceCallerSignal(sharedPromise, signal);
 }
 
 /* Subtitle proxy -> CORS-safe WebVTT Blob URL (handles VTT and SRT, caches normalized VTT text) */

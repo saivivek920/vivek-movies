@@ -351,20 +351,27 @@ function bindHero(root, eyebrowOverride) {
 }
 
 /* 4. Data Queries ---------------------------------------------------------- */
+const todayIsoStr = () => new Date().toISOString().slice(0, 10);
+
 const LISTS = {
   trending: (sig) => tmdb('/trending/all/week', {}, sig),
   trendingDay: (sig) => tmdb('/trending/all/day', {}, sig),
   movies: (sig) => tmdb('/movie/popular', { page: 1 }, sig),
   moviesTop: (sig) => tmdb('/movie/top_rated', {}, sig),
-  moviesNew: (sig) => tmdb('/movie/now_playing', {}, sig),
+  moviesNew: (sig) =>
+    tmdb('/discover/movie', { 'primary_release_date.lte': todayIsoStr(), sort_by: 'primary_release_date.desc', 'vote_count.gte': 5, page: 1 }, sig),
   series: (sig) => tmdb('/tv/popular', {}, sig),
   anime: (sig) => tmdb('/discover/tv', { with_genres: 16, sort_by: 'popularity.desc', with_origin_country: 'JP', page: 1 }, sig),
-  telugu: (sig) => tmdb('/discover/movie', { with_original_language: 'te', sort_by: 'popularity.desc', page: 1 }, sig),
-  hindi: (sig) => tmdb('/discover/movie', { with_original_language: 'hi', sort_by: 'popularity.desc', page: 1 }, sig),
-  tamil: (sig) => tmdb('/discover/movie', { with_original_language: 'ta', sort_by: 'popularity.desc', page: 1 }, sig),
+  telugu: (sig) =>
+    tmdb('/discover/movie', { with_original_language: 'te', 'primary_release_date.lte': todayIsoStr(), sort_by: 'popularity.desc', page: 1 }, sig),
+  hindi: (sig) =>
+    tmdb('/discover/movie', { with_original_language: 'hi', 'primary_release_date.lte': todayIsoStr(), sort_by: 'popularity.desc', page: 1 }, sig),
+  tamil: (sig) =>
+    tmdb('/discover/movie', { with_original_language: 'ta', 'primary_release_date.lte': todayIsoStr(), sort_by: 'popularity.desc', page: 1 }, sig),
 };
 
 const safe = (p) => p.catch(() => ({}));
+const releasedList = (data) => normList(data).filter((x) => isTitleReleased(x));
 
 function studioTilesHTML() {
   return `<div class="studios-strip">${PLATFORMS.map(
@@ -475,6 +482,14 @@ async function viewHome(sig) {
       hydrateImages(root);
       annotateOttBadges(root, [...trendingItems.slice(0, 14), ...dayItems.slice(0, 10)], sig);
 
+      if (heroItems[0] && isTitleReleased(heroItems[0])) {
+        setTimeout(() => {
+          if (!sig.aborted && heroItems[0]) {
+            resolveStreams({ type: heroItems[0].type, id: heroItems[0].id, season: 1, episode: 1, title: heroItems[0].title, year: heroItems[0].year, releaseDate: heroItems[0].releaseDate }, { signal: sig }).catch(() => {});
+          }
+        }, 250);
+      }
+
       /* Stream remaining shelves asynchronously without blocking Hero interactions */
       const moreWrap = $('#homeMoreRows', root);
       if (!moreWrap) return;
@@ -492,10 +507,10 @@ async function viewHome(sig) {
         safe(loadLiveChannels(sig)),
       ]).then(([movies, newReleases, series, anime, telugu, hindi, tamil, topMovies, recs, liveList]) => {
         if (sig.aborted || !document.body.contains(moreWrap)) return;
-        const recItems = normList(recs);
+        const recItems = releasedList(recs);
         const madeForYou = recItems.length
           ? rowHTML(`Recommended · Because You Watched ${historySeed.title || 'Recently'}`, recItems.slice(0, 14), { icon: 'sparkles' })
-          : rowHTML('Made for Your Screen', normList(topMovies).slice(0, 14), { icon: 'sparkles', more: '#/movies?sort=top' });
+          : rowHTML('Made for Your Screen', releasedList(topMovies).slice(0, 14), { icon: 'sparkles', more: '#/movies?sort=top' });
 
         const channels = Array.isArray(liveList) ? liveList : [];
         const liveHtml = channels.length ? homeLiveSectionHTML(channels) : '';
@@ -503,17 +518,17 @@ async function viewHome(sig) {
         moreWrap.innerHTML = [
           liveHtml,
           madeForYou,
-          rowHTML('Popular Movies', normList(movies).slice(0, 14), { more: '#/movies' }),
-          rowHTML('New Releases', normList(newReleases).slice(0, 14), { more: '#/movies' }),
-          rowHTML('Latest Series', normList(series).slice(0, 14), { more: '#/series' }),
-          rowHTML('Popular Anime', normList(anime).slice(0, 14), { more: '#/anime' }),
+          rowHTML('Popular Movies', releasedList(movies).slice(0, 14), { more: '#/movies' }),
+          rowHTML('New Releases', releasedList(newReleases).slice(0, 14), { more: '#/movies' }),
+          rowHTML('Latest Series', releasedList(series).slice(0, 14), { more: '#/series' }),
+          rowHTML('Popular Anime', releasedList(anime).slice(0, 14), { more: '#/anime' }),
           prefLang === 'hi'
-            ? rowHTML('Hindi Hits', normList(hindi).slice(0, 14), { more: '#/browse?lang=hi' })
-            : rowHTML('Telugu Hits', normList(telugu).slice(0, 14), { more: '#/browse?lang=te' }),
+            ? rowHTML('Hindi Hits', releasedList(hindi).slice(0, 14), { more: '#/browse?lang=hi' })
+            : rowHTML('Telugu Hits', releasedList(telugu).slice(0, 14), { more: '#/browse?lang=te' }),
           prefLang === 'hi'
-            ? rowHTML('Telugu Hits', normList(telugu).slice(0, 14), { more: '#/browse?lang=te' })
-            : rowHTML('Hindi Cinema', normList(hindi).slice(0, 14), { more: '#/browse?lang=hi' }),
-          rowHTML('Tamil Hits', normList(tamil).slice(0, 14), { more: '#/browse?lang=ta' }),
+            ? rowHTML('Telugu Hits', releasedList(telugu).slice(0, 14), { more: '#/browse?lang=te' })
+            : rowHTML('Hindi Cinema', releasedList(hindi).slice(0, 14), { more: '#/browse?lang=hi' }),
+          rowHTML('Tamil Hits', releasedList(tamil).slice(0, 14), { more: '#/browse?lang=ta' }),
         ].join('');
 
         bindRows(moreWrap);
@@ -1288,21 +1303,23 @@ async function viewTitle(type, id, sig) {
             : '<span class="spec-pill">Loads on Play</span>';
         }
         if (qualEl) {
-          qualEl.innerHTML = '<button type="button" class="spec-pill spec-pill--action" id="checkStreamsBtn">Check Available Streams</button>';
-          $('#checkStreamsBtn', qualEl)?.addEventListener('click', async (ev) => {
-            const btn = ev.currentTarget;
-            btn.disabled = true;
-            btn.textContent = 'Checking...';
-            try {
-              const res = await resolveStreams(titleCtx, { signal: detailCtrl.signal });
-              applySpecMeta(res);
-            } catch {
-              btn.textContent = 'Tap Watch Now to Play';
-              btn.disabled = false;
-            }
-          });
+          qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Finding best stream...</span>';
         }
-        if (subsEl) subsEl.innerHTML = '<span class="spec-pill">Available on Play</span>';
+        if (subsEl) subsEl.innerHTML = '<span class="spec-pill">Checking subtitles...</span>';
+        resolveStreams(titleCtx, { signal: detailCtrl.signal })
+          .then((res) => {
+            if (detailCtrl.signal.aborted) return;
+            if (res && res.streams && res.streams.length) {
+              applySpecMeta(res);
+            } else {
+              if (qualEl) qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Archive fallback ready on Play</span>';
+              if (subsEl) subsEl.innerHTML = '<span class="spec-pill">Tap Watch Now</span>';
+            }
+          })
+          .catch(() => {
+            if (detailCtrl.signal.aborted) return;
+            if (qualEl) qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Tap Watch Now to Play</span>';
+          });
       }
 
       const tr = $('[data-trailer]', root);
@@ -2223,12 +2240,21 @@ const Player = {
     }
     this.loadCtrl = new AbortController();
     try {
-      let meta = null;
-      if (!ctx.status || !ctx.releaseDate) {
-        meta = await safe(tmdb(`/${ctx.type}/${ctx.id}`, {}, this.loadCtrl.signal));
-        if (seq !== this.loadSeq || !this.el) return;
+      if (!isTitleReleased(ctx, ctx.airDate)) {
+        const dt = ctx.releaseDate || '';
+        const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${ctx.status || 'in production'}`;
+        this.fail('Not Yet Released', `${ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
+        return;
       }
-      const targetMeta = meta && meta.id ? meta : ctx;
+      const needMeta = !ctx.status || !ctx.releaseDate || !ctx.originalLanguage;
+      const metaPromise = needMeta
+        ? safe(tmdb(`/${ctx.type}/${ctx.id}`, {}, this.loadCtrl.signal))
+        : Promise.resolve(null);
+      const [res, meta] = await Promise.all([
+        resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal }),
+        metaPromise,
+      ]);
+      if (seq !== this.loadSeq || !this.el) return;
       if (meta && meta.id) {
         ctx.title = meta.title || meta.name || ctx.title;
         ctx.originalTitle = meta.original_title || meta.original_name || ctx.originalTitle || '';
@@ -2243,16 +2269,11 @@ const Player = {
         const mEl = $('.pmini__title', this.el);
         if (mEl) mEl.textContent = ctx.title;
       }
-      if (!isTitleReleased(targetMeta, ctx.airDate)) {
+      const targetMeta = meta && meta.id ? meta : ctx;
+      if (!isTitleReleased(targetMeta, ctx.airDate) || res.unreleased) {
         const dt = targetMeta.release_date || targetMeta.first_air_date || ctx.releaseDate || '';
         const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${targetMeta.status || 'in production'}`;
         this.fail('Not Yet Released', `${ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
-        return;
-      }
-      const res = await resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal });
-      if (seq !== this.loadSeq || !this.el) return;
-      if (res.unreleased) {
-        this.fail('Not Yet Released', `${ctx.title} has not been released yet and cannot be streamed.`, '', { allowRetry: false });
         return;
       }
       this.streams = res.streams || [];
@@ -3706,8 +3727,15 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations', include_video_language: VIDEO_LANG_QUERY }) ||
     peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations' }) ||
     peekTmdb(`/${type}/${id}`, {});
+  const listSeed = itemMetaCache.get(`${type}:${id}`) || null;
   if (cachedDetail && !isTitleReleased(cachedDetail)) {
     const dt = cachedDetail.release_date || cachedDetail.first_air_date || '';
+    toast(dt ? `Releases ${fmtDate(dt)} — Not available to stream yet` : 'Not yet released');
+    location.hash = `#/title/${type}/${id}`;
+    return;
+  }
+  if (!cachedDetail && listSeed && !isTitleReleased(listSeed)) {
+    const dt = listSeed.releaseDate || '';
     toast(dt ? `Releases ${fmtDate(dt)} — Not available to stream yet` : 'Not yet released');
     location.hash = `#/title/${type}/${id}`;
     return;
@@ -3716,6 +3744,7 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
   const domTitle =
     cachedDetail?.title ||
     cachedDetail?.name ||
+    listSeed?.title ||
     domCard?.querySelector('.card__title, .card__overlay h3')?.textContent ||
     triggerEl?.closest?.('.hero')?.querySelector('.hero__title')?.textContent ||
     document.querySelector('.detail__title')?.textContent ||
@@ -3728,15 +3757,15 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     episode,
     preferredAudioKey,
     title: domTitle,
-    originalTitle: cachedDetail?.original_title || cachedDetail?.original_name || '',
-    originalLanguage: cachedDetail?.original_language || '',
+    originalTitle: cachedDetail?.original_title || cachedDetail?.original_name || listSeed?.originalTitle || '',
+    originalLanguage: cachedDetail?.original_language || listSeed?.lang || '',
     spokenLanguages: (cachedDetail?.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean),
-    poster: cachedDetail?.poster_path || '',
-    backdrop: cachedDetail?.backdrop_path || '',
-    releaseDate: cachedDetail?.release_date || cachedDetail?.first_air_date || '',
-    status: cachedDetail?.status || '',
-    year: (cachedDetail?.release_date || cachedDetail?.first_air_date || '').slice(0, 4),
-    rating: cachedDetail?.vote_average ? Math.round(cachedDetail.vote_average * 10) / 10 : 0,
+    poster: cachedDetail?.poster_path || listSeed?.poster || '',
+    backdrop: cachedDetail?.backdrop_path || listSeed?.backdrop || '',
+    releaseDate: cachedDetail?.release_date || cachedDetail?.first_air_date || listSeed?.releaseDate || '',
+    status: cachedDetail?.status || listSeed?.status || '',
+    year: (cachedDetail?.release_date || cachedDetail?.first_air_date || listSeed?.releaseDate || '').slice(0, 4),
+    rating: cachedDetail?.vote_average ? Math.round(cachedDetail.vote_average * 10) / 10 : listSeed?.rating || 0,
   };
 
   /* Open Player IMMEDIATELY on tap (0ms perceived latency) */
