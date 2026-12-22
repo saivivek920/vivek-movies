@@ -2344,6 +2344,9 @@ const Player = {
       this.hls = null;
     }
 
+    this.stallHistory = [];
+    this.ignoreStallUntil = Date.now() + 3000;
+
     const overlay = $('#poverlay', this.el);
     if (!keep && overlay) {
       overlay.style.display = '';
@@ -2351,17 +2354,18 @@ const Player = {
       if (msg) msg.textContent = `Loading ${stream.quality || 'stream'}...`;
     }
 
-    /* Watchdog: if startup stalls past 12s with no ready frame, step down or switch mirror */
+    /* Watchdog: if startup stalls past 8.5s with no ready frame, step down or switch mirror */
     this.watchdogTimer = setTimeout(() => {
       if (this.video && this.current === stream && this.video.readyState < 2) {
         this.fallback({ stepDown: true });
       }
-    }, 12000);
+    }, 8500);
 
     const onReady = () => {
       clearTimeout(this.watchdogTimer);
       clearTimeout(this.stallTimer);
-      this.el?.classList.remove('is-buffering');
+      if (this.video && this.video.readyState >= 3) this.el?.classList.remove('is-buffering');
+      else this.el?.classList.add('is-buffering');
       this.hideOverlay();
       if (!this.video) return;
       if (!keep) {
@@ -2375,6 +2379,7 @@ const Player = {
       } catch {
         /* noop */
       }
+      this.ignoreStallUntil = Date.now() + 2500;
       if (keep.playing) Promise.resolve(this.video.play()).catch(() => this.showControls());
       else this.showControls(true);
     };
@@ -2386,11 +2391,13 @@ const Player = {
 
     if (isHls && HlsCtor && HlsCtor.isSupported()) {
       const hls = new HlsCtor({
-        maxBufferLength: 45,
-        maxMaxBufferLength: 120,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 45,
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 90,
+        backBufferLength: 30,
+        startFragPrefetch: true,
+        abrEwmaDefaultEstimate: 2500000,
       });
       this.hls = hls;
       hls.loadSource(stream.url);
@@ -2752,6 +2759,7 @@ const Player = {
     const el = this.el;
     if (!el) return;
     el.classList.add('show-controls');
+    if (this._syncTimeline) this._syncTimeline();
     clearTimeout(this.hideTimer);
     if (sticky || this.sheetOpen || (this.video && this.video.paused)) return;
     this.hideTimer = setTimeout(() => {
@@ -3127,14 +3135,56 @@ const Player = {
     document.addEventListener('fullscreenchange', this.fsHandler);
     document.addEventListener('webkitfullscreenchange', this.fsHandler);
 
+    const playedEl = $('#pplayed', el);
+    const thumbEl = $('#pthumb', el);
+    const bufEl = $('#pbuf', el);
+    const timeEl = $('#ptime', el);
+    const timeMobEl = $('#ptimeMob', el);
+    const playBtn = $('#pplay', el);
+    const playCenterBtn = $('#pplayCenter', el);
+    const miniPlayBtn = $('#pminiPlay', el);
+    let lastPlayState = null;
+    let lastPct = -1;
+    let lastBufPct = -1;
+    let lastClockKey = '';
+    let lastUpNextCheck = 0;
+
+    const syncTimeline = (force = false) => {
+      if (!this.el || !this.video || dragging) return;
+      if (!force && !el.classList.contains('show-controls')) return;
+      const d = video.duration || 0;
+      const ct = video.currentTime || 0;
+      const pct = d ? Math.round((ct / d) * 1000) / 10 : 0;
+      if (force || pct !== lastPct) {
+        lastPct = pct;
+        if (playedEl) playedEl.style.width = `${pct}%`;
+        if (thumbEl) thumbEl.style.left = `${pct}%`;
+      }
+      const clockKey = `${Math.floor(ct)}/${Math.floor(d)}`;
+      if (force || clockKey !== lastClockKey) {
+        lastClockKey = clockKey;
+        const clockHtml = `<b>${fmtClock(ct)}</b> / ${fmtClock(d)}`;
+        if (timeEl) timeEl.innerHTML = clockHtml;
+        if (timeMobEl) timeMobEl.innerHTML = clockHtml;
+      }
+      if (bufEl && d && video.buffered.length) {
+        const end = video.buffered.end(video.buffered.length - 1);
+        const bufPct = Math.round((end / d) * 1000) / 10;
+        if (force || bufPct !== lastBufPct) {
+          lastBufPct = bufPct;
+          bufEl.style.width = `${bufPct}%`;
+        }
+      }
+    };
+    this._syncTimeline = () => syncTimeline(true);
+
     const syncPlayIcons = (playing) => {
+      if (lastPlayState === playing) return;
+      lastPlayState = playing;
       const html = icon(playing ? 'pause' : 'play');
-      const b = $('#pplay', el);
-      const c = $('#pplayCenter', el);
-      const m = $('#pminiPlay', el);
-      if (b) b.innerHTML = html;
-      if (c) c.innerHTML = html;
-      if (m) m.innerHTML = html;
+      if (playBtn) playBtn.innerHTML = html;
+      if (playCenterBtn) playCenterBtn.innerHTML = html;
+      if (miniPlayBtn) miniPlayBtn.innerHTML = html;
     };
 
     const clearStall = () => {
@@ -3145,16 +3195,33 @@ const Player = {
     const armStallWatchdog = () => {
       if (!this.el || video.paused || video.ended) return;
       el.classList.add('is-buffering');
+      const now = Date.now();
+      const activeStream = this.current;
+      const curH = activeStream?.height || 0;
+      if (activeStream && curH >= 1080 && now >= (this.ignoreStallUntil || 0) && !this.hls) {
+        const hist = (this.stallHistory = (this.stallHistory || []).filter((t) => now - t <= 20000));
+        if (!hist.length || now - hist[hist.length - 1] >= 1500) hist.push(now);
+        const pool = (this.activeGroup()?.streams || this.streams || []);
+        const hasLighter = pool.some(
+          (s) => s && s.url && (!this.badUrls || !this.badUrls.has(s.url)) && (s.height || 0) >= 480 && (s.height || 0) < curH,
+        );
+        if ((hasLighter && hist.length >= 2) || hist.length >= 3) {
+          this.stallHistory = [];
+          clearTimeout(this.stallTimer);
+          this.stallTimer = null;
+          this.fallback({ stepDown: true });
+          return;
+        }
+      }
       if (this.stallTimer) return;
       const stuckAt = video.currentTime;
-      const activeStream = this.current;
       this.stallTimer = setTimeout(() => {
         this.stallTimer = null;
         if (!this.el || !this.video || this.current !== activeStream || video.paused) return;
         if (Math.abs(video.currentTime - stuckAt) < 0.35 && video.readyState < 3) {
           this.fallback({ stepDown: true });
         }
-      }, 9000);
+      }, 4000);
     };
 
     /* Single Video Event Pipeline */
@@ -3165,6 +3232,13 @@ const Player = {
     });
     video.addEventListener('canplay', () => {
       clearStall();
+    });
+    video.addEventListener('seeking', () => {
+      this.ignoreStallUntil = Date.now() + 2500;
+    });
+    video.addEventListener('seeked', () => {
+      this.ignoreStallUntil = Date.now() + 2000;
+      syncTimeline(true);
     });
     video.addEventListener('waiting', armStallWatchdog);
     video.addEventListener('stalled', armStallWatchdog);
@@ -3179,23 +3253,22 @@ const Player = {
       this.saveProgress(true);
     });
     video.addEventListener('timeupdate', () => {
-      clearStall();
-      if (dragging) return;
-      const d = video.duration || 0;
-      const pct = d ? (video.currentTime / d) * 100 : 0;
-      $('#pplayed', el).style.width = `${pct}%`;
-      $('#pthumb', el).style.left = `${pct}%`;
-      const clockHtml = `<b>${fmtClock(video.currentTime)}</b> / ${fmtClock(d)}`;
-      $('#ptime', el).innerHTML = clockHtml;
-      const tm = $('#ptimeMob', el);
-      if (tm) tm.innerHTML = clockHtml;
-      this.maybeUpNext();
+      if (!el.classList.contains('is-buffering') || video.readyState >= 3) clearStall();
+      syncTimeline(false);
+      const now = Date.now();
+      if (now - lastUpNextCheck >= 1000) {
+        lastUpNextCheck = now;
+        this.maybeUpNext();
+      }
     });
     video.addEventListener('progress', () => {
-      const d = video.duration || 0;
-      if (!d || !video.buffered.length) return;
+      if (!el.classList.contains('show-controls') || !bufEl || !video.duration || !video.buffered.length) return;
       const end = video.buffered.end(video.buffered.length - 1);
-      $('#pbuf', el).style.width = `${(end / d) * 100}%`;
+      const bufPct = Math.round((end / video.duration) * 1000) / 10;
+      if (bufPct !== lastBufPct) {
+        lastBufPct = bufPct;
+        bufEl.style.width = `${bufPct}%`;
+      }
     });
     video.addEventListener('ended', () => {
       clearStall();
