@@ -1920,6 +1920,18 @@ body.is-native {
   display: none !important;
 }
 
+.chip--soon {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  color: #fde68a;
+  font-weight: 800;
+}
+
+.ep--unreleased {
+  opacity: 0.6;
+  cursor: default;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

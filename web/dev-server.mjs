@@ -546,6 +546,53 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
+  if (!/^\d+$/.test(String(tmdbId || ''))) return { released: true };
+  const kind = type === 'tv' ? 'tv' : 'movie';
+  try {
+    const cacheKey = `rel:${kind}:${tmdbId}`;
+    const meta = await apiCache.getOrLoad(cacheKey, 30 * 60 * 1000, async () => {
+      const r = await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US`, 9000);
+      if (!r || r.status !== 200) return null;
+      return JSON.parse(r.body.toString('utf8'));
+    });
+    if (!meta || !meta.id) return { released: true };
+    const st = String(meta.status || '').trim();
+    const dateStr = String(meta.release_date || meta.first_air_date || '').trim().slice(0, 10);
+    const todayIso = new Date().toISOString().slice(0, 10);
+    if (/^(rumored|planned|in production|post production|canceled|pilot)$/i.test(st)) {
+      return { released: false, status: st, date: dateStr };
+    }
+    if (kind === 'movie' && st && !/^released$/i.test(st)) {
+      return { released: false, status: st, date: dateStr };
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr > todayIso) {
+      return { released: false, status: st, date: dateStr };
+    }
+    if (kind === 'movie' && !dateStr && (!st || !/^released$/i.test(st))) {
+      return { released: false, status: st || 'Upcoming', date: '' };
+    }
+    if (kind === 'tv' && /^\d+$/.test(String(season || '')) && /^\d+$/.test(String(episode || ''))) {
+      const epKey = `rel:ep:${tmdbId}:${season}:${episode}`;
+      const epMeta = await apiCache.getOrLoad(epKey, 30 * 60 * 1000, async () => {
+        const r = await fetchWithRetry(
+          `https://api.themoviedb.org/3/tv/${tmdbId}/season/${season}/episode/${episode}?api_key=${TMDB_KEY}&language=en-US`,
+          8000,
+        );
+        if (!r || r.status !== 200) return null;
+        return JSON.parse(r.body.toString('utf8'));
+      });
+      const epDate = String(epMeta?.air_date || '').trim().slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(epDate) && epDate > todayIso) {
+        return { released: false, status: st, date: epDate };
+      }
+    }
+  } catch {
+    /* fail open only if TMDB lookup errors transiently */
+  }
+  return { released: true };
+}
+
   /* Resolver, VOD & Subtitle Proxies */
   for (const rule of PROXY_RULES) {
     const clean = rule.prefix.replace(/\/$/, '');
@@ -558,6 +605,23 @@ const server = http.createServer(async (req, res) => {
       const q = sp.toString();
       const upstreamUrl = `${rule.target}${rest}${q ? `?${q}` : ''}`;
       const isExtractor = rule.prefix === '/api2/' || rule.prefix === '/api3/';
+      if (isExtractor) {
+        const relCheck = await isTmdbTitleReleased(
+          sp.get('type') || 'movie',
+          sp.get('tmdb_id') || sp.get('id') || '',
+          sp.get('season') || '',
+          sp.get('episode') || '',
+        );
+        if (!relCheck.released) {
+          const payload = JSON.stringify({ done: true, found: false, unreleased: true, release_date: relCheck.date || '', status: relCheck.status || '' });
+          res.writeHead(200, apiHeaders(req, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'private, max-age=300',
+          }));
+          res.end(payload);
+          return;
+        }
+      }
       const cacheKey = isExtractor
         ? `px:${rule.prefix}:${sp.get('type') || ''}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`
         : `px:${upstreamUrl}`;

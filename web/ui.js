@@ -91,7 +91,10 @@ function posterCard(item, opts = {}) {
   const pct = prog && prog.d > 0 ? Math.min(100, Math.max(2, (prog.t / prog.d) * 100)) : 0;
   const poster = img(item.poster, 'w342') || img(item.backdrop, 'w500');
   const rank = opts.rank ? `<span class="card__rank" aria-hidden="true">${opts.rank}</span>` : '';
-  const badge = qualityChip(item) || (opts.badge ? `<span class="chip chip--hd">${esc(opts.badge)}</span>` : '');
+  const released = isTitleReleased(item);
+  const badge = !released
+    ? '<span class="chip chip--soon">Soon</span>'
+    : qualityChip(item) || (opts.badge ? `<span class="chip chip--hd">${esc(opts.badge)}</span>` : '');
   const sub = [item.year, item.rating ? `★ ${item.rating}` : ''].filter(Boolean).join(' · ');
   return `
     <article class="card ${opts.rank ? 'card--rank' : ''}" data-go="${esc(item.type)}/${item.id}" tabindex="0" role="button" aria-label="${esc(item.title)}">
@@ -99,7 +102,7 @@ function posterCard(item, opts = {}) {
       <div class="card__frame">
         ${poster ? `<img src="${poster}" alt="${esc(item.title)}" loading="lazy" decoding="async" referrerpolicy="origin" />` : `<div class="card__fallback">${esc(item.title)}</div>`}
         <div class="card__badges">${badge}</div>
-        <button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" aria-label="Play ${esc(item.title)}">${icon('play')}</button>
+        ${released ? `<button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" aria-label="Play ${esc(item.title)}">${icon('play')}</button>` : ''}
         ${pct ? `<div class="card__progress"><i style="width:${pct}%"></i></div>` : ''}
       </div>
       <div class="card__body">
@@ -113,7 +116,10 @@ function wideCard(item, opts = {}) {
   const prog = opts.progress;
   const pct = prog && prog.d > 0 ? Math.min(100, Math.max(2, (prog.t / prog.d) * 100)) : 0;
   const poster = img(item.backdrop, 'w780') || img(item.poster, 'w500');
-  const badge = qualityChip(item) || (opts.badge ? `<span class="chip chip--hd">${esc(opts.badge)}</span>` : '');
+  const released = isTitleReleased(item);
+  const badge = !released
+    ? '<span class="chip chip--soon">Soon</span>'
+    : qualityChip(item) || (opts.badge ? `<span class="chip chip--hd">${esc(opts.badge)}</span>` : '');
   const subParts = [];
   if (pct) subParts.push(`${Math.round(pct)}% watched`);
   else {
@@ -126,7 +132,7 @@ function wideCard(item, opts = {}) {
       <div class="card__frame">
         ${poster ? `<img src="${poster}" alt="${esc(item.title)}" loading="lazy" decoding="async" referrerpolicy="origin" />` : `<div class="card__fallback">${esc(item.title)}</div>`}
         <div class="card__badges">${badge}</div>
-        <button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" ${prog?.season ? `data-season="${prog.season}"` : ''} ${prog?.episode ? `data-episode="${prog.episode}"` : ''} aria-label="Play ${esc(item.title)}">${icon('play')}</button>
+        ${released ? `<button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" ${prog?.season ? `data-season="${prog.season}"` : ''} ${prog?.episode ? `data-episode="${prog.episode}"` : ''} aria-label="Play ${esc(item.title)}">${icon('play')}</button>` : ''}
         <div class="card__overlay">
           <h3>${esc(item.title)}</h3>
           <p>${subParts.map((p) => `<span>${esc(p)}</span>`).join('<i class="dot"></i>')}</p>
@@ -229,7 +235,8 @@ function heroBackdropUrl(path) {
 }
 
 function heroHTML(items, eyebrowOverride) {
-  const slides = (items || []).filter((x) => x.backdrop).slice(0, 5);
+  const relSlides = (items || []).filter((x) => x.backdrop && isTitleReleased(x));
+  const slides = (relSlides.length ? relSlides : (items || []).filter((x) => x.backdrop)).slice(0, 5);
   heroItems = slides;
   if (!slides.length) return '';
   return `
@@ -254,6 +261,7 @@ function heroContentHTML(item, eyebrowOverride) {
   const gNames = genreTags(item.genres);
   const langName = item.lang ? (DISPLAY_LANG[item.lang] || item.lang.toUpperCase()) : '';
   const eyebrow = eyebrowOverride || (item.type === 'tv' ? 'Featured Series' : 'Featured Cinema');
+  const released = isTitleReleased(item);
 
   return `
     <span class="hero__eyebrow"><i></i>${esc(eyebrow)}</span>
@@ -263,13 +271,19 @@ function heroContentHTML(item, eyebrowOverride) {
       ${gNames.length ? `<i class="dot"></i><span>${esc(gNames.join(' | '))}</span>` : ''}
       ${langName ? `<i class="dot"></i><span>${esc(langName)}</span>` : ''}
       ${item.rating ? `<i class="dot"></i><span class="chip chip--rating">${icon('star')} ${item.rating}</span>` : ''}
-      ${tag ? `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(tag)}</span>` : ''}
+      ${!released ? '<span class="chip chip--soon">Coming Soon</span>' : tag ? `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(tag)}</span>` : ''}
     </div>
     <p class="hero__overview">${esc(item.overview || 'Stream now with adaptive quality and multi-language audio selection.')}</p>
     <div class="hero__actions">
-      <button type="button" class="btn btn--primary" data-play="${esc(item.type)}/${item.id}">
-        ${icon('play')} ${prog && prog.t > 15 ? 'RESUME' : 'PLAY NOW'}
-      </button>
+      ${
+        released
+          ? `<button type="button" class="btn btn--primary" data-play="${esc(item.type)}/${item.id}">
+              ${icon('play')} ${prog && prog.t > 15 ? 'RESUME' : 'PLAY NOW'}
+            </button>`
+          : `<button type="button" class="btn btn--glass" disabled aria-disabled="true">
+              ${icon('clock')} COMING SOON
+            </button>`
+      }
       <a class="btn btn--glass" href="#/title/${esc(item.type)}/${item.id}">${icon('info')}<span>MORE INFO</span></a>
       <button type="button" class="iconbtn ${inList ? 'is-on' : ''}" data-mylist="${esc(item.type)}/${item.id}" aria-label="${inList ? 'Remove from My List' : 'Add to My List'}">
         ${icon(inList ? 'bookmarkFill' : 'plus')}
@@ -1047,6 +1061,9 @@ async function viewTitle(type, id, sig) {
   const resume = Progress.get({ type, id: data.id, season: 1, episode: 1 });
   const origLangCode = data.original_language || '';
   const spokenCodes = (data.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
+  const released = isTitleReleased(data);
+  const relDateRaw = data.release_date || data.first_air_date || '';
+  const relDateFmt = relDateRaw ? fmtDate(relDateRaw) : '';
   const titleCtx = {
     type,
     id: data.id,
@@ -1055,6 +1072,8 @@ async function viewTitle(type, id, sig) {
     title,
     originalTitle,
     year,
+    releaseDate: relDateRaw,
+    status: data.status || '',
     originalLanguage: origLangCode,
     spokenLanguages: spokenCodes,
   };
@@ -1073,15 +1092,21 @@ async function viewTitle(type, id, sig) {
               ${year ? `<span>${esc(year)}</span>` : ''}
               ${runtime ? `<span>${esc(runtime)}</span>` : ''}
               <span class="chip">${type === 'tv' ? 'Series' : 'Movie'}</span>
-              ${tag ? `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}" id="detailQualChip">${esc(tag)}</span>` : '<span id="detailQualSlot"></span>'}
+              ${!released ? '<span class="chip chip--soon">Coming Soon</span>' : tag ? `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}" id="detailQualChip">${esc(tag)}</span>` : '<span id="detailQualSlot"></span>'}
             </div>
           </div>
         </div>
 
         <div class="detail__actions">
-          <button type="button" class="btn btn--primary" data-play="${esc(type)}/${data.id}">
-            ${icon('play')} ${resume && resume.t > 15 ? `Resume · ${fmtClock(resume.t)}` : type === 'tv' ? 'Watch S1 E1' : 'Watch Now'}
-          </button>
+          ${
+            released
+              ? `<button type="button" class="btn btn--primary" data-play="${esc(type)}/${data.id}">
+                  ${icon('play')} ${resume && resume.t > 15 ? `Resume · ${fmtClock(resume.t)}` : type === 'tv' ? 'Watch S1 E1' : 'Watch Now'}
+                </button>`
+              : `<button type="button" class="btn btn--glass" disabled aria-disabled="true">
+                  ${icon('clock')} ${esc(relDateFmt ? `Releases ${relDateFmt}` : data.status || 'Coming Soon')}
+                </button>`
+          }
           <button type="button" class="iconbtn ${inList ? 'is-on' : ''}" data-mylist="${esc(type)}/${data.id}" aria-label="${inList ? 'Remove from My List' : 'Add to My List'}">
             ${icon(inList ? 'bookmarkFill' : 'plus')}
           </button>
@@ -1239,8 +1264,16 @@ async function viewTitle(type, id, sig) {
         }
       };
 
-      const cachedRes = peekStreams(titleCtx);
-      if (cachedRes) {
+      const cachedRes = released ? peekStreams(titleCtx) : null;
+      if (!released) {
+        const audioEl = $('#specAudio', root);
+        const qualEl = $('#specQual', root);
+        const subsEl = $('#specSubs', root);
+        const whenTxt = relDateFmt ? `Releases ${relDateFmt}` : data.status || 'Not Yet Released';
+        if (audioEl) audioEl.innerHTML = `<span class="spec-pill spec-pill--note">${esc(whenTxt)}</span>`;
+        if (qualEl) qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Streams unlock after release</span>';
+        if (subsEl) subsEl.innerHTML = '<span class="spec-pill spec-pill--note">Pending release</span>';
+      } else if (cachedRes) {
         applySpecMeta(cachedRes);
       } else {
         const audioEl = $('#specAudio', root);
@@ -1337,8 +1370,21 @@ function mountSeasons(root, data, sig) {
     list.innerHTML = eps.length
       ? eps
           .map((e) => {
+            const epReleased = isTitleReleased(data, e.air_date);
             const prog = Progress.get({ type: 'tv', id: data.id, season: n, episode: e.episode_number });
             const pct = prog && prog.d ? Math.min(100, (prog.t / prog.d) * 100) : 0;
+            if (!epReleased) {
+              return `<div class="ep ep--unreleased" aria-disabled="true">
+                <span class="ep__thumb">
+                  ${e.still_path ? `<img src="${img(e.still_path, 'w300')}" alt="" loading="lazy" referrerpolicy="origin" />` : ''}
+                </span>
+                <span class="ep__body">
+                  <span class="ep__no">Episode ${e.episode_number} · Upcoming</span>
+                  <span class="ep__name">${esc(e.name || `Episode ${e.episode_number}`)}</span>
+                  <span class="ep__meta">${e.air_date ? `Airs ${esc(fmtDate(e.air_date))}` : 'Coming Soon'}</span>
+                </span>
+              </div>`;
+            }
             return `<button type="button" class="ep" data-play="tv/${data.id}" data-season="${n}" data-episode="${e.episode_number}">
               <span class="ep__thumb">
                 ${e.still_path ? `<img src="${img(e.still_path, 'w300')}" alt="" loading="lazy" referrerpolicy="origin" />` : ''}
@@ -2177,14 +2223,12 @@ const Player = {
     }
     this.loadCtrl = new AbortController();
     try {
-      const metaPromise = ctx.originalLanguage
-        ? Promise.resolve(null)
-        : safe(tmdb(`/${ctx.type}/${ctx.id}`, {}, this.loadCtrl.signal));
-      const [res, meta] = await Promise.all([
-        resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal }),
-        metaPromise,
-      ]);
-      if (seq !== this.loadSeq || !this.el) return;
+      let meta = null;
+      if (!ctx.status || !ctx.releaseDate) {
+        meta = await safe(tmdb(`/${ctx.type}/${ctx.id}`, {}, this.loadCtrl.signal));
+        if (seq !== this.loadSeq || !this.el) return;
+      }
+      const targetMeta = meta && meta.id ? meta : ctx;
       if (meta && meta.id) {
         ctx.title = meta.title || meta.name || ctx.title;
         ctx.originalTitle = meta.original_title || meta.original_name || ctx.originalTitle || '';
@@ -2192,10 +2236,24 @@ const Player = {
         ctx.spokenLanguages = (meta.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
         ctx.poster = meta.poster_path || ctx.poster || '';
         ctx.backdrop = meta.backdrop_path || ctx.backdrop || '';
+        ctx.releaseDate = meta.release_date || meta.first_air_date || ctx.releaseDate || '';
+        ctx.status = meta.status || ctx.status || '';
         const bEl = $('.pc__title b', this.el);
         if (bEl) bEl.textContent = ctx.title;
         const mEl = $('.pmini__title', this.el);
         if (mEl) mEl.textContent = ctx.title;
+      }
+      if (!isTitleReleased(targetMeta, ctx.airDate)) {
+        const dt = targetMeta.release_date || targetMeta.first_air_date || ctx.releaseDate || '';
+        const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${targetMeta.status || 'in production'}`;
+        this.fail('Not Yet Released', `${ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
+        return;
+      }
+      const res = await resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal });
+      if (seq !== this.loadSeq || !this.el) return;
+      if (res.unreleased) {
+        this.fail('Not Yet Released', `${ctx.title} has not been released yet and cannot be streamed.`, '', { allowRetry: false });
+        return;
       }
       this.streams = res.streams || [];
       if (!this.streams.length) {
@@ -2443,7 +2501,7 @@ const Player = {
       }
     }
 
-    if (!next && !this.triedCatalogueFallback) {
+    if (!next && !this.triedCatalogueFallback && isTitleReleased(this.ctx, this.ctx?.airDate)) {
       this.triedCatalogueFallback = true;
       const archive = await resolveFromCatalogue(this.ctx, this.loadCtrl?.signal);
       if (!this.el) return;
@@ -2466,16 +2524,17 @@ const Player = {
     );
   },
 
-  fail(title, message, url) {
+  fail(title, message, url, opts = {}) {
     const overlay = this.el && $('#poverlay', this.el);
     if (!overlay) return;
+    const allowRetry = opts.allowRetry !== false;
     overlay.style.display = '';
     overlay.innerHTML = `<div class="player__overlay-inner">
-      ${icon('alert')}
+      ${icon(allowRetry ? 'alert' : 'clock')}
       <h3>${esc(title)}</h3>
       <p>${esc(message)}</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:6px">
-        <button type="button" class="btn btn--primary btn--sm" id="pretry">${icon('refresh')} Retry</button>
+        ${allowRetry ? `<button type="button" class="btn btn--primary btn--sm" id="pretry">${icon('refresh')} Retry</button>` : ''}
         ${url ? `<a class="btn btn--glass btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon('download')} Direct Link</a>` : ''}
         <button type="button" class="btn btn--glass btn--sm" id="pexit">Back</button>
       </div>
@@ -3647,6 +3706,12 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations', include_video_language: VIDEO_LANG_QUERY }) ||
     peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations' }) ||
     peekTmdb(`/${type}/${id}`, {});
+  if (cachedDetail && !isTitleReleased(cachedDetail)) {
+    const dt = cachedDetail.release_date || cachedDetail.first_air_date || '';
+    toast(dt ? `Releases ${fmtDate(dt)} — Not available to stream yet` : 'Not yet released');
+    location.hash = `#/title/${type}/${id}`;
+    return;
+  }
   const domCard = triggerEl?.closest?.('.card');
   const domTitle =
     cachedDetail?.title ||
@@ -3668,6 +3733,8 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     spokenLanguages: (cachedDetail?.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean),
     poster: cachedDetail?.poster_path || '',
     backdrop: cachedDetail?.backdrop_path || '',
+    releaseDate: cachedDetail?.release_date || cachedDetail?.first_air_date || '',
+    status: cachedDetail?.status || '',
     year: (cachedDetail?.release_date || cachedDetail?.first_air_date || '').slice(0, 4),
     rating: cachedDetail?.vote_average ? Math.round(cachedDetail.vote_average * 10) / 10 : 0,
   };
@@ -3686,6 +3753,8 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
         Player.ctx.spokenLanguages = (d.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
         Player.ctx.poster = d.poster_path || '';
         Player.ctx.backdrop = d.backdrop_path || '';
+        Player.ctx.releaseDate = d.release_date || d.first_air_date || '';
+        Player.ctx.status = d.status || '';
         Player.ctx.year = (d.release_date || d.first_air_date || '').slice(0, 4);
         const titleEl = $('.pc__title b', Player.el);
         const miniTitleEl = $('.pmini__title', Player.el);

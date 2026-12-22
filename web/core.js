@@ -607,6 +607,8 @@ function norm(item) {
     originalTitle: item.original_title || item.original_name || '',
     poster: item.poster_path,
     backdrop: item.backdrop_path,
+    releaseDate: date,
+    status: item.status || '',
     year: date ? date.slice(0, 4) : '',
     rating: typeof item.vote_average === 'number' ? Math.round(item.vote_average * 10) / 10 : 0,
     votes: item.vote_count || 0,
@@ -621,6 +623,42 @@ function normList(data) {
   return (data && data.results ? data.results : [])
     .map(norm)
     .filter((x) => x && x.id && (x.poster || x.backdrop));
+}
+
+function isTitleReleased(itemOrData, epAirDate = '') {
+  if (!itemOrData) return true;
+  if (itemOrData.type === 'live') return true;
+  const st = String(itemOrData.status || itemOrData.raw?.status || '').trim();
+  if (/^(rumored|planned|in production|post production|canceled|pilot)$/i.test(st)) {
+    return false;
+  }
+  const type = itemOrData.type || (itemOrData.first_air_date ? 'tv' : 'movie');
+  if (type === 'movie' && st && !/^released$/i.test(st)) {
+    return false;
+  }
+  const dateStr = String(
+    epAirDate ||
+      itemOrData.releaseDate ||
+      itemOrData.release_date ||
+      itemOrData.first_air_date ||
+      itemOrData.airDate ||
+      itemOrData.raw?.release_date ||
+      itemOrData.raw?.first_air_date ||
+      '',
+  )
+    .trim()
+    .slice(0, 10);
+  const todayIso = new Date().toISOString().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr > todayIso) {
+    return false;
+  }
+  if (!dateStr && st && !/^(released|returning series|ended)$/i.test(st)) {
+    return false;
+  }
+  if (!dateStr && type === 'movie' && !st && (itemOrData.votes === 0 || itemOrData.vote_count === 0)) {
+    return false;
+  }
+  return true;
 }
 
 function genreTags(ids = []) {
@@ -916,6 +954,9 @@ function peekStreams(ctx) {
 }
 
 async function resolveStreams(ctx, { force = false, signal = null } = {}) {
+  if (!isTitleReleased(ctx, ctx?.airDate)) {
+    return { streams: [], unreleased: true, at: Date.now() };
+  }
   const cacheKey = `${ctx.type}:${ctx.id}:${ctx.season || ''}:${ctx.episode || ''}`;
   if (!force) {
     const fast = peekStreams(ctx);
