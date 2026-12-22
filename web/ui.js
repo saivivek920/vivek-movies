@@ -1311,6 +1311,34 @@ async function viewTitle(type, id, sig) {
             if (detailCtrl.signal.aborted) return;
             if (res && res.streams && res.streams.length) {
               applySpecMeta(res);
+              try {
+                const groups = groupByAudio(res.streams, titleCtx);
+                const pool = groups[0]?.streams || res.streams;
+                const sorted = [...pool].sort((a, b) => (b.height || 0) - (a.height || 0));
+                const pref = sorted.find((s) => s.url && !/\.m3u8(\?|$)/i.test(s.url) && (s.height || 0) <= 1080) || sorted[0];
+                if (pref?.url && !Player.el) {
+                  let pv = document.getElementById('vcPrefetchVid');
+                  if (!pv) {
+                    pv = document.createElement('video');
+                    pv.id = 'vcPrefetchVid';
+                    pv.preload = 'metadata';
+                    pv.muted = true;
+                    pv.setAttribute('referrerpolicy', 'no-referrer');
+                    pv.style.display = 'none';
+                    document.body.appendChild(pv);
+                  }
+                  pv.src = pref.url;
+                  pv.load();
+                  const stopPrefetch = () => {
+                    try {
+                      pv.removeAttribute('src');
+                      pv.load();
+                      pv.remove();
+                    } catch {}
+                  };
+                  detailCtrl.signal.addEventListener('abort', stopPrefetch, { once: true });
+                }
+              } catch {}
             } else {
               if (qualEl) qualEl.innerHTML = '<span class="spec-pill spec-pill--note">Archive fallback ready on Play</span>';
               if (subsEl) subsEl.innerHTML = '<span class="spec-pill">Tap Watch Now</span>';
@@ -2147,6 +2175,11 @@ const Player = {
     this.stallTimer = null;
     this.hideTimer = null;
     this.flashTimer = null;
+    this.cleanupSwapVid?.();
+    const pv = document.getElementById('vcPrefetchVid');
+    if (pv) {
+      try { pv.removeAttribute('src'); pv.load(); pv.remove(); } catch {}
+    }
 
     if (this.keyHandler) {
       document.removeEventListener('keydown', this.keyHandler);
@@ -2252,12 +2285,8 @@ const Player = {
       const metaPromise = needMeta
         ? safe(tmdb(`/${ctx.type}/${ctx.id}`, {}, this.loadCtrl.signal))
         : Promise.resolve(null);
-      const [res, meta] = await Promise.all([
-        resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal }),
-        metaPromise,
-      ]);
-      if (seq !== this.loadSeq || !this.el) return;
-      if (meta && meta.id) {
+      const applyMeta = (meta) => {
+        if (!meta || !meta.id) return false;
         ctx.title = meta.title || meta.name || ctx.title;
         ctx.originalTitle = meta.original_title || meta.original_name || ctx.originalTitle || '';
         ctx.originalLanguage = meta.original_language || ctx.originalLanguage || '';
@@ -2266,17 +2295,37 @@ const Player = {
         ctx.backdrop = meta.backdrop_path || ctx.backdrop || '';
         ctx.releaseDate = meta.release_date || meta.first_air_date || ctx.releaseDate || '';
         ctx.status = meta.status || ctx.status || '';
-        const bEl = $('.pc__title b', this.el);
-        if (bEl) bEl.textContent = ctx.title;
-        const mEl = $('.pmini__title', this.el);
-        if (mEl) mEl.textContent = ctx.title;
-      }
-      const targetMeta = meta && meta.id ? meta : ctx;
-      if (!isTitleReleased(targetMeta, ctx.airDate) || res.unreleased) {
-        const dt = targetMeta.release_date || targetMeta.first_air_date || ctx.releaseDate || '';
-        const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${targetMeta.status || 'in production'}`;
+        if (this.el) {
+          const bEl = $('.pc__title b', this.el);
+          if (bEl) bEl.textContent = ctx.title;
+          const mEl = $('.pmini__title', this.el);
+          if (mEl) mEl.textContent = ctx.title;
+          this.updateAudioLabel?.();
+        }
+        return !isTitleReleased(meta, ctx.airDate);
+      };
+
+      const res = await resolveStreams(ctx, { force: false, signal: this.loadCtrl.signal });
+      if (seq !== this.loadSeq || !this.el) return;
+      const earlyMeta = await Promise.race([metaPromise, Promise.resolve(null)]);
+      if (applyMeta(earlyMeta) || !isTitleReleased(ctx, ctx.airDate) || res.unreleased) {
+        const dt = earlyMeta?.release_date || earlyMeta?.first_air_date || ctx.releaseDate || '';
+        const st = earlyMeta?.status || ctx.status || 'in production';
+        const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${st}`;
         this.fail('Not Yet Released', `${ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
         return;
+      }
+      if (needMeta) {
+        metaPromise.then((lateMeta) => {
+          if (seq !== this.loadSeq || !this.el) return;
+          if (applyMeta(lateMeta)) {
+            try { this.video?.pause(); } catch {}
+            const dt = lateMeta?.release_date || lateMeta?.first_air_date || ctx.releaseDate || '';
+            const st = lateMeta?.status || ctx.status || 'in production';
+            const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${st}`;
+            this.fail('Not Yet Released', `${ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
+          }
+        });
       }
       this.streams = res.streams || [];
       if (!this.streams.length) {
@@ -2286,6 +2335,10 @@ const Player = {
       if (!this.streams.length) {
         this.fail('No playable stream found', 'None of the upstream servers returned a working video for this title right now.');
         return;
+      }
+      const pv = document.getElementById('vcPrefetchVid');
+      if (pv) {
+        try { pv.removeAttribute('src'); pv.load(); pv.remove(); } catch {}
       }
       this.playStream(this.pickDefault());
     } catch (err) {
@@ -2353,12 +2406,15 @@ const Player = {
       this.hls = null;
     }
 
+    this.cleanupSwapVid?.();
     this.stallHistory = [];
     this.stallSamples = [];
     this.stallStartedAt = 0;
     this.lastCheckedPos = -1;
+    this.prevRunwaySec = -1;
+    this.runwayDrains = 0;
     this.lastPosAdvancedAt = Date.now();
-    this.ignoreStallUntil = Date.now() + 2800;
+    this.ignoreStallUntil = Date.now() + 2500;
 
     const overlay = $('#poverlay', this.el);
     if (!keep && overlay) {
@@ -2368,11 +2424,12 @@ const Player = {
     }
 
     /* Watchdog stays active until real playback advances, catching post-metadata / seek hangs */
+    const startLimitMs = (stream.height || 0) >= 2000 ? 4500 : 5500;
     this.watchdogTimer = setTimeout(() => {
-      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 6000)) {
+      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 3500)) {
         this.fallback({ stepDown: true });
       }
-    }, 9500);
+    }, startLimitMs);
 
     const onReady = () => {
       clearTimeout(this.stallTimer);
@@ -2502,8 +2559,89 @@ const Player = {
     this.flashTimer = setTimeout(() => node.classList.remove('is-on'), 2200);
   },
 
+  cleanupSwapVid() {
+    clearTimeout(this.swapTimer);
+    this.swapTimer = null;
+    if (this.swapVid) {
+      try {
+        this.swapVid.removeAttribute('src');
+        this.swapVid.load();
+        this.swapVid.remove();
+      } catch {
+        /* noop */
+      }
+      this.swapVid = null;
+    }
+  },
+
+  seamlessStepDown() {
+    if (!this.el || !this.video || !this.current || this.swapVid || this.hls) return false;
+    const video = this.video;
+    const cur = this.current;
+    const curH = cur.height || 1080;
+    const bad = this.badUrls || new Set();
+    const group = this.activeGroup();
+    const pool = ((group && group.streams) || this.streams || []).filter(
+      (s) => s && s.url && !bad.has(s.url) && (s.height || 0) >= 360 && (s.height || 0) < curH && !/\.m3u8(\?|$)/i.test(s.url),
+    );
+    if (!pool.length) return false;
+    pool.sort((a, b) => (b.height || 0) - (a.height || 0));
+    const next = pool[0];
+    if (!next) return false;
+
+    const seqAtStart = this.loadSeq;
+    const sv = document.createElement('video');
+    sv.muted = true;
+    sv.playsInline = true;
+    sv.preload = 'auto';
+    sv.setAttribute('referrerpolicy', 'no-referrer');
+    sv.style.display = 'none';
+    this.swapVid = sv;
+    document.body.appendChild(sv);
+
+    const finishSwap = () => {
+      if (this.swapVid !== sv || seqAtStart !== this.loadSeq || !this.el || !this.video || this.current !== cur) {
+        if (this.swapVid === sv) this.cleanupSwapVid();
+        return;
+      }
+      const targetTime = Number.isFinite(sv.currentTime) && sv.currentTime > 1 ? sv.currentTime : (video.currentTime || 0);
+      const keep = {
+        time: targetTime,
+        playing: !video.paused,
+        rate: video.playbackRate || 1,
+        muted: video.muted,
+      };
+      this.badUrls = this.badUrls || new Set();
+      if (cur.url) this.badUrls.add(cur.url);
+      this.cleanupSwapVid();
+      toast(`Switching smoothly to ${next.quality || 'stream'}...`);
+      this.playStream(next, { keep });
+    };
+
+    sv.addEventListener('loadedmetadata', () => {
+      if (this.swapVid !== sv || !this.video) return;
+      try {
+        const target = Math.min(Math.max(0, (video.duration || 99999) - 2), (video.currentTime || 0) + 0.5);
+        sv.currentTime = target;
+      } catch {
+        /* noop */
+      }
+    }, { once: true });
+    sv.addEventListener('canplay', finishSwap, { once: true });
+    sv.addEventListener('error', () => {
+      if (this.swapVid === sv) this.cleanupSwapVid();
+    }, { once: true });
+    this.swapTimer = setTimeout(() => {
+      if (this.swapVid === sv) this.cleanupSwapVid();
+    }, 4500);
+    sv.src = next.url;
+    sv.load();
+    return true;
+  },
+
   async fallback(opts = {}) {
     if (!this.el || !this.video || !this.current) return;
+    this.cleanupSwapVid?.();
     clearTimeout(this.watchdogTimer);
     clearTimeout(this.stallTimer);
     this.el.classList.remove('is-buffering');
@@ -2541,7 +2679,7 @@ const Player = {
       ? pickCandidate((group && group.streams) || [])
       : pickCandidate((group && group.streams) || []) || pickCandidate(this.streams || []);
 
-    /* If we are already at the lowest stream in this audio group during a buffer step-down, keep playing smoothly */
+    /* If we are already at the lowest stream in this audio group during a buffer step-down, force fresh socket resume */
     if (!next && opts.stepDown) {
       this.badUrls.delete(failedStream.url);
       this.stallSamples = [];
@@ -2550,7 +2688,7 @@ const Player = {
       this.el.classList.add('is-buffering');
       try {
         if (this.hls) this.hls.startLoad();
-        else if (video.currentTime > 0.5) video.currentTime = video.currentTime;
+        else if (video.currentTime > 0.5) video.currentTime = Math.max(0, video.currentTime - 0.12);
         Promise.resolve(video.play()).catch(() => {});
       } catch {
         /* noop */
@@ -3300,13 +3438,29 @@ const Player = {
       }
       if (this.stallTimer) return;
       const stuckAt = video.currentTime;
+      const limitMs = (activeStream?.height || 0) >= 2000 ? 2000 : 2500;
       this.stallTimer = setTimeout(() => {
         this.stallTimer = null;
         if (!this.el || !this.video || this.current !== activeStream || video.paused) return;
         if (Math.abs(video.currentTime - stuckAt) < 0.35 && video.readyState < 3) {
           this.fallback({ stepDown: true });
         }
-      }, 3500);
+      }, limitMs);
+    };
+
+    const getRunwaySec = (ct) => {
+      try {
+        const b = video.buffered;
+        if (!b || !b.length) return -1;
+        for (let i = 0; i < b.length; i += 1) {
+          if (ct >= b.start(i) - 0.25 && ct <= b.end(i) + 0.25) {
+            return Math.max(0, b.end(i) - ct);
+          }
+        }
+      } catch {
+        /* noop */
+      }
+      return -1;
     };
 
     clearInterval(this.bufHealthTimer);
@@ -3317,6 +3471,20 @@ const Player = {
       if (this.lastCheckedPos < 0 || Math.abs(ct - this.lastCheckedPos) >= 0.08) {
         this.lastCheckedPos = ct;
         this.lastPosAdvancedAt = now;
+        /* Proactive buffer-drain detection: swap seamlessly before playback stalls */
+        if (now >= (this.ignoreStallUntil || 0) + 3000 && hasStepDownCandidate() && !this.swapVid && !this.hls) {
+          const rw = getRunwaySec(ct);
+          if (rw >= 0 && rw < 2.2 && this.prevRunwaySec > 0 && rw < this.prevRunwaySec - 0.25) {
+            this.runwayDrains = (this.runwayDrains || 0) + 1;
+            if (this.runwayDrains >= 2) {
+              this.runwayDrains = 0;
+              this.seamlessStepDown();
+            }
+          } else if (rw >= 3.0) {
+            this.runwayDrains = 0;
+          }
+          if (rw >= 0) this.prevRunwaySec = rw;
+        }
         return;
       }
       if (now < (this.ignoreStallUntil || 0)) return;
@@ -3328,7 +3496,8 @@ const Player = {
         const pastMs = (this.stallSamples || [])
           .filter((x) => now - x.t <= 60000)
           .reduce((s, x) => s + x.ms, 0);
-        if (hasStepDownCandidate() && (ongoing >= 3500 || pastMs + ongoing >= 4500)) {
+        const limitMs = (this.current?.height || 0) >= 2000 ? 2000 : 2500;
+        if (ongoing >= limitMs || (hasStepDownCandidate() && pastMs + ongoing >= 3500)) {
           this.stallSamples = [];
           this.stallStartedAt = 0;
           clearTimeout(this.stallTimer);

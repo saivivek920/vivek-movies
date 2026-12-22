@@ -571,7 +571,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       return /\bdub\b/i.test(n) || /hindi|telugu|tamil|malayalam|kannada|english|bengali|marathi|japanese|korean/i.test(n);
     })
     .sort((a, b) => dubRank(b.lanName) - dubRank(a.lanName));
-  const selectedDubs = (keepDubs.length ? keepDubs : dubs).slice(0, 7);
+  const selectedDubs = (keepDubs.length ? keepDubs : dubs).slice(0, 5);
 
   const se = kind === 'tv' ? Math.max(1, Number(season) || 1) : 0;
   const ep = kind === 'tv' ? Math.max(1, Number(episode) || 1) : 0;
@@ -676,27 +676,36 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const sp = url.searchParams;
-    const direct = await resolveDirectMovieBox({
-      type: sp.get('type') || 'movie',
-      tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
-      title: sp.get('title') || '',
-      year: sp.get('year') || '',
-      season: sp.get('season') || '',
-      episode: sp.get('episode') || '',
-    }).catch(() => null);
-    if (direct && direct.status === 200) {
-      res.writeHead(200, { 'content-type': direct.ct, 'cache-control': 'no-store' });
-      res.end(direct.body);
-      return;
-    }
-    const fb = await fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 12000).catch(() => null);
-    if (fb && fb.status === 200 && fb.body && fb.body.includes('"url"')) {
-      res.writeHead(200, { 'content-type': fb.ct, 'cache-control': 'no-store' });
-      res.end(fb.body);
-      return;
-    }
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-    res.end('{"done":true,"found":false}');
+    const edgeKey = `edge:${sp.get('type') || 'movie'}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`;
+    const hasUrls = (r) => Boolean(r && r.status === 200 && r.body && r.body.includes('"url"'));
+    const result = await apiCache.getOrLoad(edgeKey, 45 * 60 * 1000, async () => {
+      const p1 = resolveDirectMovieBox({
+        type: sp.get('type') || 'movie',
+        tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
+        title: sp.get('title') || '',
+        year: sp.get('year') || '',
+        season: sp.get('season') || '',
+        episode: sp.get('episode') || '',
+      }).catch(() => null);
+      const p2 = fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 11000).catch(() => null);
+      const first = await new Promise((resolve) => {
+        let done = 0;
+        const onRes = (r) => {
+          if (hasUrls(r)) {
+            resolve(r);
+            return;
+          }
+          done += 1;
+          if (done >= 2) resolve(null);
+        };
+        p1.then(onRes);
+        p2.then(onRes);
+      });
+      return first || { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
+    });
+    if (!hasUrls(result)) apiCache.store.delete(edgeKey);
+    res.writeHead(200, { 'content-type': result.ct, 'cache-control': 'no-store' });
+    res.end(result.body);
     return;
   }
 
@@ -1154,8 +1163,31 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
   sendStatic(req, res, readStaticAsset(path.join(ROOT, 'index.html')));
 });
 
-/* Background pre-warm homepage TMDB catalogs without scanning stream extractors */
+/* Background pre-warm homepage TMDB catalogs (primary) and top 3 direct MovieBox titles (edge) */
 async function warmCache() {
+  if (EDGE_MODE) {
+    try {
+      const r = await fetchWithRetry(`https://api.themoviedb.org/3/trending/all/day?api_key=${TMDB_KEY}&language=en-US`, 8000);
+      if (!r || r.status !== 200) return;
+      const items = JSON.parse(r.body.toString('utf8')).results || [];
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const top = items
+        .filter((it) => it && it.id && (!it.release_date && !it.first_air_date ? true : String(it.release_date || it.first_air_date).slice(0, 10) <= todayIso))
+        .slice(0, 3);
+      for (const it of top) {
+        const type = it.media_type === 'tv' || (!it.title && it.name) ? 'tv' : 'movie';
+        const se = type === 'tv' ? '1' : '';
+        const ep = type === 'tv' ? '1' : '';
+        const k = `edge:${type}:${it.id}:${se}:${ep}`;
+        await apiCache.getOrLoad(k, 45 * 60 * 1000, () =>
+          resolveDirectMovieBox({ type, tmdbId: String(it.id), title: it.title || it.name || '', year: String(it.release_date || it.first_air_date || '').slice(0, 4), season: se, episode: ep }),
+        ).catch(() => null);
+      }
+    } catch {}
+    return;
+  }
+
+  wakeEdge();
   const todayIso = new Date().toISOString().slice(0, 10);
   const warmPaths = [
     '/trending/all/week?language=en-US',
