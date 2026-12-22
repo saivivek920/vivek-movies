@@ -159,11 +159,37 @@ function apiHeaders(req, extra = {}) {
   };
 }
 
+function signMediaUrl(rawUrl) {
+  const cleanUrl = String(rawUrl || '').replace(/\\u0026/g, '&');
+  const payload = Buffer.from(JSON.stringify({ u: cleanUrl, exp: Date.now() + 3 * 3600 * 1000 }), 'utf8').toString('base64url');
+  const mac = crypto.createHmac('sha256', APP_SECRET).update(`media.${payload}`).digest('hex').slice(0, 32);
+  return `/api/media?m=${payload}.${mac}`;
+}
+
+function verifyMediaToken(rawToken) {
+  const parts = String(rawToken || '').split('.');
+  if (parts.length !== 2) return '';
+  const [payload, mac] = parts;
+  if (!payload || !mac || mac.length !== 32) return '';
+  const expected = crypto.createHmac('sha256', APP_SECRET).update(`media.${payload}`).digest('hex').slice(0, 32);
+  const a = Buffer.from(mac, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return '';
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!data || !data.u || !Number.isFinite(data.exp) || Date.now() > data.exp) return '';
+    return isSafePublicHttpsUrl(data.u) ? data.u : '';
+  } catch {
+    return '';
+  }
+}
+
 function sanitizeExtractorPayload(buf) {
   let txt = buf.toString('utf8');
   txt = txt
     .replace(/https?:\/\/embed\.reelsdownload\.online\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
     .replace(/https?:\/\/vivekcinema-k7q2\.web\.zaka\.live\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
+    .replace(/https:\/\/bcdnxw\.hakunaymatata\.com\/[^"'\s\\]+/gi, (match) => signMediaUrl(match))
     .replace(/"scraperName"\s*:\s*"[^"]*"/g, '"scraperName":"VIVEK Stream"')
     .replace(/"scraperId"\s*:\s*"[^"]*",?/g, '');
   return Buffer.from(txt, 'utf8');
@@ -437,6 +463,24 @@ function mbRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutM
   });
 }
 
+let mbCookieCache = { val: '', exp: 0 };
+async function getMbCookie() {
+  if (mbCookieCache.val && Date.now() < mbCookieCache.exp) return mbCookieCache.val;
+  try {
+    const r = await mbRequest('https://h5.aoneroom.com/wefeed-h5-bff/web/home', { timeoutMs: 4500 });
+    const raw = r.headers['set-cookie'];
+    const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    const ck = arr.map((x) => String(x).split(';')[0]).filter(Boolean).join('; ');
+    if (ck) {
+      mbCookieCache = { val: ck, exp: Date.now() + 3 * 3600 * 1000 };
+      return ck;
+    }
+  } catch {
+    /* optional cookie */
+  }
+  return '';
+}
+
 async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', year = '', season = '', episode = '' }) {
   const H5 = 'https://h5.aoneroom.com';
   const H5_API = 'https://h5-api.aoneroom.com';
@@ -476,16 +520,24 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   };
 
   const stype = kind === 'tv' ? 2 : 1;
-  const shortKw = /[:\-–]/.test(searchTitle) ? searchTitle.split(/[:\-–]/)[0].trim() : '';
-  const [mainHits, shortHits] = await Promise.all([
+  const splitParts = searchTitle.split(/[:\-–]/).map((s) => s.trim()).filter(Boolean);
+  const shortKw = splitParts.length > 1 ? splitParts[0] : '';
+  const tailKw = splitParts.length > 1 ? splitParts.slice(1).join(' ') : '';
+  const firstWord = cleanStr(searchTitle).split(' ')[0] || '';
+  const comboKw = firstWord && tailKw.length >= 5 ? `${firstWord} ${tailKw}` : '';
+  const mbCookieP = getMbCookie();
+  const [mainHits, shortHits, comboHits] = await Promise.all([
     searchItems(searchTitle, stype).catch(() => []),
     shortKw.length >= 2 && cleanStr(shortKw) !== cleanStr(searchTitle)
       ? searchItems(shortKw, stype).catch(() => [])
       : Promise.resolve([]),
+    comboKw && cleanStr(comboKw) !== cleanStr(searchTitle)
+      ? searchItems(comboKw, stype).catch(() => [])
+      : Promise.resolve([]),
   ]);
   const seenHits = new Set();
   let items = [];
-  for (const it of [...mainHits, ...shortHits]) {
+  for (const it of [...mainHits, ...comboHits, ...shortHits]) {
     if (!seenHits.has(it.subjectId)) {
       seenHits.add(it.subjectId);
       items.push(it);
@@ -498,21 +550,23 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
 
   const targetNorm = cleanStr(searchTitle);
   const shortNorm = cleanStr(shortKw);
+  const tw = new Set(targetNorm.split(' ').filter(Boolean));
   const scored = items
     .map((it) => {
-      const candNorm = cleanStr(it.title || '');
+      const rawTitle = String(it.title || '');
+      const candNorm = cleanStr(rawTitle.replace(/\[[^\]]*\]/g, ''));
+      const fullNorm = cleanStr(rawTitle);
       let sc = 0;
-      if (candNorm === targetNorm) sc += 120;
-      else if (shortNorm && candNorm === shortNorm) sc += 105;
+      if (fullNorm === targetNorm || candNorm === targetNorm) sc += 120;
+      else if (shortNorm && (fullNorm === shortNorm || candNorm === shortNorm)) sc += 95;
       else if (candNorm.startsWith(targetNorm) || targetNorm.startsWith(candNorm)) sc += 75;
       else if (candNorm.includes(targetNorm) || targetNorm.includes(candNorm)) sc += 45;
-      else if (shortNorm && candNorm.startsWith(shortNorm)) sc += 60;
-      else {
-        const tw = new Set(targetNorm.split(' ').filter(Boolean));
-        const cw = candNorm.split(' ').filter(Boolean);
-        const hits = cw.filter((w) => tw.has(w)).length;
-        sc += tw.size ? Math.round((hits / tw.size) * 45) : 0;
-      }
+      else if (shortNorm && candNorm.startsWith(shortNorm)) sc += 50;
+      const cw = new Set(candNorm.split(' ').filter(Boolean));
+      const hits = [...tw].filter((w) => cw.has(w)).length;
+      if (tw.size > 0 && hits === tw.size) sc += 70;
+      else if (tw.size > 0) sc += Math.round((hits / tw.size) * 45);
+      if (/\[.*?(reloaded|cam|hindi|dub|tam|tel).*?\]/i.test(rawTitle)) sc -= 35;
       if (it.hasResource) sc += 45;
       if (Array.isArray(it.dubs)) sc += Math.min(28, it.dubs.length * 4);
       if ((kind === 'tv' && it.subjectType === 2) || (kind === 'movie' && it.subjectType === 1)) sc += 30;
@@ -530,6 +584,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const best = scored[0];
   if (!best || best.sc < 35) return null;
   const hit = best.it;
+  const mbCookie = await mbCookieP;
 
   let dubs = [];
   try {
@@ -581,7 +636,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       const sid = d.subjectId;
       const dp = d.detailPath || hit.detailPath;
       const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}`;
-      const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}` };
+      const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
       let r = await mbRequest(`${H5}${qPath}`, { headers: hdr, timeoutMs: 7000 });
       if (r.status !== 200) {
         r = await mbRequest(`https://movieboxhd.net${qPath}`, { headers: { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, timeoutMs: 7000 }).catch(() => r);
@@ -690,16 +745,34 @@ const server = http.createServer(async (req, res) => {
       const p2 = fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 11000).catch(() => null);
       const first = await new Promise((resolve) => {
         let done = 0;
-        const onRes = (r) => {
+        let fallbackDirect = null;
+        let graceTimer = null;
+        const finish = (r) => {
+          clearTimeout(graceTimer);
+          resolve(r);
+        };
+        p2.then((r) => {
           if (hasUrls(r)) {
-            resolve(r);
+            finish(r);
             return;
           }
           done += 1;
-          if (done >= 2) resolve(null);
-        };
-        p1.then(onRes);
-        p2.then(onRes);
+          if (fallbackDirect) finish(fallbackDirect);
+          else if (done >= 2) finish(null);
+        });
+        p1.then((r) => {
+          if (hasUrls(r)) {
+            fallbackDirect = r;
+            done += 1;
+            if (done >= 2) finish(r);
+            else {
+              graceTimer = setTimeout(() => finish(fallbackDirect), 1400);
+            }
+            return;
+          }
+          done += 1;
+          if (done >= 2) finish(fallbackDirect || null);
+        });
       });
       return first || { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
     });
@@ -730,6 +803,97 @@ const server = http.createServer(async (req, res) => {
     const body = Buffer.from(srtToVtt(subRes.body.toString('utf8')), 'utf8');
     res.writeHead(200, { 'content-type': 'text/vtt; charset=utf-8', 'cache-control': 'no-store' });
     res.end(body);
+    return;
+  }
+
+  /* Authenticated Streaming Range Proxy (/api/media?m=...) for CDNs requiring Referer bypass */
+  if (url.pathname === '/api/media') {
+    const target = verifyMediaToken(url.searchParams.get('m'));
+    if (!target) {
+      sendJsonError(req, res, 403, 'unauthorized_media');
+      return;
+    }
+    const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
+    const refPool = ['https://movieboxhd.net/', 'https://123movienow.cc/'];
+    let finished = false;
+    const pipeFrom = (uStr, refIdx, redirLeft) => {
+      let u;
+      try {
+        u = new URL(uStr);
+      } catch {
+        if (!res.headersSent) res.writeHead(400);
+        res.end();
+        return;
+      }
+      const ua = UPSTREAM_UAS[uaIdx % UPSTREAM_UAS.length];
+      uaIdx += 1;
+      const upHdrs = {
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+        'User-Agent': ua,
+        Referer: refPool[refIdx % refPool.length],
+      };
+      if (req.headers.range) upHdrs.Range = req.headers.range;
+      if (req.headers['if-range']) upHdrs['If-Range'] = req.headers['if-range'];
+      const upReq = https.request(
+        {
+          hostname: u.hostname,
+          port: u.port || 443,
+          path: u.pathname + u.search,
+          method,
+          agent: tlsAgent,
+          headers: upHdrs,
+        },
+        (upRes) => {
+          const st = upRes.statusCode || 502;
+          if ([301, 302, 303, 307, 308].includes(st) && upRes.headers.location && redirLeft > 0) {
+            upRes.resume();
+            pipeFrom(new URL(upRes.headers.location, uStr).toString(), refIdx, redirLeft - 1);
+            return;
+          }
+          if ((st === 429 || st === 403) && refIdx + 1 < refPool.length) {
+            upRes.resume();
+            pipeFrom(uStr, refIdx + 1, redirLeft);
+            return;
+          }
+          if ((st === 429 || st === 403) && !EDGE_MODE && EDGE_URL && !uStr.startsWith(EDGE_URL)) {
+            upRes.resume();
+            pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(url.searchParams.get('m') || '')}`, 0, 1);
+            return;
+          }
+          const outHdrs = {
+            'content-type': upRes.headers['content-type'] || 'video/mp4',
+            'accept-ranges': upRes.headers['accept-ranges'] || 'bytes',
+            'access-control-allow-origin': '*',
+            'cache-control': 'private, max-age=1800',
+            'referrer-policy': 'no-referrer',
+          };
+          if (upRes.headers['content-length']) outHdrs['content-length'] = upRes.headers['content-length'];
+          if (upRes.headers['content-range']) outHdrs['content-range'] = upRes.headers['content-range'];
+          if (upRes.headers.etag) outHdrs.etag = upRes.headers.etag;
+          if (!res.headersSent) res.writeHead(st, outHdrs);
+          if (method === 'HEAD') {
+            upRes.resume();
+            res.end();
+            return;
+          }
+          upRes.pipe(res);
+        },
+      );
+      upReq.setTimeout(25000, () => upReq.destroy(new Error('media timeout')));
+      upReq.on('error', () => {
+        if (!res.headersSent) res.writeHead(502);
+        if (!finished) res.end();
+      });
+      const abortUpstream = () => {
+        finished = true;
+        try { upReq.destroy(); } catch {}
+      };
+      req.once('close', abortUpstream);
+      res.once('close', abortUpstream);
+      upReq.end();
+    };
+    pipeFrom(target, 0, 2);
     return;
   }
 
