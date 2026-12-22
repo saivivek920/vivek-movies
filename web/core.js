@@ -988,7 +988,7 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
     const qs = query.toString();
     const fetchResolver = async (base) => {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 18000);
+      const timer = setTimeout(() => ctrl.abort(), 13000);
       try {
         const res = await apiFetch(`${base}?${qs}`, {
           headers: { Accept: 'application/json, text/plain, */*' },
@@ -1015,7 +1015,7 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
 
     const fastPrimary = await Promise.race([
       primaryP,
-      new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 3200)),
+      new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 1600)),
     ]);
 
     if (fastPrimary !== 'HEDGE') {

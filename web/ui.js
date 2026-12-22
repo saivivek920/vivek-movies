@@ -1321,7 +1321,9 @@ async function viewTitle(type, id, sig) {
                   if (!pv) {
                     pv = document.createElement('video');
                     pv.id = 'vcPrefetchVid';
-                    pv.preload = 'metadata';
+                    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+                    const slowConn = Boolean(conn?.saveData) || /^(slow-2g|2g)$/.test(String(conn?.effectiveType || '').toLowerCase());
+                    pv.preload = slowConn ? 'metadata' : 'auto';
                     pv.muted = true;
                     pv.setAttribute('referrerpolicy', 'no-referrer');
                     pv.style.display = 'none';
@@ -1881,12 +1883,14 @@ async function resolveFromCatalogue(ctx, signal = null) {
   try {
     let title = ctx.title || '';
     let orig = ctx.originalTitle || '';
+    let targetYear = Number(String(ctx.year || ctx.releaseDate || '').slice(0, 4)) || 0;
     if (!title) {
       const d = await tmdb(`/${ctx.type}/${ctx.id}`, {}, signal).catch(() => null);
       title = d ? d.title || d.name || '' : '';
       orig = d ? d.original_title || d.original_name || '' : '';
+      if (!targetYear) targetYear = Number(String(d?.release_date || d?.first_air_date || '').slice(0, 4)) || 0;
     }
-    const queries = [title, orig, title.split(':')[0]].map((s) => String(s || '').trim()).filter(Boolean);
+    const queries = [title, orig].map((s) => String(s || '').trim()).filter(Boolean);
     const seenQ = new Set();
 
     for (const q of queries) {
@@ -1894,22 +1898,30 @@ async function resolveFromCatalogue(ctx, signal = null) {
       seenQ.add(q.toLowerCase());
       if (signal && signal.aborted) return [];
 
-      const res = await apiFetch(`${CFG.CMS}?ac=detail&wd=${encodeURIComponent(q)}`, { signal: signal || undefined });
+      const ctrl = new AbortController();
+      const abortRelay = () => ctrl.abort();
+      signal?.addEventListener?.('abort', abortRelay, { once: true });
+      const tid = setTimeout(() => ctrl.abort(), 4500);
+      let res;
+      try {
+        res = await apiFetch(`${CFG.CMS}?ac=detail&wd=${encodeURIComponent(q)}`, { signal: ctrl.signal });
+      } finally {
+        clearTimeout(tid);
+        signal?.removeEventListener?.('abort', abortRelay);
+      }
       if (!res.ok) continue;
       const json = await res.json();
       const rows = (json && json.list ? json.list : []).filter((r) => !/解说|预告|teaser/i.test(String(r.vod_name || '')));
       if (!rows.length) continue;
 
-      const cleanStr = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const cleanStr = (v) => String(v || '').replace(/\[[^\]]*\]|\([^)]*\)/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
       const target = cleanStr(q);
-      const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const targetRe = target ? new RegExp(`(?:^|\\s)${escRe(target)}(?:\\s|$)`) : null;
-      const row = rows.find((r) =>
-        [r.vod_name, r.vod_en, r.vod_sub].some((n) => {
-          const v = cleanStr(n);
-          return v && targetRe && (v === target || targetRe.test(v));
-        }),
-      );
+      if (!target) continue;
+      const row = rows.find((r) => {
+        const candYear = Number(String(r.vod_year || r.vod_pubdate || '').slice(0, 4)) || 0;
+        if (targetYear >= 1900 && candYear >= 1900 && Math.abs(targetYear - candYear) >= 2) return false;
+        return [r.vod_name, r.vod_en].some((n) => cleanStr(n) === target);
+      });
       if (!row) continue;
 
       const playFroms = String(row.vod_play_from || '').split('$$$');
@@ -2338,7 +2350,7 @@ const Player = {
       }
       const pv = document.getElementById('vcPrefetchVid');
       if (pv) {
-        try { pv.removeAttribute('src'); pv.load(); pv.remove(); } catch {}
+        try { pv.pause(); pv.remove(); } catch {}
       }
       this.playStream(this.pickDefault());
     } catch (err) {
@@ -2510,6 +2522,7 @@ const Player = {
         this.fallback({ stepDown: true });
       });
     } else {
+      video.preload = 'auto';
       video.src = stream.url;
       video.load();
       if (!keep) Promise.resolve(video.play()).catch(() => this.showControls());
@@ -3571,7 +3584,7 @@ const Player = {
       if (this.hls) return;
       const errCode = video.error?.code || 0;
       const cur = this.current;
-      if (errCode === 2 && cur && this.mp4NetRetries < 1) {
+      if (errCode === 2 && cur && this.mp4NetRetries < 2) {
         this.mp4NetRetries += 1;
         const resumeT = video.currentTime > 2 ? video.currentTime : 0;
         const wasPlaying = !video.paused;
@@ -3582,7 +3595,7 @@ const Player = {
             this.video.addEventListener('loadedmetadata', () => { try { this.video.currentTime = resumeT; } catch {} }, { once: true });
           }
           if (wasPlaying) Promise.resolve(this.video.play()).catch(() => {});
-        }, 600);
+        }, 350);
         return;
       }
       this.fallback({ stepDown: true });

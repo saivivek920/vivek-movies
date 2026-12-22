@@ -486,25 +486,100 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const H5_API = 'https://h5-api.aoneroom.com';
   const kind = type === 'tv' ? 'tv' : 'movie';
   let searchTitle = String(title || '').trim();
+  let altTitle = '';
   let targetYear = Number(String(year || '').slice(0, 4)) || 0;
+  let targetRuntimeMin = 0;
 
-  if ((!searchTitle || !targetYear) && /^\d+$/.test(String(tmdbId || ''))) {
+  if (/^\d+$/.test(String(tmdbId || ''))) {
     try {
       const meta = await apiCache.getOrLoad(`rel:${kind}:${tmdbId}`, 30 * 60 * 1000, async () => {
         const r = await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US`, 7000);
         return r && r.status === 200 ? JSON.parse(r.body.toString('utf8')) : null;
       });
       if (meta) {
+        const relDate = String(meta.release_date || meta.first_air_date || '').trim();
+        const relMs = relDate ? Date.parse(relDate) : NaN;
+        const statusStr = String(meta.status || '').toLowerCase();
+        if (
+          ['planned', 'rumored', 'canceled', 'in production', 'post production'].includes(statusStr) ||
+          (Number.isFinite(relMs) && relMs > Date.now() + 86400000)
+        ) {
+          return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"unreleased":true}') };
+        }
         if (!searchTitle) searchTitle = String(meta.title || meta.name || meta.original_title || meta.original_name || '').trim();
-        if (!targetYear) targetYear = Number(String(meta.release_date || meta.first_air_date || '').slice(0, 4)) || 0;
+        const origT = String(meta.original_title || meta.original_name || '').trim();
+        if (origT && origT.toLowerCase() !== searchTitle.toLowerCase() && /[a-z0-9]{2,}/i.test(origT)) {
+          altTitle = origT;
+        }
+        if (!targetYear) targetYear = Number(relDate.slice(0, 4)) || 0;
+        if (kind === 'movie' && Number(meta.runtime) > 0) targetRuntimeMin = Number(meta.runtime);
       }
     } catch {
-      /* continue with provided title */
+      /* continue with provided metadata */
     }
   }
   if (!searchTitle) return null;
 
-  const cleanStr = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const NUM_WORDS = { zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10', ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
+  const STOP_WORDS = new Set(['the', 'a', 'an', 'of', 'part', 'and', 'in', 'on', 'at', 'to', 'for', 'with', 'vol', 'volume', 'chapter', 'movie', 'film']);
+  const cleanStr = (s) => {
+    const collapsed = String(s || '')
+      .toLowerCase()
+      .replace(/['’]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .replace(/\b([a-z])(?:\s+(?=[a-z]\b))+/g, (m) => m.replace(/\s+/g, ''));
+    return collapsed
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => NUM_WORDS[w] || w)
+      .join(' ');
+  };
+  const extractSignature = (norm) => {
+    const words = norm.split(' ').filter(Boolean);
+    const digits = words.filter((w) => /^\d+$/.test(w));
+    const core = words.filter((w) => !/^\d+$/.test(w) && !STOP_WORDS.has(w) && w.length >= 2);
+    return { norm, words, digits, core: core.length ? core : words.filter((w) => !/^\d+$/.test(w)) };
+  };
+  const checkVariantMatch = (candSig, tgtSig) => {
+    if (!tgtSig.words.length || !candSig.words.length) return -1;
+    // All sequel numbers in target must appear in candidate, and avoid matching sequel N when target is original (or vice versa)
+    for (const d of tgtSig.digits) {
+      if (!candSig.digits.includes(d)) return -1;
+    }
+    if (!tgtSig.digits.length && candSig.digits.some((d) => Number(d) >= 2 && Number(d) <= 9)) {
+      return -1;
+    }
+    // Check ordered relative positions of core non-digit words (blocks reversed knockoffs like "Doomsday Avengers")
+    const coreNeed = tgtSig.core;
+    if (!coreNeed.length) return candSig.norm === tgtSig.norm ? 140 : -1;
+    let cursor = -1;
+    let matched = 0;
+    let exactOrder = true;
+    for (const w of coreNeed) {
+      const idx = candSig.words.indexOf(w, cursor + 1);
+      if (idx !== -1) {
+        cursor = idx;
+        matched += 1;
+      } else if (candSig.words.includes(w)) {
+        exactOrder = false;
+      }
+    }
+    if (!exactOrder) return -1;
+    const minNeeded = coreNeed.length <= 3 ? coreNeed.length : Math.ceil(coreNeed.length * 0.75);
+    if (matched < minNeeded) return -1;
+    if (coreNeed.length >= 2 && matched < coreNeed.length && !candSig.words.includes(coreNeed[0])) return -1;
+    if (candSig.norm === tgtSig.norm) return 150;
+    if (candSig.words.join('') === tgtSig.words.join('')) return 145;
+    if (matched === coreNeed.length) return 115;
+    return 85;
+  };
+
+  const targetSigs = [extractSignature(cleanStr(searchTitle))];
+  if (altTitle) {
+    const altSig = extractSignature(cleanStr(altTitle));
+    if (altSig.words.length) targetSigs.push(altSig);
+  }
   const baseHeaders = { Origin: H5, Referer: `${H5}/` };
 
   const searchItems = async (kw, stype) => {
@@ -521,23 +596,19 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
 
   const stype = kind === 'tv' ? 2 : 1;
   const splitParts = searchTitle.split(/[:\-–]/).map((s) => s.trim()).filter(Boolean);
-  const shortKw = splitParts.length > 1 ? splitParts[0] : '';
   const tailKw = splitParts.length > 1 ? splitParts.slice(1).join(' ') : '';
   const firstWord = cleanStr(searchTitle).split(' ')[0] || '';
   const comboKw = firstWord && tailKw.length >= 5 ? `${firstWord} ${tailKw}` : '';
   const mbCookieP = getMbCookie();
-  const [mainHits, shortHits, comboHits] = await Promise.all([
+  const [mainHits, comboHits] = await Promise.all([
     searchItems(searchTitle, stype).catch(() => []),
-    shortKw.length >= 2 && cleanStr(shortKw) !== cleanStr(searchTitle)
-      ? searchItems(shortKw, stype).catch(() => [])
-      : Promise.resolve([]),
     comboKw && cleanStr(comboKw) !== cleanStr(searchTitle)
       ? searchItems(comboKw, stype).catch(() => [])
       : Promise.resolve([]),
   ]);
   const seenHits = new Set();
   let items = [];
-  for (const it of [...mainHits, ...comboHits, ...shortHits]) {
+  for (const it of [...mainHits, ...comboHits]) {
     if (!seenHits.has(it.subjectId)) {
       seenHits.add(it.subjectId);
       items.push(it);
@@ -548,41 +619,52 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   }
   if (!items.length) return null;
 
-  const targetNorm = cleanStr(searchTitle);
-  const shortNorm = cleanStr(shortKw);
-  const tw = new Set(targetNorm.split(' ').filter(Boolean));
   const scored = items
     .map((it) => {
       const rawTitle = String(it.title || '');
-      const candNorm = cleanStr(rawTitle.replace(/\[[^\]]*\]/g, ''));
-      const fullNorm = cleanStr(rawTitle);
-      let sc = 0;
-      if (fullNorm === targetNorm || candNorm === targetNorm) sc += 120;
-      else if (shortNorm && (fullNorm === shortNorm || candNorm === shortNorm)) sc += 95;
-      else if (candNorm.startsWith(targetNorm) || targetNorm.startsWith(candNorm)) sc += 75;
-      else if (candNorm.includes(targetNorm) || targetNorm.includes(candNorm)) sc += 45;
-      else if (shortNorm && candNorm.startsWith(shortNorm)) sc += 50;
-      const cw = new Set(candNorm.split(' ').filter(Boolean));
-      const hits = [...tw].filter((w) => cw.has(w)).length;
-      if (tw.size > 0 && hits === tw.size) sc += 70;
-      else if (tw.size > 0) sc += Math.round((hits / tw.size) * 45);
+      if (/\b(trailer|teaser|reaction|review|explained|recap)\b/i.test(rawTitle)) return { it, sc: -999 };
+      const candBase = cleanStr(rawTitle.replace(/\[[^\]]*\]|\(\d{4}\)/g, ''));
+      const candFull = cleanStr(rawTitle);
+      const candSigs = [extractSignature(candBase), extractSignature(candFull)];
+      let bestMatch = -1;
+      for (const ts of targetSigs) {
+        for (const cs of candSigs) {
+          const m = checkVariantMatch(cs, ts);
+          if (m > bestMatch) bestMatch = m;
+        }
+      }
+      if (bestMatch < 0) return { it, sc: -999 };
+
+      const itemYear = Number(String(it.releaseDate || '').slice(0, 4)) || 0;
+      if (targetYear >= 1900 && itemYear >= 1900 && Math.abs(targetYear - itemYear) >= 2) {
+        return { it, sc: -999 };
+      }
+      const durSec = Number(it.duration) || 0;
+      if (kind === 'movie' && targetRuntimeMin >= 60) {
+        if (durSec > 0) {
+          const diffRatio = Math.abs(durSec / 60 - targetRuntimeMin) / targetRuntimeMin;
+          if (diffRatio > 0.30) return { it, sc: -999 };
+        } else if (targetYear && itemYear && Math.abs(targetYear - itemYear) > 0) {
+          return { it, sc: -999 };
+        }
+      }
+
+      let sc = bestMatch;
       if (/\[.*?(reloaded|cam|hindi|dub|tam|tel).*?\]/i.test(rawTitle)) sc -= 35;
       if (it.hasResource) sc += 45;
       if (Array.isArray(it.dubs)) sc += Math.min(28, it.dubs.length * 4);
       if ((kind === 'tv' && it.subjectType === 2) || (kind === 'movie' && it.subjectType === 1)) sc += 30;
-      const itemYear = Number(String(it.releaseDate || '').slice(0, 4)) || 0;
       if (targetYear && itemYear) {
-        const diff = Math.abs(targetYear - itemYear);
-        if (diff === 0) sc += 60;
-        else if (diff === 1) sc += 35;
-        else if (diff >= 3) sc -= 55;
+        if (targetYear === itemYear) sc += 60;
+        else if (Math.abs(targetYear - itemYear) === 1) sc += 30;
       }
       return { it, sc };
     })
+    .filter((x) => x.sc >= 120)
     .sort((a, b) => b.sc - a.sc);
 
   const best = scored[0];
-  if (!best || best.sc < 35) return null;
+  if (!best) return null;
   const hit = best.it;
   const mbCookie = await mbCookieP;
 
@@ -594,7 +676,13 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
     });
     if (detRes.status === 200) {
       const detJson = JSON.parse(detRes.body.toString('utf8'));
-      dubs = detJson?.data?.subject?.dubs || [];
+      const subj = detJson?.data?.subject;
+      const subjDur = Number(subj?.duration) || 0;
+      if (kind === 'movie' && targetRuntimeMin >= 60 && subjDur > 0) {
+        const diffRatio = Math.abs(subjDur / 60 - targetRuntimeMin) / targetRuntimeMin;
+        if (diffRatio > 0.30) return null;
+      }
+      dubs = subj?.dubs || [];
     }
   } catch {
     /* fall back to primary hit */
@@ -715,7 +803,9 @@ function sidKey(sid, h) {
   return crypto.createHash('md5').update(`${sid}:${h}`).digest('hex').slice(0, 8);
 }
 
-const edgeMediaHosts = new Map();
+const edgeMediaHosts = new Map([
+  ['bcdnxw.hakunaymatata.com', Date.now() + 24 * 3600 * 1000],
+]);
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -735,6 +825,7 @@ const server = http.createServer(async (req, res) => {
     const sp = url.searchParams;
     const edgeKey = `edge:${sp.get('type') || 'movie'}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`;
     const hasUrls = (r) => Boolean(r && r.status === 200 && r.body && r.body.includes('"url"'));
+    const isUnrel = (r) => Boolean(r && r.status === 200 && r.body && r.body.includes('"unreleased":true'));
     const result = await apiCache.getOrLoad(edgeKey, 45 * 60 * 1000, async () => {
       const p1 = resolveDirectMovieBox({
         type: sp.get('type') || 'movie',
@@ -744,41 +835,50 @@ const server = http.createServer(async (req, res) => {
         season: sp.get('season') || '',
         episode: sp.get('episode') || '',
       }).catch(() => null);
-      const p2 = fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 11000).catch(() => null);
+      const p2 = fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 7500).catch(() => null);
       const first = await new Promise((resolve) => {
         let done = 0;
+        let settled = false;
         let fallbackDirect = null;
         let graceTimer = null;
         const finish = (r) => {
+          settled = true;
           clearTimeout(graceTimer);
           resolve(r);
         };
         p2.then((r) => {
           if (hasUrls(r)) {
-            finish(r);
+            if (!settled) finish(r);
+            else apiCache.set(edgeKey, r, 45 * 60 * 1000);
             return;
           }
           done += 1;
-          if (fallbackDirect) finish(fallbackDirect);
-          else if (done >= 2) finish(null);
+          if (!settled) {
+            if (fallbackDirect) finish(fallbackDirect);
+            else if (done >= 2) finish(null);
+          }
         });
         p1.then((r) => {
+          if (isUnrel(r)) {
+            if (!settled) finish(r);
+            return;
+          }
           if (hasUrls(r)) {
             fallbackDirect = r;
             done += 1;
-            if (done >= 2) finish(r);
-            else {
-              graceTimer = setTimeout(() => finish(fallbackDirect), 1400);
+            if (!settled) {
+              if (done >= 2) finish(r);
+              else graceTimer = setTimeout(() => finish(fallbackDirect), 350);
             }
             return;
           }
           done += 1;
-          if (done >= 2) finish(fallbackDirect || null);
+          if (!settled && done >= 2) finish(fallbackDirect || null);
         });
       });
       return first || { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
     });
-    if (!hasUrls(result)) apiCache.store.delete(edgeKey);
+    if (!hasUrls(result) && !isUnrel(result)) apiCache.store.delete(edgeKey);
     res.writeHead(200, { 'content-type': result.ct, 'cache-control': 'no-store' });
     res.end(result.body);
     return;
@@ -1243,19 +1343,27 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
         }
 
         const hasPlayableUrl = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"url"'));
+        const isUnreleasedResp = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"unreleased":true'));
         const resolveWithHedge = async () => {
           if (rule.prefix === '/api2/') {
             if (EDGE_URL) {
               const edgeRes = await mbRequest(`${EDGE_URL}/api/edge/extract?${q}`, {
                 headers: { Accept: 'application/x-ndjson, application/json, */*', 'X-VC-Edge': signEdgeHeader() },
-                timeoutMs: 25000,
+                timeoutMs: 12000,
               }).catch(() => null);
-              if (edgeRes && hasPlayableUrl({ status: edgeRes.status, body: edgeRes.body })) {
-                return {
-                  status: 200,
-                  ct: edgeRes.headers['content-type'] || 'application/x-ndjson; charset=utf-8',
-                  body: edgeRes.body,
-                };
+              if (edgeRes && edgeRes.status === 200) {
+                if (hasPlayableUrl({ status: 200, body: edgeRes.body }) || isUnreleasedResp({ status: 200, body: edgeRes.body })) {
+                  return {
+                    status: 200,
+                    ct: edgeRes.headers['content-type'] || 'application/x-ndjson; charset=utf-8',
+                    body: edgeRes.body,
+                  };
+                }
+                if (rule.fallbackTarget) {
+                  const fbOnly = await fetchUpstream(`${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`, 6000).catch(() => null);
+                  if (hasPlayableUrl(fbOnly)) return fbOnly;
+                }
+                return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
               }
             }
             const direct = await resolveDirectMovieBox({
@@ -1266,15 +1374,15 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
               season: sp.get('season') || '',
               episode: sp.get('episode') || '',
             }).catch(() => null);
-            if (hasPlayableUrl(direct)) return direct;
+            if (isUnreleasedResp(direct) || hasPlayableUrl(direct)) return direct;
           }
 
-          const primaryP = fetchUpstream(upstreamUrl, isExtractor ? 12000 : 12000).catch(() => null);
+          const primaryP = fetchUpstream(upstreamUrl, isExtractor ? 8500 : 12000).catch(() => null);
           if (!rule.fallbackTarget) return (await primaryP) || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
           const fbUrl = `${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`;
           const earlyPrimary = await Promise.race([
             primaryP,
-            new Promise((resolve) => setTimeout(() => resolve('HEDGED'), 3800)),
+            new Promise((resolve) => setTimeout(() => resolve('HEDGED'), isExtractor ? 1800 : 3800)),
           ]);
           if (earlyPrimary !== 'HEDGED') {
             if (!isExtractor ? earlyPrimary && earlyPrimary.status === 200 : hasPlayableUrl(earlyPrimary)) {
