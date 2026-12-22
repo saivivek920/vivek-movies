@@ -715,6 +715,8 @@ function sidKey(sid, h) {
   return crypto.createHash('md5').update(`${sid}:${h}`).digest('hex').slice(0, 8);
 }
 
+const edgeMediaHosts = new Map();
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
 
@@ -806,15 +808,19 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  /* Authenticated Streaming Range Proxy (/api/media?m=...) for CDNs requiring Referer bypass */
+  /* Authenticated Streaming Range Proxy (/api/media?m=...) for CDNs requiring Referer bypass or regional edge relay */
   if (url.pathname === '/api/media') {
-    const target = verifyMediaToken(url.searchParams.get('m'));
+    const rawM = url.searchParams.get('m') || '';
+    const target = verifyMediaToken(rawM);
     if (!target) {
       sendJsonError(req, res, 403, 'unauthorized_media');
       return;
     }
+    let targetHost = '';
+    try { targetHost = new URL(target).hostname; } catch {}
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
     const refPool = ['https://movieboxhd.net/', 'https://123movienow.cc/'];
+    const retryableBlock = new Set([403, 426, 429, 451]);
     let finished = false;
     const pipeFrom = (uStr, refIdx, redirLeft) => {
       let u;
@@ -825,14 +831,15 @@ const server = http.createServer(async (req, res) => {
         res.end();
         return;
       }
+      const isEdgeHop = Boolean(EDGE_URL && uStr.startsWith(EDGE_URL));
       const ua = UPSTREAM_UAS[uaIdx % UPSTREAM_UAS.length];
       uaIdx += 1;
       const upHdrs = {
         Accept: '*/*',
         'Accept-Encoding': 'identity',
         'User-Agent': ua,
-        Referer: refPool[refIdx % refPool.length],
       };
+      if (!isEdgeHop) upHdrs.Referer = refPool[refIdx % refPool.length];
       if (req.headers.range) upHdrs.Range = req.headers.range;
       if (req.headers['if-range']) upHdrs['If-Range'] = req.headers['if-range'];
       const upReq = https.request(
@@ -851,14 +858,15 @@ const server = http.createServer(async (req, res) => {
             pipeFrom(new URL(upRes.headers.location, uStr).toString(), refIdx, redirLeft - 1);
             return;
           }
-          if ((st === 429 || st === 403) && refIdx + 1 < refPool.length) {
+          if (!isEdgeHop && (st === 429 || st === 403) && refIdx + 1 < refPool.length) {
             upRes.resume();
             pipeFrom(uStr, refIdx + 1, redirLeft);
             return;
           }
-          if ((st === 429 || st === 403) && !EDGE_MODE && EDGE_URL && !uStr.startsWith(EDGE_URL)) {
+          if (!isEdgeHop && !EDGE_MODE && EDGE_URL && (retryableBlock.has(st) || st >= 500)) {
             upRes.resume();
-            pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(url.searchParams.get('m') || '')}`, 0, 1);
+            if (targetHost) edgeMediaHosts.set(targetHost, Date.now() + 30 * 60 * 1000);
+            pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1);
             return;
           }
           const outHdrs = {
@@ -882,18 +890,32 @@ const server = http.createServer(async (req, res) => {
       );
       upReq.setTimeout(25000, () => upReq.destroy(new Error('media timeout')));
       upReq.on('error', () => {
+        if (finished) return;
+        if (!isEdgeHop && !EDGE_MODE && EDGE_URL && !res.headersSent) {
+          if (targetHost) edgeMediaHosts.set(targetHost, Date.now() + 30 * 60 * 1000);
+          pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1);
+          return;
+        }
         if (!res.headersSent) res.writeHead(502);
-        if (!finished) res.end();
+        res.end();
       });
       const abortUpstream = () => {
+        if (finished) return;
         finished = true;
         try { upReq.destroy(); } catch {}
       };
-      req.once('close', abortUpstream);
-      res.once('close', abortUpstream);
+      req.once('aborted', abortUpstream);
+      res.once('close', () => {
+        if (!res.writableEnded) abortUpstream();
+      });
       upReq.end();
     };
-    pipeFrom(target, 0, 2);
+    const edgeUntil = (!EDGE_MODE && EDGE_URL && targetHost) ? (edgeMediaHosts.get(targetHost) || 0) : 0;
+    if (edgeUntil > Date.now()) {
+      pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1);
+    } else {
+      pipeFrom(target, 0, 2);
+    }
     return;
   }
 
