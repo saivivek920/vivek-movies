@@ -442,7 +442,10 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       body: { keyword: kw, page: 1, perPage: 10, subjectType: stype },
       timeoutMs: 6500,
     });
-    if (r.status !== 200) return [];
+    if (r.status !== 200) {
+      console.error('[mb-trace] search status', kw, r.status, r.body.toString('utf8').slice(0, 140));
+      return [];
+    }
     const parsed = JSON.parse(r.body.toString('utf8'));
     return (parsed?.data?.items || []).filter((x) => x && x.subjectId && x.detailPath);
   };
@@ -450,7 +453,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const stype = kind === 'tv' ? 2 : 1;
   const shortKw = /[:\-–]/.test(searchTitle) ? searchTitle.split(/[:\-–]/)[0].trim() : '';
   const [mainHits, shortHits] = await Promise.all([
-    searchItems(searchTitle, stype).catch(() => []),
+    searchItems(searchTitle, stype).catch((e) => { console.error('[mb-trace] search err', e?.message); return []; }),
     shortKw.length >= 2 && cleanStr(shortKw) !== cleanStr(searchTitle)
       ? searchItems(shortKw, stype).catch(() => [])
       : Promise.resolve([]),
@@ -466,7 +469,10 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   if (!items.length) {
     items = await searchItems(searchTitle, 0).catch(() => []);
   }
-  if (!items.length) return null;
+  if (!items.length) {
+    console.error('[mb-trace] no search items', { searchTitle });
+    return null;
+  }
 
   const targetNorm = cleanStr(searchTitle);
   const shortNorm = cleanStr(shortKw);
@@ -559,9 +565,9 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
         },
         timeoutMs: 7000,
       });
-      if (r.status !== 200) return { dub: d, streams: [] };
+      if (r.status !== 200) return { dub: d, streams: [], st: r.status };
       const j = JSON.parse(r.body.toString('utf8'));
-      return { dub: d, streams: j?.data?.streams || [] };
+      return { dub: d, streams: j?.data?.streams || [], st: r.status, lim: j?.data?.limitedCode || j?.data?.limited || '' };
     }),
   );
 
@@ -591,7 +597,10 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       });
     }
   }
-  if (!rawList.length) return null;
+  if (!rawList.length) {
+    console.error('[mb-trace] no streams', { searchTitle, hit: hit.subjectId, dubs: selectedDubs.length, statuses: dubResults.map((x) => x.status === 'fulfilled' ? `${x.value?.st}:${x.value?.streams?.length}:${x.value?.lim}` : 'rej') });
+    return null;
+  }
 
   let tracks = [];
   if (capSeed) {
