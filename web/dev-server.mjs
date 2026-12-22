@@ -13,7 +13,35 @@ const HOST = process.env.HOST || (process.env.RENDER ? '0.0.0.0' : '127.0.0.1');
 const TMDB_KEY = process.env.TMDB_API_KEY || '0cf86c54213b53cde3a962cefaa89d90';
 const UP = process.env.UPSTREAM_PRIMARY || 'https://embed.reelsdownload.online';
 const ZAKA_HOST = process.env.UPSTREAM_MIRROR || 'https://vivekcinema-k7q2.web.zaka.live';
-const APP_SECRET = process.env.APP_SECRET || crypto.randomBytes(32).toString('hex');
+const APP_SECRET = process.env.SESSION_SECRET || process.env.APP_SECRET || crypto.randomBytes(32).toString('hex');
+const EDGE_URL = String(process.env.EDGE_URL || '').replace(/\/+$/, '');
+const EDGE_MODE = process.env.EDGE_MODE === '1';
+
+let lastEdgeWake = 0;
+function wakeEdge() {
+  if (!EDGE_URL) return;
+  const now = Date.now();
+  if (now - lastEdgeWake < 45000) return;
+  lastEdgeWake = now;
+  fetchUpstream(`${EDGE_URL}/api/health`, 6000).catch(() => {});
+}
+
+function signEdgeHeader() {
+  const ts = String(Date.now());
+  const mac = crypto.createHmac('sha256', APP_SECRET).update(`edge.${ts}`).digest('hex');
+  return `${ts}.${mac}`;
+}
+
+function verifyEdgeHeader(req) {
+  const raw = String(req.headers['x-vc-edge'] || '');
+  const [ts, mac] = raw.split('.');
+  const num = Number(ts);
+  if (!ts || !mac || !Number.isFinite(num) || Math.abs(Date.now() - num) > 120000) return false;
+  const exp = crypto.createHmac('sha256', APP_SECRET).update(`edge.${ts}`).digest('hex');
+  const a = Buffer.from(mac, 'utf8');
+  const b = Buffer.from(exp, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 const PUBLIC_FILES = new Set([
   'index.html',
@@ -442,10 +470,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       body: { keyword: kw, page: 1, perPage: 10, subjectType: stype },
       timeoutMs: 6500,
     });
-    if (r.status !== 200) {
-      console.error('[mb-trace] search status', kw, r.status, r.body.toString('utf8').slice(0, 140));
-      return [];
-    }
+    if (r.status !== 200) return [];
     const parsed = JSON.parse(r.body.toString('utf8'));
     return (parsed?.data?.items || []).filter((x) => x && x.subjectId && x.detailPath);
   };
@@ -453,7 +478,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const stype = kind === 'tv' ? 2 : 1;
   const shortKw = /[:\-–]/.test(searchTitle) ? searchTitle.split(/[:\-–]/)[0].trim() : '';
   const [mainHits, shortHits] = await Promise.all([
-    searchItems(searchTitle, stype).catch((e) => { console.error('[mb-trace] search err', e?.message); return []; }),
+    searchItems(searchTitle, stype).catch(() => []),
     shortKw.length >= 2 && cleanStr(shortKw) !== cleanStr(searchTitle)
       ? searchItems(shortKw, stype).catch(() => [])
       : Promise.resolve([]),
@@ -469,10 +494,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   if (!items.length) {
     items = await searchItems(searchTitle, 0).catch(() => []);
   }
-  if (!items.length) {
-    console.error('[mb-trace] no search items', { searchTitle });
-    return null;
-  }
+  if (!items.length) return null;
 
   const targetNorm = cleanStr(searchTitle);
   const shortNorm = cleanStr(shortKw);
@@ -558,16 +580,15 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
     selectedDubs.map(async (d) => {
       const sid = d.subjectId;
       const dp = d.detailPath || hit.detailPath;
-      const r = await mbRequest(`${H5}/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}`, {
-        headers: {
-          Origin: H5,
-          Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}`,
-        },
-        timeoutMs: 7000,
-      });
-      if (r.status !== 200) return { dub: d, streams: [], st: r.status };
+      const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}`;
+      const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}` };
+      let r = await mbRequest(`${H5}${qPath}`, { headers: hdr, timeoutMs: 7000 });
+      if (r.status !== 200) {
+        r = await mbRequest(`https://movieboxhd.net${qPath}`, { headers: { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, timeoutMs: 7000 }).catch(() => r);
+      }
+      if (r.status !== 200) return { dub: d, streams: [] };
       const j = JSON.parse(r.body.toString('utf8'));
-      return { dub: d, streams: j?.data?.streams || [], st: r.status, lim: j?.data?.limitedCode || j?.data?.limited || '' };
+      return { dub: d, streams: j?.data?.streams || [] };
     }),
   );
 
@@ -597,10 +618,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       });
     }
   }
-  if (!rawList.length) {
-    console.error('[mb-trace] no streams', { searchTitle, hit: hit.subjectId, dubs: selectedDubs.length, statuses: dubResults.map((x) => x.status === 'fulfilled' ? `${x.value?.st}:${x.value?.streams?.length}:${x.value?.lim}` : 'rej') });
-    return null;
-  }
+  if (!rawList.length) return null;
 
   let tracks = [];
   if (capSeed) {
@@ -647,7 +665,68 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === '/api/health') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(JSON.stringify({ ok: true, service: 'vivek-cinema' }));
+    res.end(JSON.stringify({ ok: true, service: 'vivek-cinema', edge: EDGE_MODE }));
+    return;
+  }
+
+  /* Authenticated Regional Edge Relay endpoints (invoked by primary Render server via X-VC-Edge HMAC) */
+  if (url.pathname === '/api/edge/extract') {
+    if (!verifyEdgeHeader(req)) {
+      sendJsonError(req, res, 403, 'unauthorized');
+      return;
+    }
+    const sp = url.searchParams;
+    const direct = await resolveDirectMovieBox({
+      type: sp.get('type') || 'movie',
+      tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
+      title: sp.get('title') || '',
+      year: sp.get('year') || '',
+      season: sp.get('season') || '',
+      episode: sp.get('episode') || '',
+    }).catch(() => null);
+    if (direct && direct.status === 200) {
+      res.writeHead(200, { 'content-type': direct.ct, 'cache-control': 'no-store' });
+      res.end(direct.body);
+      return;
+    }
+    const fb = await fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 12000).catch(() => null);
+    if (fb && fb.status === 200 && fb.body && fb.body.includes('"url"')) {
+      res.writeHead(200, { 'content-type': fb.ct, 'cache-control': 'no-store' });
+      res.end(fb.body);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end('{"done":true,"found":false}');
+    return;
+  }
+
+  if (url.pathname === '/api/edge/subs') {
+    if (!verifyEdgeHeader(req)) {
+      sendJsonError(req, res, 403, 'unauthorized');
+      return;
+    }
+    const rawSubUrl = url.searchParams.get('url') || '';
+    if (!isSafePublicHttpsUrl(rawSubUrl)) {
+      sendJsonError(req, res, 400, 'invalid_url');
+      return;
+    }
+    const subRes = await mbRequest(rawSubUrl, {
+      headers: { Accept: 'text/vtt, text/plain, */*', Referer: 'https://h5.aoneroom.com/' },
+      timeoutMs: 9000,
+    }).catch(() => null);
+    if (!subRes || subRes.status !== 200 || !subRes.body.length) {
+      sendJsonError(req, res, 502, 'sub_upstream');
+      return;
+    }
+    const body = Buffer.from(srtToVtt(subRes.body.toString('utf8')), 'utf8');
+    res.writeHead(200, { 'content-type': 'text/vtt; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(body);
+    return;
+  }
+
+  if (EDGE_MODE) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+    res.end('Not found');
     return;
   }
 
@@ -679,6 +758,7 @@ const server = http.createServer(async (req, res) => {
       sendJsonError(req, res, 429, 'rate_limited', { 'retry-after': '60' });
       return;
     }
+    wakeEdge();
     const issued = signSessionToken(req);
     res.writeHead(200, apiHeaders(req, {
       'content-type': 'application/json; charset=utf-8',
@@ -935,16 +1015,27 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
         if (isSub && isSafePublicHttpsUrl(sp.get('url'))) {
           const rawSubUrl = sp.get('url');
           const subCached = await apiCache.getOrLoad(`sub:${rawSubUrl}`, rule.ttl, async () => {
-            const subRes = await mbRequest(rawSubUrl, {
+            let subRes = await mbRequest(rawSubUrl, {
               headers: { Accept: 'text/vtt, text/plain, */*', Referer: 'https://h5.aoneroom.com/' },
               timeoutMs: 9000,
             }).catch(() => null);
-            if (!subRes || subRes.status !== 200 || !subRes.body.length) return null;
-            return {
-              status: 200,
-              ct: 'text/vtt; charset=utf-8',
-              body: Buffer.from(srtToVtt(subRes.body.toString('utf8')), 'utf8'),
-            };
+            if (subRes && subRes.status === 200 && subRes.body.length) {
+              return {
+                status: 200,
+                ct: 'text/vtt; charset=utf-8',
+                body: Buffer.from(srtToVtt(subRes.body.toString('utf8')), 'utf8'),
+              };
+            }
+            if (EDGE_URL) {
+              const er = await mbRequest(`${EDGE_URL}/api/edge/subs?url=${encodeURIComponent(rawSubUrl)}`, {
+                headers: { Accept: 'text/vtt, */*', 'X-VC-Edge': signEdgeHeader() },
+                timeoutMs: 18000,
+              }).catch(() => null);
+              if (er && er.status === 200 && er.body.length) {
+                return { status: 200, ct: 'text/vtt; charset=utf-8', body: er.body };
+              }
+            }
+            return null;
           });
           if (subCached && subCached.status === 200) {
             res.writeHead(200, apiHeaders(req, {
@@ -959,6 +1050,19 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
         const hasPlayableUrl = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"url"'));
         const resolveWithHedge = async () => {
           if (rule.prefix === '/api2/') {
+            if (EDGE_URL) {
+              const edgeRes = await mbRequest(`${EDGE_URL}/api/edge/extract?${q}`, {
+                headers: { Accept: 'application/x-ndjson, application/json, */*', 'X-VC-Edge': signEdgeHeader() },
+                timeoutMs: 25000,
+              }).catch(() => null);
+              if (edgeRes && hasPlayableUrl({ status: edgeRes.status, body: edgeRes.body })) {
+                return {
+                  status: 200,
+                  ct: edgeRes.headers['content-type'] || 'application/x-ndjson; charset=utf-8',
+                  body: edgeRes.body,
+                };
+              }
+            }
             const direct = await resolveDirectMovieBox({
               type: sp.get('type') || 'movie',
               tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
