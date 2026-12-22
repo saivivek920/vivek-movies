@@ -207,7 +207,17 @@ class ApiCache {
 
 const apiCache = new ApiCache(800);
 
+const UPSTREAM_UAS = [
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1',
+  'Mozilla/5.0 (Linux; Android 14; OnePlus 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36',
+];
+let uaIdx = 0;
+
 function fetchUpstream(url, timeoutMs = 15000, accept = 'application/json, text/plain, */*') {
+  const ua = UPSTREAM_UAS[uaIdx % UPSTREAM_UAS.length];
+  uaIdx += 1;
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const req = https.request(
@@ -219,8 +229,9 @@ function fetchUpstream(url, timeoutMs = 15000, accept = 'application/json, text/
         agent: tlsAgent,
         headers: {
           Accept: accept,
+          'Accept-Language': 'en-US,en;q=0.9',
           'Accept-Encoding': 'identity',
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36',
+          'User-Agent': ua,
         },
       },
       (res) => {
@@ -306,8 +317,8 @@ function resolveDownloadFile(name) {
 const PROXY_RULES = [
   { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', fallbackTarget: ZAKA_HOST + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
   { prefix: '/api/provide/vod/', target: 'https://cj.lziapi.com/api.php/provide/vod/', ttl: 15 * 60 * 1000 },
-  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 20 * 60 * 1000 },
-  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 20 * 60 * 1000 },
+  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 45 * 60 * 1000 },
+  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 45 * 60 * 1000 },
 ];
 
 function sendJsonError(req, res, status, code, extraHeaders = {}) {
@@ -628,20 +639,20 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
       try {
         const hasPlayableUrl = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"url"'));
         const resolveWithHedge = async () => {
-          const primaryP = fetchUpstream(upstreamUrl, isExtractor ? 9500 : 12000).catch(() => null);
+          const primaryP = fetchUpstream(upstreamUrl, isExtractor ? 13500 : 12000).catch(() => null);
           if (!rule.fallbackTarget) return (await primaryP) || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
           const fbUrl = `${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`;
-          /* Start mirror hedge after 2.2s if primary hasn't returned valid streams yet */
+          /* Only trigger mirror hedge after 3.8s so normal primary responses don't double-hit upstreams */
           const earlyPrimary = await Promise.race([
             primaryP,
-            new Promise((resolve) => setTimeout(() => resolve('HEDGED'), 2200)),
+            new Promise((resolve) => setTimeout(() => resolve('HEDGED'), 3800)),
           ]);
           if (earlyPrimary !== 'HEDGED') {
             if (!isExtractor ? earlyPrimary && earlyPrimary.status === 200 : hasPlayableUrl(earlyPrimary)) {
               return earlyPrimary;
             }
           }
-          const fbP = fetchUpstream(fbUrl, isExtractor ? 9500 : 12000).catch(() => null);
+          const fbP = fetchUpstream(fbUrl, isExtractor ? 10000 : 12000).catch(() => null);
           const firstValid = await new Promise((resolve) => {
             let pending = 2;
             let best = null;
@@ -650,7 +661,7 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
                 resolve(res);
                 return;
               }
-              if (res && !best) best = res;
+              if (res && (!best || (best.status >= 400 && res.status === 200))) best = res;
               pending -= 1;
               if (pending <= 0) resolve(best);
             };
@@ -662,9 +673,7 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
 
         const r = await apiCache.getOrLoad(cacheKey, rule.ttl, resolveWithHedge);
         if (isExtractor && !hasPlayableUrl(r)) {
-          /* Never hold empty/failed stream results in cache for 20 minutes */
-          const ent = apiCache.store.get(cacheKey);
-          if (ent) ent.exp = Math.min(ent.exp, Date.now() + 45 * 1000);
+          apiCache.store.delete(cacheKey);
         }
         const outBody = isExtractor && r.status === 200 ? sanitizeExtractorPayload(r.body) : r.body;
         res.writeHead(r.status, apiHeaders(req, {
@@ -708,7 +717,7 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
   sendStatic(req, res, readStaticAsset(path.join(ROOT, 'index.html')));
 });
 
-/* Background pre-warm homepage TMDB catalogs + top stream extractions for <1s playback */
+/* Background pre-warm homepage TMDB catalogs without scanning stream extractors */
 async function warmCache() {
   const todayIso = new Date().toISOString().slice(0, 10);
   const warmPaths = [
@@ -722,7 +731,6 @@ async function warmCache() {
     `/discover/movie?language=en-US&page=1&primary_release_date.lte=${todayIso}&sort_by=popularity.desc&with_original_language=hi`,
     `/discover/movie?language=en-US&page=1&primary_release_date.lte=${todayIso}&sort_by=popularity.desc&with_original_language=ta`,
   ];
-  const warmSeeds = [];
   await Promise.allSettled(
     warmPaths.map(async (p) => {
       const [pathPart, qsPart] = p.split('?');
@@ -731,47 +739,9 @@ async function warmCache() {
       const sorted = new URLSearchParams([...sp.entries()].sort((a, b) => a[0].localeCompare(b[0])));
       const key = `tmdb:${pathPart}?${sorted.toString()}`;
       const url = `https://api.themoviedb.org/3${pathPart}?${sorted.toString()}`;
-      const res = await apiCache.getOrLoad(key, 15 * 60 * 1000, () => fetchWithRetry(url, 12000)).catch(() => null);
-      if (res && res.status === 200) {
-        try {
-          const parsed = JSON.parse(res.body.toString('utf8'));
-          for (const item of (parsed.results || []).slice(0, 4)) {
-            if (!item || !item.id) continue;
-            const d = String(item.release_date || item.first_air_date || '').slice(0, 10);
-            if (!d || d > todayIso) continue;
-            const kind = item.media_type === 'tv' || (!item.title && item.name) ? 'tv' : 'movie';
-            warmSeeds.push({ type: kind, id: item.id, title: item.title || item.name || '' });
-          }
-        } catch {}
-      }
+      await apiCache.getOrLoad(key, 15 * 60 * 1000, () => fetchWithRetry(url, 12000)).catch(() => null);
     }),
   );
-
-  /* Gently warm top 14 released titles' /api2/ stream lookups in batches of 3 */
-  const seenWarm = new Set();
-  const todo = warmSeeds.filter((x) => {
-    const k = `${x.type}:${x.id}`;
-    if (seenWarm.has(k)) return false;
-    seenWarm.add(k);
-    return true;
-  }).slice(0, 14);
-
-  for (let i = 0; i < todo.length; i += 3) {
-    await Promise.allSettled(
-      todo.slice(i, i + 3).map(async (item) => {
-        const rel = await isTmdbTitleReleased(item.type, item.id, item.type === 'tv' ? 1 : '', item.type === 'tv' ? 1 : '');
-        if (!rel.released) return;
-        const sp = new URLSearchParams({ type: item.type, tmdb_id: String(item.id), ...(item.type === 'tv' ? { season: '1', episode: '1' } : {}), ...(item.title ? { title: item.title } : {}) });
-        const cacheKey = `px:/api2/:${item.type}:${item.id}:${item.type === 'tv' ? '1' : ''}:${item.type === 'tv' ? '1' : ''}`;
-        await apiCache.getOrLoad(cacheKey, 20 * 60 * 1000, async () => {
-          const r = await fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 8500).catch(() => null);
-          if (r && r.status === 200 && r.body.includes('"url"')) return r;
-          const fb = await fetchUpstream(`${ZAKA_HOST}/api2/?${sp.toString()}`, 8500).catch(() => null);
-          return fb && fb.status === 200 ? fb : r || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
-        }).catch(() => {});
-      }),
-    );
-  }
 }
 
 server.listen(PORT, HOST, () => {

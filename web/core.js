@@ -1015,7 +1015,7 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
 
     const fastPrimary = await Promise.race([
       primaryP,
-      new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 2800)),
+      new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 3200)),
     ]);
 
     if (fastPrimary !== 'HEDGE') {
@@ -1028,9 +1028,23 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
       }
     } else if (secondaryBase) {
       const secP = fetchResolver(secondaryBase);
-      const [r1, r2] = await Promise.all([primaryP, secP]);
-      if (r1.unreleased || r2.unreleased) isUnreleased = true;
-      collected.push(...r1.items, ...r2.items);
+      await new Promise((resolve) => {
+        let doneCount = 0;
+        const finish = (r) => {
+          if (r) {
+            if (r.unreleased) isUnreleased = true;
+            if (r.items && r.items.length) {
+              collected.push(...r.items);
+              resolve();
+              return;
+            }
+          }
+          doneCount += 1;
+          if (doneCount >= 2 || isUnreleased) resolve();
+        };
+        primaryP.then(finish);
+        secP.then(finish);
+      });
     } else {
       const r1 = await primaryP;
       if (r1.unreleased) isUnreleased = true;
