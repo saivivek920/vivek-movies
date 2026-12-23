@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 import {
   resolvePlay4uStreams,
   resolveHdhub4uStreams,
+  resolveGamerxytOrHubcloud,
   rewriteHlsPlaylist,
   get4kShelfItems,
+  get4kCatalogPage,
   checkHas4kForTitles,
 } from './hd-engine.mjs';
 
@@ -949,8 +951,17 @@ function parsePostLangLabel(text) {
   return 'Original';
 }
 
-async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/') {
+async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/', { episode = 0 } = {}) {
   const resUrls = [];
+  if (/hubcloud\.|hubdrive\./i.test(vUrl)) {
+    const hubs = await resolveGamerxytOrHubcloud(vUrl, { episode }).catch(() => []);
+    for (const u of hubs) {
+      if (/r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.com/i.test(u)) {
+        resUrls.push({ url: u, labelTxt: 'HubCloud R2', score: 100 });
+      }
+    }
+    return resUrls;
+  }
   try {
     const r1 = await fastFetchText(vUrl, { Referer: referer }, 6000);
     if (r1.status !== 200) return resUrls;
@@ -973,15 +984,18 @@ async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/') {
       if (/\.zip(\?|$)/i.test(rawH) || /telegram|t\.me|snvhost/i.test(rawH)) continue;
       if (/r2\.cloudflarestorage\.com/i.test(rawH)) {
         resUrls.push({ url: rawH, labelTxt, score: 100 });
+      } else if (/\.r2\.dev\b/i.test(rawH)) {
+        resUrls.push({ url: rawH, labelTxt, score: 95 });
       }
     }
+    resUrls.sort((a, b) => b.score - a.score);
   } catch {
     /* ignore single mirror failure */
   }
   return resUrls;
 }
 
-/* Open Multi-Audio Cloud R2 Backup Extractor (Movies4u / MDrive -> VCloud -> Cloudflare R2 206) */
+/* Open Multi-Audio Cloud R2 Backup Extractor (Movies4u / MDrive -> VCloud/HubCloud -> Cloudflare R2 206) */
 async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year = '', season = '', episode = '' }) {
   const kind = type === 'tv' ? 'tv' : 'movie';
   let searchTitle = String(title || '').trim();
@@ -1007,35 +1021,63 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
   if (!searchTitle) return null;
 
   const hosts = await getDynamicProviderHosts();
-  const { extractSignature, checkVariantMatch, targetSigs, cleanStr } = buildTitleMatcher(searchTitle, altTitle);
+  const baseAliases = [];
+  if (/^heart\s*beats?$/i.test(searchTitle)) {
+    baseAliases.push('Heartbeats Pyaar aur Armaan', 'Heartbeats');
+  }
+  const { extractSignature, checkVariantMatch, targetSigs, cleanStr } = buildTitleMatcher(searchTitle, altTitle || baseAliases[0] || '');
+  for (const extraAl of baseAliases) {
+    const cs = cleanStr(extraAl);
+    if (cs) targetSigs.push(extractSignature(cs));
+  }
   const reqSeason = Math.max(1, Number(season) || 1);
   const reqEp = Math.max(1, Number(episode) || 1);
 
   const searchPost = async (baseHost, kw) => {
-    const u = `${baseHost}/wp-json/wp/v2/search?search=${encodeURIComponent(kw)}&per_page=8`;
+    const u = `${baseHost}/wp-json/wp/v2/search?search=${encodeURIComponent(kw)}&per_page=10`;
     const r = await fastFetchText(u, {}, 5500);
     if (r.status !== 200) return [];
     const arr = JSON.parse(r.body);
     return Array.isArray(arr) ? arr.filter((x) => x && x.url && x.title) : [];
   };
 
-  const kw = kind === 'tv' ? `${searchTitle} Season ${reqSeason}` : searchTitle;
-  let posts = await searchPost(hosts.m4u, kw).catch(() => []);
-  if (!posts.length && kind === 'tv') posts = await searchPost(hosts.m4u, searchTitle).catch(() => []);
-  if (!posts.length && hosts.m4u !== 'https://movies4u.fast') {
-    posts = await searchPost('https://movies4u.fast', kw).catch(() => []);
+  const normKw = searchTitle.replace(/[\u2018\u2019']/g, '').replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  const spaceAposKw = searchTitle.replace(/[\u2018\u2019']/g, ' ').replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+  const longestWord = normKw.split(/\s+/).filter((w) => w.length >= 4).sort((a, b) => b.length - a.length)[0] || '';
+  const queryList = [
+    kind === 'tv' ? `${normKw} Season ${reqSeason}` : normKw,
+    normKw,
+    ...(spaceAposKw !== normKw ? [spaceAposKw] : []),
+    ...(baseAliases.length ? [baseAliases[0], baseAliases[1]].filter(Boolean) : []),
+    ...(longestWord ? [longestWord] : []),
+  ].filter((q, i, a) => q && a.indexOf(q) === i);
+
+  let posts = [];
+  const hostCandidates = [hosts.m4u, 'https://movies4u.fast'].filter((h, i, a) => h && a.indexOf(h) === i);
+  for (const bh of hostCandidates) {
+    for (const qk of queryList.slice(0, 4)) {
+      const hitList = await searchPost(bh, qk).catch(() => []);
+      if (hitList.length) {
+        posts = hitList;
+        break;
+      }
+    }
+    if (posts.length) break;
   }
   if (!posts.length) return null;
 
   const scored = posts
     .map((p) => {
-      const rawT = String(p.title || '').replace(/&#0*38;|&amp;/g, '&').replace(/&#\d+;/g, ' ');
+      const rawT = String(p.title || '')
+        .replace(/&#0*38;|&amp;/g, '&')
+        .replace(/&#(?:8216|8217|39|x2018|x2019);|&[lr]squo;|&apos;/gi, '')
+        .replace(/&#\d+;/g, ' ');
       if (/\b(special\s*look|trailer|teaser|recap|before\s*seeing)\b/i.test(rawT)) return { p, rawT, sc: -999 };
       if (/\bencore\b/i.test(rawT) && !/\bencore\b/i.test(searchTitle)) return { p, rawT, sc: -999 };
       const stripped = rawT
         .replace(/\[[^\]]*\]/g, ' ')
-        .replace(/\((?:19|20)\d{2}(?:\s*[-–]\s*(?:19|20)\d{2})?\)/g, ' ');
-      const head = stripped.split(/\b(?:dual\s*audio|multi[\s-]*audio|v\d+|hq-?hdtc|pre-?hd|hdtc|cam|hdts|480p|720p|1080p|2160p|4k|web-dl|bluray|hdrip|season\s*\d+|hindi|english|tamil|telugu|malayalam|kannada)\b/i)[0] || stripped;
+        .replace(/\((?:19|20)\d{2}(?:\s*[-\u2013]\s*(?:19|20)\d{2})?\)/g, ' ');
+      const head = stripped.split(/\b(?:dual\s*audio|multi[\s-]*audio|v\d+|hq-?hdtc|pre-?hd|hdtc|cam|hdts|480p|720p|1080p|2160p|4k|web-dl|bluray|hdrip|season\s*\d+|s\d{1,2}\b|hindi|english|tamil|telugu|malayalam|kannada)\b/i)[0] || stripped;
       const candBase = cleanStr(head);
       const candSig = extractSignature(candBase);
       let mSc = -1;
@@ -1052,8 +1094,8 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
         if (kind === 'movie' && years.includes(targetYear)) sc += 50;
       }
       if (kind === 'tv') {
-        if (new RegExp(`\\bseason\\s*0?${reqSeason}\\b`, 'i').test(rawT)) sc += 45;
-        else if (/\bseason\s*\d+\b/i.test(rawT)) sc -= 80;
+        if (new RegExp(`\\b(?:season\\s*0?${reqSeason}|s0?${reqSeason})\\b`, 'i').test(rawT)) sc += 45;
+        else if (/\b(?:season\s*\d+|s\d{2})\b/i.test(rawT)) sc -= 40;
       }
       if (/\b(pre-?hd|hdtc|cam|hdts)\b/i.test(rawT)) sc -= 60;
       if (/\b(web-dl|bluray)\b/i.test(rawT)) sc += 25;
@@ -1077,58 +1119,99 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
     const u = m[1];
     if (seenMd.has(u)) continue;
     seenMd.add(u);
-    const ctxSlice = postHtml.slice(Math.max(0, m.index - 220), m.index + 80).replace(/<[^>]+>/g, ' ');
+    const ctxSlice = postHtml.slice(Math.max(0, m.index - 360), m.index + 120).replace(/<[^>]+>/g, ' ');
     const qMatch = ctxSlice.match(/\b(2160p|1080p|720p|480p)\b/i);
     const q = qMatch ? qMatch[1].toLowerCase() : '720p';
     const isHevc = /\b(x265|hevc|10bit|2160p|4k)\b/i.test(ctxSlice);
-    mdEntries.push({ url: u, q, qNum: parseInt(q, 10) || 720, isHevc });
+    let seasonScore = 0;
+    if (kind === 'tv') {
+      const sMatches = [...ctxSlice.matchAll(/\b(?:season\s*0?(\d+)|s0?(\d{1,2}))\b/gi)].map((x) => Number(x[1] || x[2]));
+      if (sMatches.includes(reqSeason)) seasonScore = 2;
+      else if (sMatches.length) seasonScore = -2;
+    }
+    mdEntries.push({ url: u, q, qNum: parseInt(q, 10) || 720, isHevc, seasonScore });
   }
   if (!mdEntries.length) return null;
 
   mdEntries.sort((a, b) => {
+    if (b.seasonScore !== a.seasonScore) return b.seasonScore - a.seasonScore;
     if (a.isHevc !== b.isHevc) return a.isHevc ? 1 : -1;
-    const prefOrder = { '720p': 4, '480p': 3, '1080p': 2, '2160p': 1 };
+    const prefOrder = { '1080p': 4, '720p': 3, '2160p': 2, '480p': 1 };
     return (prefOrder[b.q] || 0) - (prefOrder[a.q] || 0);
   });
 
-  const mdPicked = mdEntries.slice(0, 3);
+  const mdPicked = mdEntries.slice(0, kind === 'tv' ? 5 : 3);
+  const extractMirrorUrls = (slice) => {
+    const out = [];
+    for (const m of slice.matchAll(/href="(https?:\/\/(?:vcloud|hubcloud|hubdrive)\.[^"]+)"/gi)) {
+      if (!/\/drive\/admin/i.test(m[1]) && !out.includes(m[1])) out.push(m[1]);
+    }
+    out.sort((a, b) => (/vcloud\./i.test(b) ? 1 : 0) - (/vcloud\./i.test(a) ? 1 : 0));
+    return out;
+  };
+
   const extracted = [];
   await Promise.allSettled(
     mdPicked.map(async (entry) => {
       const mr = await fastFetchText(entry.url, { Referer: topPost.p.url }, 5500);
       if (mr.status !== 200) return;
       const mh = mr.body;
-      let vcloudUrls = [];
+      let mirrorUrls = [];
       if (kind === 'tv') {
-        const epRegex = new RegExp(`(?:-:Episodes?:|Episode|Ep)\\s*0?${reqEp}(?:\\b|:-)`, 'i');
-        const epMatch = epRegex.exec(mh);
-        if (epMatch) {
-          const epSlice = mh.slice(epMatch.index, epMatch.index + 1600);
-          vcloudUrls = [...epSlice.matchAll(/href="(https?:\/\/vcloud\.[^"]+)"/gi)].map((x) => x[1]);
+        const headingMatches = [...mh.matchAll(/(?:-:\s*Episodes?:|Episodes?|Ep)\s*0?(\d+)(?:\s*(?:-|to|\u2013)\s*0?(\d+))?(?:\b|:-|\s|<)/gi)];
+        let pickedSlice = '';
+        for (let i = 0; i < headingMatches.length; i += 1) {
+          const hm = headingMatches[i];
+          const sEp = Number(hm[1]);
+          const eEp = hm[2] ? Number(hm[2]) : sEp;
+          if (reqEp >= sEp && reqEp <= eEp) {
+            const endIdx = i + 1 < headingMatches.length ? headingMatches[i + 1].index : hm.index + 2400;
+            pickedSlice = mh.slice(hm.index, Math.min(endIdx, hm.index + 2400));
+            break;
+          }
+        }
+        if (pickedSlice) {
+          mirrorUrls = extractMirrorUrls(pickedSlice);
+        } else if (!headingMatches.length) {
+          /* Single season-pack / episode bundle page (e.g. Part.Timers.S01.E01-E04) */
+          mirrorUrls = extractMirrorUrls(mh);
         }
       } else {
-        vcloudUrls = [...mh.matchAll(/href="(https?:\/\/vcloud\.[^"]+)"/gi)].map((x) => x[1]);
+        mirrorUrls = extractMirrorUrls(mh);
       }
-      if (!vcloudUrls.length) return;
-      const r2Hits = await resolveVcloudDirectUrl(vcloudUrls[0], entry.url);
-      for (const hit of r2Hits) {
-        const lowerName = `${entry.url} ${hit.url}`.toLowerCase();
-        const isHevc = entry.isHevc || /\b(x265|hevc|10bit|ddp)\b/i.test(hit.url);
-        const hMatch = hit.url.match(/\b(2160p|1080p|720p|480p)\b/i);
-        const qual = hMatch ? hMatch[1].toLowerCase() : entry.q;
-        const langLbl = parsePostLangLabel(decodeURIComponent(hit.url)) !== 'Original'
-          ? parsePostLangLabel(decodeURIComponent(hit.url))
-          : postBaseLang;
-        extracted.push({
-          id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${isHevc ? 1 : 0}`)}`,
-          scraperName: 'VIVEK Cloud R2',
-          label: langLbl,
-          quality: qual,
-          type: 'mp4',
-          isHevc,
-          url: hit.url,
-          height: parseInt(qual, 10) || 720,
-        });
+      if (!mirrorUrls.length) return;
+      for (const mUrl of mirrorUrls.slice(0, 2)) {
+        const r2Hits = await resolveVcloudDirectUrl(mUrl, entry.url, { episode: reqEp });
+        for (const hit of r2Hits.slice(0, 2)) {
+          /* Quick 206 verification so broken links never leak */
+          const probe = await fetch(hit.url, {
+            method: 'GET',
+            headers: { Range: 'bytes=0-511', 'User-Agent': UPSTREAM_UAS[0] },
+            signal: AbortSignal.timeout(4000),
+          }).catch(() => null);
+          if (!probe || (probe.status !== 206 && probe.status !== 200)) continue;
+          const pct = String(probe.headers.get('content-type') || '').toLowerCase();
+          try { await probe.body?.cancel(); } catch {}
+          if (pct.includes('text/html') || pct.includes('application/json')) continue;
+
+          const isHevc = entry.isHevc || /\b(x265|hevc|10bit|ddp)\b/i.test(hit.url);
+          const hMatch = hit.url.match(/\b(2160p|1080p|720p|480p)\b/i);
+          const qual = hMatch ? hMatch[1].toLowerCase() : entry.q;
+          const langLbl = parsePostLangLabel(decodeURIComponent(hit.url)) !== 'Original'
+            ? parsePostLangLabel(decodeURIComponent(hit.url))
+            : postBaseLang;
+          extracted.push({
+            id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${extracted.length}`)}`,
+            scraperName: 'VIVEK Cloud R2',
+            label: langLbl,
+            quality: qual,
+            type: 'mp4',
+            isHevc,
+            url: hit.url,
+            height: parseInt(qual, 10) || 720,
+          });
+          return;
+        }
       }
     }),
   );
@@ -1773,10 +1856,16 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  /* Verified 4K Ultra HD Catalog Shelf (/api/4k-shelf) */
+  /* Verified 4K Ultra HD Catalog Shelf & Full 4K Index Pagination (/api/4k-shelf) */
   if (url.pathname === '/api/4k-shelf') {
     if (!requireApiGuard(req, res, 'shelf4k', 180)) return;
-    const payload = Buffer.from(JSON.stringify({ results: get4kShelfItems() }), 'utf8');
+    const reqPage = Math.max(1, Number(url.searchParams.get('page') || 1));
+    const filterType = (url.searchParams.get('type') || '').toLowerCase();
+    const q = String(url.searchParams.get('q') || '').trim();
+    const data = reqPage === 1 && !q && !filterType
+      ? await apiCache.getOrLoad('shelf4k:p1', 30 * 60 * 1000, () => get4kCatalogPage({ page: 1, limit: 24, tmdbKey: TMDB_KEY }))
+      : await apiCache.getOrLoad(`shelf4k:p${reqPage}:${filterType}:${q}`, 20 * 60 * 1000, () => get4kCatalogPage({ page: reqPage, limit: 24, type: filterType, q, tmdbKey: TMDB_KEY }));
+    const payload = Buffer.from(JSON.stringify(data), 'utf8');
     res.writeHead(200, apiHeaders(req, {
       'content-type': 'application/json; charset=utf-8',
       'content-length': String(payload.length),
@@ -2201,6 +2290,14 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
               ? fetchUpstream(`${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`, 6500).catch(() => null)
               : Promise.resolve(null);
 
+            const has4kTitle = Boolean(extractCtx.title && Object.keys(checkHas4kForTitles([{
+              id: 1,
+              type: extractCtx.type === 'tv' ? 'tv' : 'movie',
+              year: Number(String(extractCtx.year || '').slice(0, 4)) || 0,
+              title: extractCtx.title,
+              originalTitle: extractCtx.originalTitle || '',
+            }])).length);
+
             const winner = await new Promise((resolve) => {
               const allTasks = [play4uP, hdhubP, edgeP, directP, upP, fbP, m4uP];
               let pending = allTasks.length;
@@ -2233,12 +2330,12 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
                   } else {
                     good.push(res);
                   }
-                  if ((p4Success && (hdDone || mbDone)) || (hdDone && p4Done)) {
+                  if ((p4Success && (hdDone || (!has4kTitle && mbDone))) || (hdDone && p4Done)) {
                     finish();
                     return;
                   }
                   if (!graceTimer) {
-                    graceTimer = setTimeout(finish, p4Success ? 400 : 2800);
+                    graceTimer = setTimeout(finish, has4kTitle ? 5200 : (p4Success ? 400 : 2800));
                   }
                 }
                 if (res && isUnreleasedResp(res)) unrel = res;

@@ -1433,20 +1433,41 @@ async function fetchDownloadSources(ctx, signal = null) {
 }
 
 let cached4kShelfPromise = null;
-async function fetch4kShelf(signal = null) {
-  if (!cached4kShelfPromise) {
-    cached4kShelfPromise = (async () => {
-      try {
-        const res = await apiFetch(`${SERVER_ORIGIN}/api/4k-shelf`, { headers: { Accept: 'application/json' } });
-        if (!res.ok) return { results: [] };
-        return await res.json();
-      } catch {
-        cached4kShelfPromise = null;
-        return { results: [] };
-      }
-    })();
+async function fetch4kShelf(optsOrSignal = {}, maybeSignal = null) {
+  let opts = optsOrSignal;
+  let signal = maybeSignal;
+  if (optsOrSignal && (typeof optsOrSignal.aborted === 'boolean' || (typeof AbortSignal !== 'undefined' && optsOrSignal instanceof AbortSignal))) {
+    signal = optsOrSignal;
+    opts = {};
   }
-  return raceCallerSignal(cached4kShelfPromise, signal);
+  const page = Math.max(1, Number(opts?.page || 1));
+  const type = String(opts?.type || '').toLowerCase();
+  const q = String(opts?.q || '').trim();
+  if (page === 1 && !type && !q) {
+    if (!cached4kShelfPromise) {
+      cached4kShelfPromise = (async () => {
+        try {
+          const res = await apiFetch(`${SERVER_ORIGIN}/api/4k-shelf`, { headers: { Accept: 'application/json' } });
+          if (!res.ok) return { results: [] };
+          return await res.json();
+        } catch {
+          cached4kShelfPromise = null;
+          return { results: [] };
+        }
+      })();
+    }
+    return raceCallerSignal(cached4kShelfPromise, signal);
+  }
+  try {
+    const qs = new URLSearchParams({ page: String(page) });
+    if (type) qs.set('type', type);
+    if (q) qs.set('q', q);
+    const res = await apiFetch(`${SERVER_ORIGIN}/api/4k-shelf?${qs.toString()}`, { signal, headers: { Accept: 'application/json' } });
+    if (!res.ok) return { results: [], page, totalPages: 1 };
+    return await res.json();
+  } catch {
+    return { results: [], page, totalPages: 1 };
+  }
 }
 
 async function sync4kBadges(items = [], signal = null) {

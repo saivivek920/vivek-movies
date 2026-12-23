@@ -51,6 +51,7 @@ function normLangCode(raw = '') {
 function normTitleTokens(str = '') {
   return String(str || '')
     .toLowerCase()
+    .replace(/[\u2018\u2019']s\b/g, 's')
     .replace(/\bcease\s*fire\b/g, 'ceasefire')
     .replace(/&/g, ' and ')
     .replace(/[^a-z0-9\s]/g, ' ')
@@ -74,6 +75,7 @@ let hdCatalogRows = [];
 let hdExactMap = new Map();
 let hd4kExactMap = new Map();
 let hd4kShelfCache = null;
+const tmdbMeta4kCache = new Map();
 
 function loadCatalogIndex() {
   if (hdCatalogRows.length) return;
@@ -124,13 +126,107 @@ export function get4kShelfItems() {
   }
 }
 
+export async function get4kCatalogPage({ page = 1, limit = 24, type = '', q = '', tmdbKey = '' } = {}) {
+  loadCatalogIndex();
+  const flagship = get4kShelfItems();
+  const reqPage = Math.max(1, Number(page) || 1);
+  const perPage = Math.min(36, Math.max(12, Number(limit) || 24));
+  const filterType = type === 'tv' || type === 'movie' ? type : '';
+  const queryNorm = normTitleTokens(q);
+
+  /* Deduplicated master list of all 4K entries from uploaded hdhub4u-source */
+  const all4kRaw = hdCatalogRows.filter((r) => r.has4k && r.base && (!filterType || (filterType === 'tv' ? r.isTv : !r.isTv)));
+  const seenBase = new Set();
+  const all4kUnique = [];
+  for (const r of all4kRaw) {
+    const k = `${r.isTv ? 'tv' : 'mv'}:${r.base}:${r.year || 0}`;
+    if (seenBase.has(k)) continue;
+    seenBase.add(k);
+    all4kUnique.push(r);
+  }
+  const filteredRaw = queryNorm
+    ? all4kUnique.filter((r) => r.base.includes(queryNorm) || r.fullTitle.toLowerCase().includes(queryNorm))
+    : all4kUnique;
+
+  const total4k = filteredRaw.length || flagship.length;
+  const totalPages = Math.max(1, Math.ceil(total4k / perPage));
+
+  if (reqPage === 1 && !queryNorm && flagship.length) {
+    const list = filterType ? flagship.filter((x) => x.type === filterType) : flagship;
+    return {
+      results: list,
+      page: 1,
+      totalPages,
+      total4k: all4kRaw.length,
+      flagshipCount: flagship.length,
+    };
+  }
+
+  /* For page 2+ or search queries, resolve TMDB cards dynamically for any entry in the 1,754-title 4K index */
+  const start = (reqPage - 1) * perPage;
+  const slice = filteredRaw.slice(start, start + perPage);
+  if (!tmdbKey || !slice.length) {
+    return { results: [], page: reqPage, totalPages, total4k: all4kRaw.length, flagshipCount: flagship.length };
+  }
+
+  const flagshipByTitle = new Map(flagship.map((f) => [`${f.type}:${normTitleTokens(f.title)}`, f]));
+  const cards = await Promise.all(
+    slice.map(async (entry) => {
+      const kind = entry.isTv ? 'tv' : 'movie';
+      const fHit = flagshipByTitle.get(`${kind}:${entry.base}`);
+      if (fHit) return fHit;
+      const cKey = `${kind}:${entry.base}:${entry.year || 0}`;
+      if (tmdbMeta4kCache.has(cKey)) return tmdbMeta4kCache.get(cKey);
+      const qTitle = cleanHdIndexTitle(entry.fullTitle);
+      if (!qTitle) return null;
+      const qs = new URLSearchParams({ api_key: tmdbKey, query: qTitle, language: 'en-US' });
+      if (entry.year >= 1900) qs.set(kind === 'tv' ? 'first_air_date_year' : 'year', String(entry.year));
+      const r = await fetchText(`https://api.themoviedb.org/3/search/${kind}?${qs.toString()}`, { timeoutMs: 4500 }).catch(() => null);
+      if (!r || r.status !== 200) return null;
+      try {
+        const parsed = JSON.parse(r.text);
+        const hit = (parsed?.results || []).find((x) => x && x.poster_path);
+        if (!hit) return null;
+        const card = {
+          id: hit.id,
+          type: kind,
+          title: hit.title || hit.name || qTitle,
+          originalTitle: hit.original_title || hit.original_name || '',
+          year: Number(String(hit.release_date || hit.first_air_date || entry.year || '').slice(0, 4)) || entry.year || 0,
+          poster: hit.poster_path,
+          backdrop: hit.backdrop_path || '',
+          rating: Number(hit.vote_average || 0),
+          quality: '4K',
+          slug: entry.slug,
+        };
+        tmdbMeta4kCache.set(cKey, card);
+        return card;
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  return {
+    results: cards.filter(Boolean),
+    page: reqPage,
+    totalPages,
+    total4k: all4kRaw.length,
+    flagshipCount: flagship.length,
+  };
+}
+
 export function lookupHdCatalog({ title = '', altTitle = '', year = 0, type = 'movie', season = 1 }) {
   loadCatalogIndex();
   const isTv = type === 'tv';
   const reqYear = Number(String(year || '').slice(0, 4)) || 0;
   const reqSeason = Number(season) || 1;
   const mainSub = String(title || '').includes(':') ? String(title).split(':')[0].trim() : '';
-  const targets = [normTitleTokens(title), normTitleTokens(altTitle), normTitleTokens(mainSub)].filter((x) => x.length >= 2);
+  const extraAliases = [];
+  if (/^heart\s*beats?$/i.test(String(title || '').trim())) {
+    extraAliases.push('heartbeats pyaar aur armaan', 'heartbeats');
+  }
+  const targets = [normTitleTokens(title), normTitleTokens(altTitle), normTitleTokens(mainSub), ...extraAliases].filter((x, i, a) => x.length >= 2 && a.indexOf(x) === i);
   if (!targets.length) return [];
 
   const candidates = [];
@@ -353,9 +449,30 @@ function parseHdhubDetailHtml(page, slug) {
   return { slug, title, downloads: downs.slice(0, 28), episodes: eps.slice(0, 120) };
 }
 
-async function resolveGamerxytOrHubcloud(hubUrl) {
+export async function resolveGamerxytOrHubcloud(hubUrl, { episode = 0 } = {}) {
   let cur = hubUrl;
   let lastHtml = '';
+
+  /* Handle HubDrive episode pack pages (/packs/...) -> pick requested episode /file/<id> */
+  if (/hubdrive\.[^/]+\/packs\//i.test(cur)) {
+    try {
+      const pr = await fetchText(cur, { headers: { Referer: HDHUB_ORIGIN + '/' }, timeoutMs: 6500 });
+      if (pr.status === 200) {
+        const origin = new URL(cur).origin;
+        const epNum = Math.max(1, Number(episode) || 1);
+        const fileHits = [];
+        for (const m of pr.text.matchAll(/<a[^>]+href="(\/file\/\d+|https?:\/\/[^"]+\/file\/\d+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+          const href = m[1].startsWith('http') ? m[1] : `${origin}${m[1]}`;
+          const label = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          const ctxBefore = pr.text.slice(Math.max(0, m.index - 160), m.index + 40).replace(/<[^>]+>/g, ' ');
+          fileHits.push({ href, text: `${label} ${ctxBefore}` });
+        }
+        const exact = fileHits.find((f) => new RegExp(`(?:e0?${epNum}|episode\\s*0?${epNum})\\b`, 'i').test(f.text));
+        cur = (exact || fileHits[epNum - 1] || fileHits[0])?.href || cur;
+      }
+    } catch {}
+  }
+
   for (let step = 0; step < 4; step += 1) {
     if (!cur || !/^https:\/\//i.test(cur)) break;
     let r;
@@ -365,7 +482,7 @@ async function resolveGamerxytOrHubcloud(hubUrl) {
     if (r.status >= 400) break;
     cur = r.url || cur;
     lastHtml = r.text || '';
-    if (/r2\.cloudflarestorage\.com/i.test(cur)) return [cur];
+    if (/r2\.cloudflarestorage\.com|\.r2\.dev\b/i.test(cur)) return [cur];
     const dlIdM = lastHtml.match(/id="download"[^>]*href="([^"]+)"/i) ||
       lastHtml.match(/href="([^"]+)"[^>]*id="download"/i);
     let nextUrl = dlIdM ? dlIdM[1] : '';
@@ -396,7 +513,7 @@ async function resolveGamerxytOrHubcloud(hubUrl) {
     break;
   }
 
-  /* Collect prioritized candidate mirrors from gamerxyt/hubcloud page (R2 FSLv2 first, never blog logo) */
+  /* Collect prioritized candidate mirrors from gamerxyt/hubcloud page (R2 FSLv2 & r2.dev first, never blog logo) */
   const cands = [];
   const seen = new Set();
   const pushCand = (u, priority) => {
@@ -409,6 +526,7 @@ async function resolveGamerxytOrHubcloud(hubUrl) {
   for (const m of lastHtml.matchAll(/href="(https:\/\/[^"]+)"/gi)) {
     const u = m[1];
     if (/r2\.cloudflarestorage\.com/i.test(u)) pushCand(u, 100);
+    else if (/\.r2\.dev\b/i.test(u)) pushCand(u, 95);
     else if (/pixeldrain\.com\/(?:u|api\/file)\//i.test(u)) pushCand(u, 85);
     else if (/\.mkv|\.mp4/i.test(u) && !/workers\.dev/i.test(u)) pushCand(u, 80);
     else if (/workers\.dev/i.test(u)) pushCand(u, 40);
@@ -417,7 +535,7 @@ async function resolveGamerxytOrHubcloud(hubUrl) {
   return cands.map((c) => c.url);
 }
 
-async function resolveDownloadEntry(dlUrl) {
+async function resolveDownloadEntry(dlUrl, opts = {}) {
   let targetUrl = dlUrl;
   if (/greenmotors\./i.test(targetUrl)) {
     const gr = await fetchText(targetUrl, { headers: { Referer: HDHUB_ORIGIN + '/' }, timeoutMs: 6500 }).catch(() => null);
@@ -440,12 +558,12 @@ async function resolveDownloadEntry(dlUrl) {
     if (!r4) return [];
     const gms = [...r4.text.matchAll(/href="(https:\/\/greenmotors\.[^"]+)"/gi)].map((m) => m[1]);
     if (gms.length) {
-      return resolveDownloadEntry(gms[0]);
+      return resolveDownloadEntry(gms[0], opts);
     }
     return [];
   }
   if (/hubcloud\.|hubdrive\./i.test(targetUrl)) {
-    return resolveGamerxytOrHubcloud(targetUrl);
+    return resolveGamerxytOrHubcloud(targetUrl, opts);
   }
   return [];
 }
@@ -514,9 +632,9 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
   }
   if (!detail) return { sources: [], downloads: [], has4k: Boolean(picked.has4k) };
 
+  const epNum = Math.max(1, Number(ctx.episode) || 1);
   let dlPool = [];
   if (kind === 'tv' && detail.episodes.length) {
-    const epNum = Math.max(1, Number(ctx.episode) || 1);
     const epRow = detail.episodes.find((e) => e.n === epNum);
     if (epRow) dlPool.push({ label: epRow.label, url: epRow.url, q: '1080p', isHevc: false, isX264: true });
   }
@@ -541,7 +659,7 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
 
   const resolvedGroups = await Promise.all(
     dlPool.map(async (entry) => {
-      const cands = await resolveDownloadEntry(entry.url).catch(() => []);
+      const cands = await resolveDownloadEntry(entry.url, { episode: kind === 'tv' ? epNum : 0 }).catch(() => []);
       for (const cUrl of cands.slice(0, 3)) {
         const probe = await probeMediaRange(cUrl, 'https://gamerxyt.com/');
         if (probe.ok) {

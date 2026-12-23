@@ -29,7 +29,7 @@ Opens at `http://127.0.0.1:8099` with static serving + protected `/api2/`, `/api
 
 ## Highlights
 
-- **4K UHD Catalog & Smart Badges:** Curated 4K Ultra HD collection (`#/4k`) and dynamic 4K badge detection across 1,750+ 4K titles.
-- **Audio-Safe Multi-Language Playback:** Prioritizes crisp AAC stereo tracks (`Hindi`, `Telugu`, `Tamil`, `English`, etc.), warns on surround DDP5.1 MKVs for VLC/TV playback, and persists selected audio language across Continue Watching & Resume.
+- **4K UHD Catalog & Smart Badges:** Paginated & searchable 4K Ultra HD collection (`#/4k`) across 1,750+ 4K titles with dynamic 4K badge detection and online + download 4K support.
+- **Audio-Safe Multi-Language Playback:** Defaults cleanly to `4K` when available (else `1080p`) with zero auto-smoother resolution downgrade, warns on surround DDP5.1 MKVs for VLC/TV playback, and persists selected audio language across Continue Watching & Resume.
 - **Resilient Direct Downloads:** Resolved 4K/1080p/720p/480p direct cloud files with automatic mid-stream Range resume and HLS-to-TS download support.
-- **Unified Playback Settings:** Audio track selector, subtitle selector, resolution menu (`4K`/`1080p`/`720p`/`480p`), server switcher, skip intro, speed, screen fit, zoom, and brightness control.
+- **Unified Playback Settings:** Audio track selector, subtitle selector, resolution menu (`4K`/`1080p`/`720p`/`480p`), server switcher, speed, screen fit, zoom, and brightness control.

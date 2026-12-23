@@ -609,36 +609,60 @@ async function viewHome(sig) {
 }
 
 async function view4k(params, sig) {
-  const data = await safe(typeof fetch4kShelf === 'function' ? fetch4kShelf(sig) : Promise.resolve({}));
+  const filter = (params.get('type') || '').toLowerCase();
+  const page = Math.max(1, Number(params.get('page') || 1));
+  const q = String(params.get('q') || '').trim();
+  const data = await safe(typeof fetch4kShelf === 'function' ? fetch4kShelf({ page, type: filter, q }, sig) : Promise.resolve({}));
   const all = releasedList(data);
   all.forEach((x) => Quality.set(x.id, '4K'));
-  const filter = (params.get('type') || '').toLowerCase();
-  const filtered = filter === 'tv'
-    ? all.filter((x) => x.type === 'tv')
-    : filter === 'movie'
-      ? all.filter((x) => x.type === 'movie')
-      : all;
+  const total4k = Number(data?.total4k || all.length || 69);
+  const totalPages = Math.max(1, Number(data?.totalPages || 1));
+  const baseHref = (p, t = filter, qStr = q) => {
+    const sp = new URLSearchParams();
+    if (t) sp.set('type', t);
+    if (qStr) sp.set('q', qStr);
+    if (p > 1) sp.set('page', String(p));
+    const s = sp.toString();
+    return s ? `#/4k?${s}` : '#/4k';
+  };
   document.title = '4K Ultra HD Collection — VIVEK CINEMA';
   const html = `
     <div class="page">
-      <div class="page__head">
+      <div class="page__head" style="flex-wrap:wrap;gap:12px">
         <div>
           <h1 class="page__title">4K Ultra HD Collection</h1>
-          <p class="page__sub">${filtered.length} verified 4K &amp; 2160p cinema titles</p>
+          <p class="page__sub">${total4k} verified 4K &amp; 2160p cinema titles (Page ${page} of ${totalPages})</p>
         </div>
+        <form id="f4kSearch" style="display:flex;gap:8px;align-items:center">
+          <input type="search" id="q4k" value="${esc(q)}" placeholder="Search all ${total4k} 4K titles..." class="input" style="min-width:210px;padding:7px 12px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);color:#fff" />
+          <button type="submit" class="btn btn--primary btn--sm">Search</button>
+          ${q ? `<a class="btn btn--ghost btn--sm" href="${baseHref(1, filter, '')}">Clear</a>` : ''}
+        </form>
       </div>
       <div class="chips" style="margin-bottom:14px">
-        <a class="chipbtn ${!filter ? 'is-active' : ''}" href="#/4k">All (${all.length})</a>
-        <a class="chipbtn ${filter === 'movie' ? 'is-active' : ''}" href="#/4k?type=movie">Movies</a>
-        <a class="chipbtn ${filter === 'tv' ? 'is-active' : ''}" href="#/4k?type=tv">Series</a>
+        <a class="chipbtn ${!filter ? 'is-active' : ''}" href="${baseHref(1, '', q)}">All 4K (${total4k})</a>
+        <a class="chipbtn ${filter === 'movie' ? 'is-active' : ''}" href="${baseHref(1, 'movie', q)}">Movies</a>
+        <a class="chipbtn ${filter === 'tv' ? 'is-active' : ''}" href="${baseHref(1, 'tv', q)}">Series</a>
       </div>
-      ${filtered.length ? gridHTML(filtered, { badge: '4K' }) : emptyHTML('No 4K titles loaded', 'Try reloading in a moment.', '<a class="btn btn--primary btn--sm" href="#/">Back Home</a>', 'film')}
+      ${all.length ? gridHTML(all, { badge: '4K' }) : emptyHTML('No 4K titles found', q ? `No 4K archive match for "${esc(q)}".` : 'Try reloading in a moment.', `<a class="btn btn--primary btn--sm" href="#/4k">Reset 4K Catalog</a>`, 'film')}
+      ${totalPages > 1 ? `
+        <div style="display:flex;justify-content:center;gap:12px;margin:24px 0 8px;align-items:center">
+          ${page > 1 ? `<a class="btn btn--ghost btn--sm" href="${baseHref(page - 1)}">&larr; Prev</a>` : ''}
+          <span style="opacity:.75;font-size:13px">Page ${page} / ${totalPages}</span>
+          ${page < totalPages ? `<a class="btn btn--primary btn--sm" href="${baseHref(page + 1)}">Next 4K Page &rarr;</a>` : ''}
+        </div>
+      ` : ''}
     </div>`;
   return {
     html,
     mount(root) {
       bindRows(root);
       hydrateImages(root);
+      $('#f4kSearch', root)?.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const val = ($('#q4k', root)?.value || '').trim();
+        location.hash = baseHref(1, filter, val);
+      });
     },
   };
 }
@@ -2506,10 +2530,6 @@ const Player = {
           <div class="pflash__sub" id="pflashSub"></div>
         </div>
 
-        <button type="button" class="skip-intro-pill" id="pskipIntro" hidden aria-label="Skip Intro">
-          ${icon('forward')}<span>Skip Intro +85s</span>
-        </button>
-
         <button type="button" class="player__unlock" id="punlock" hidden aria-label="Unlock player controls">
           ${icon('unlock')} <span>Tap to Unlock</span>
         </button>
@@ -2841,20 +2861,16 @@ const Player = {
     }
 
     const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
-    const eff = String(conn?.effectiveType || '').toLowerCase();
-    const dl = Number(conn?.downlink || 0);
     const saveData = Boolean(conn?.saveData);
-    const capAt1080 = saveData || /^(slow-2g|2g|3g)$/.test(eff) || (dl > 0 && dl < 5);
-    const capAt720 = saveData || /^(slow-2g|2g)$/.test(eff) || (dl > 0 && dl < 1.8);
 
-    /* Auto-select genuine crisp audio first (AAC/HLS before surround E-AC3 MKV) + highest safe resolution up to 4K/1080p */
+    /* Always default to crisp working sound + 4K when available, else 1080p (no auto-smoother downgrade) */
     const scoreStream = (s) => {
       const h = Number(s.height) || 0;
       const is4k = h >= 2000 || /(^|\b)(4k|uhd|2160p?)(\b|$)/i.test(String(s.quality || ''));
       let sc = s.isMirror ? -500 : 0;
       sc += s.audioWarn ? -6000 : 5000;
-      if (is4k) sc += capAt1080 ? 1500 : 4000;
-      else if (h >= 1080) sc += capAt720 ? 1400 : 3000;
+      if (is4k) sc += saveData ? 1500 : 4000;
+      else if (h >= 1080) sc += 3000;
       else if (h >= 720) sc += 2000;
       else if (h >= 480) sc += 1000;
       else sc += h;
@@ -2910,10 +2926,10 @@ const Player = {
     }
 
     /* Watchdog stays active until real playback advances, catching post-metadata / seek hangs */
-    const startLimitMs = (stream.height || 0) >= 2000 ? 4500 : 5500;
+    const startLimitMs = (stream.height || 0) >= 2000 ? 6000 : 5500;
     this.watchdogTimer = setTimeout(() => {
-      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 3500)) {
-        this.fallback({ stepDown: true });
+      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 4500)) {
+        this.fallback();
       }
     }, startLimitMs);
 
@@ -3010,7 +3026,7 @@ const Player = {
           /* noop */
         }
         this.hls = null;
-        this.fallback({ stepDown: true });
+        this.fallback();
       });
     } else {
       video.preload = 'auto';
@@ -3080,72 +3096,7 @@ const Player = {
     }
   },
 
-  seamlessStepDown() {
-    if (!this.el || !this.video || !this.current || this.swapVid || this.hls) return false;
-    const video = this.video;
-    const cur = this.current;
-    const curH = cur.height || 1080;
-    const bad = this.badUrls || new Set();
-    const group = this.activeGroup();
-    const pool = ((group && group.streams) || this.streams || []).filter(
-      (s) => s && s.url && !bad.has(s.url) && (s.height || 0) >= 360 && (s.height || 0) < curH && !/\.m3u8(\?|$)/i.test(s.url),
-    );
-    if (!pool.length) return false;
-    pool.sort((a, b) => (b.height || 0) - (a.height || 0));
-    const next = pool[0];
-    if (!next) return false;
-
-    const seqAtStart = this.loadSeq;
-    const sv = document.createElement('video');
-    sv.muted = true;
-    sv.playsInline = true;
-    sv.preload = 'auto';
-    sv.setAttribute('referrerpolicy', 'no-referrer');
-    sv.style.display = 'none';
-    this.swapVid = sv;
-    document.body.appendChild(sv);
-
-    const finishSwap = () => {
-      if (this.swapVid !== sv || seqAtStart !== this.loadSeq || !this.el || !this.video || this.current !== cur) {
-        if (this.swapVid === sv) this.cleanupSwapVid();
-        return;
-      }
-      const targetTime = Number.isFinite(sv.currentTime) && sv.currentTime > 1 ? sv.currentTime : (video.currentTime || 0);
-      const keep = {
-        time: targetTime,
-        playing: !video.paused,
-        rate: video.playbackRate || 1,
-        muted: video.muted,
-      };
-      this.badUrls = this.badUrls || new Set();
-      if (cur.url) this.badUrls.add(cur.url);
-      this.cleanupSwapVid();
-      toast(`Switching smoothly to ${next.quality || 'stream'}...`);
-      this.playStream(next, { keep });
-    };
-
-    sv.addEventListener('loadedmetadata', () => {
-      if (this.swapVid !== sv || !this.video) return;
-      try {
-        const target = Math.min(Math.max(0, (video.duration || 99999) - 2), (video.currentTime || 0) + 0.5);
-        sv.currentTime = target;
-      } catch {
-        /* noop */
-      }
-    }, { once: true });
-    sv.addEventListener('canplay', finishSwap, { once: true });
-    sv.addEventListener('error', () => {
-      if (this.swapVid === sv) this.cleanupSwapVid();
-    }, { once: true });
-    this.swapTimer = setTimeout(() => {
-      if (this.swapVid === sv) this.cleanupSwapVid();
-    }, 4500);
-    sv.src = next.url;
-    sv.load();
-    return true;
-  },
-
-  async fallback(opts = {}) {
+  async fallback() {
     if (!this.el || !this.video || !this.current) return;
     this.cleanupSwapVid?.();
     clearTimeout(this.watchdogTimer);
@@ -3162,45 +3113,24 @@ const Player = {
 
     const pickCandidate = (pool) => {
       const candidates = pool.filter(
-        (s) => s && s.url && !this.badUrls.has(s.url) && (!opts.stepDown || ((s.height || 0) > 0 && (s.height || 0) <= failedH)),
+        (s) => s && s.url && !this.badUrls.has(s.url) && !s.audioWarn,
       );
-      if (!candidates.length) return null;
-      if (opts.stepDown) {
-        candidates.sort((a, b) => {
-          const ah = a.height || 0;
-          const bh = b.height || 0;
-          const aLighter = ah > 0 && ah < failedH && ah >= 360 ? 1 : 0;
-          const bLighter = bh > 0 && bh < failedH && bh >= 360 ? 1 : 0;
-          if (aLighter !== bLighter) return bLighter - aLighter;
-          if (ah >= 2160 && bh < 2160) return 1;
-          if (bh >= 2160 && ah < 2160) return -1;
-          return bh - ah;
-        });
-      }
-      return candidates[0];
+      const anyPool = candidates.length
+        ? candidates
+        : pool.filter((s) => s && s.url && !this.badUrls.has(s.url));
+      if (!anyPool.length) return null;
+      /* Prefer same or highest quality mirror (4K/1080p) — never downgrade just to "smooth" */
+      anyPool.sort((a, b) => {
+        const aSame = (a.height || 0) >= failedH ? 1 : 0;
+        const bSame = (b.height || 0) >= failedH ? 1 : 0;
+        if (aSame !== bSame) return bSame - aSame;
+        return (b.height || 0) - (a.height || 0);
+      });
+      return anyPool[0];
     };
 
     const group = this.activeGroup();
-    let next = opts.stepDown
-      ? pickCandidate((group && group.streams) || [])
-      : pickCandidate((group && group.streams) || []) || pickCandidate(this.streams || []);
-
-    /* If we are already at the lowest stream in this audio group during a buffer step-down, force fresh socket resume */
-    if (!next && opts.stepDown) {
-      this.badUrls.delete(failedStream.url);
-      this.stallSamples = [];
-      this.stallStartedAt = 0;
-      this.ignoreStallUntil = Date.now() + 4500;
-      this.el.classList.add('is-buffering');
-      try {
-        if (this.hls) this.hls.startLoad();
-        else if (video.currentTime > 0.5) video.currentTime = Math.max(0, video.currentTime - 0.12);
-        Promise.resolve(video.play()).catch(() => {});
-      } catch {
-        /* noop */
-      }
-      return;
-    }
+    let next = pickCandidate((group && group.streams) || []) || pickCandidate(this.streams || []);
 
     /* Mint fresh signed URLs once if cached links timed out / expired */
     if (!next && !this.triedForceRefresh) {
@@ -3212,10 +3142,7 @@ const Player = {
         if (freshList.length) {
           this.streams = freshList;
           this.badUrls.clear();
-          const refreshedGroup = this.activeGroup();
-          next = opts.stepDown
-            ? pickCandidate((refreshedGroup && refreshedGroup.streams) || freshList)
-            : this.pickDefault();
+          next = this.pickDefault();
         }
       } catch {
         /* continue to catalogue fallback */
@@ -3233,7 +3160,7 @@ const Player = {
     }
 
     if (next) {
-      toast(`Switching to smoother ${next.quality || 'stream'}...`);
+      toast(`Switching server (${next.quality || 'HD'})...`);
       this.playStream(next, { keep });
       return;
     }
@@ -3646,16 +3573,6 @@ const Player = {
     $('#pfit', el)?.addEventListener('click', () => this.cycleFit());
     $('#pnext', el)?.addEventListener('click', () => this.playNext());
     $('#pserver', el)?.addEventListener('click', () => this.serverSheet());
-    $('#pskipIntro', el)?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      this.seekBy(85);
-      this.brandFlash('Skipped Intro', '+85s');
-      const skipBtn = $('#pskipIntro', el);
-      if (skipBtn) {
-        skipBtn.dataset.used = '1';
-        skipBtn.hidden = true;
-      }
-    });
     $('#psettings', el).addEventListener('click', () => this.settingsSheet());
 
     /* Desktop Volume & PiP */
@@ -3871,11 +3788,6 @@ const Player = {
         const clockHtml = `<b>${fmtClock(ct)}</b> / ${fmtClock(d)}`;
         if (timeEl) timeEl.innerHTML = clockHtml;
         if (timeMobEl) timeMobEl.innerHTML = clockHtml;
-        const skipBtn = $('#pskipIntro', el);
-        if (skipBtn && !skipBtn.dataset.used) {
-          const showSkip = Boolean(this.ctx?.type !== 'live' && d > 600 && ct >= 2 && ct < 420 && !this.locked);
-          if (skipBtn.hidden === showSkip) skipBtn.hidden = !showSkip;
-        }
       }
       if (bufEl && d && video.buffered.length) {
         const end = video.buffered.end(video.buffered.length - 1);
@@ -3897,45 +3809,11 @@ const Player = {
       if (miniPlayBtn) miniPlayBtn.innerHTML = html;
     };
 
-    const hasStepDownCandidate = () => {
-      const cur = this.current;
-      if (!cur) return false;
-      const curH = cur.height || 1080;
-      const bad = this.badUrls || new Set();
-      if (this.ctx?.type === 'live') {
-        return (this.streams || []).some((s) => s && s.url && !bad.has(s.url) && s.url !== cur.url);
-      }
-      const pool = this.activeGroup()?.streams || this.streams || [];
-      return pool.some((s) => s && s.url && !bad.has(s.url) && (s.height || 0) >= 360 && (s.height || 0) < curH);
-    };
-
-    const recordBuffering = (durMs) => {
-      const now = Date.now();
-      if (now < (this.ignoreStallUntil || 0)) return false;
-      const samples = (this.stallSamples = (this.stallSamples || []).filter((x) => now - x.t <= 60000));
-      samples.push({ t: now, ms: Math.max(0, durMs || 0) });
-      const totalMs = samples.reduce((sum, x) => sum + x.ms, 0);
-      if (hasStepDownCandidate() && (samples.length >= 2 || totalMs >= 4500)) {
-        this.stallSamples = [];
-        this.stallStartedAt = 0;
-        clearTimeout(this.stallTimer);
-        this.stallTimer = null;
-        this.fallback({ stepDown: true });
-        return true;
-      }
-      return false;
-    };
-    this.recordBuffering = recordBuffering;
-
     const clearStall = () => {
       clearTimeout(this.stallTimer);
       this.stallTimer = null;
+      this.stallStartedAt = 0;
       el.classList.remove('is-buffering');
-      if (this.stallStartedAt) {
-        const dur = Date.now() - this.stallStartedAt;
-        this.stallStartedAt = 0;
-        if (dur >= 450) recordBuffering(dur);
-      }
     };
 
     const armStallWatchdog = () => {
@@ -3946,44 +3824,15 @@ const Player = {
       if (now >= (this.ignoreStallUntil || 0) && !this.stallStartedAt) {
         this.stallStartedAt = now;
       }
-      if (activeStream && now >= (this.ignoreStallUntil || 0) && !this.hls) {
-        const hist = (this.stallHistory = (this.stallHistory || []).filter((t) => now - t <= 60000));
-        if (!hist.length || now - hist[hist.length - 1] >= 1500) hist.push(now);
-        if (hasStepDownCandidate() && hist.length >= 2) {
-          this.stallHistory = [];
-          this.stallSamples = [];
-          this.stallStartedAt = 0;
-          clearTimeout(this.stallTimer);
-          this.stallTimer = null;
-          this.fallback({ stepDown: true });
-          return;
-        }
-      }
       if (this.stallTimer) return;
       const stuckAt = video.currentTime;
-      const limitMs = (activeStream?.height || 0) >= 2000 ? 2000 : 2500;
       this.stallTimer = setTimeout(() => {
         this.stallTimer = null;
         if (!this.el || !this.video || this.current !== activeStream || video.paused) return;
         if (Math.abs(video.currentTime - stuckAt) < 0.35 && video.readyState < 3) {
-          this.fallback({ stepDown: true });
+          this.fallback();
         }
-      }, limitMs);
-    };
-
-    const getRunwaySec = (ct) => {
-      try {
-        const b = video.buffered;
-        if (!b || !b.length) return -1;
-        for (let i = 0; i < b.length; i += 1) {
-          if (ct >= b.start(i) - 0.25 && ct <= b.end(i) + 0.25) {
-            return Math.max(0, b.end(i) - ct);
-          }
-        }
-      } catch {
-        /* noop */
-      }
-      return -1;
+      }, 7500);
     };
 
     clearInterval(this.bufHealthTimer);
@@ -3994,39 +3843,18 @@ const Player = {
       if (this.lastCheckedPos < 0 || Math.abs(ct - this.lastCheckedPos) >= 0.08) {
         this.lastCheckedPos = ct;
         this.lastPosAdvancedAt = now;
-        /* Proactive buffer-drain detection: swap seamlessly before playback stalls */
-        if (now >= (this.ignoreStallUntil || 0) + 3000 && hasStepDownCandidate() && !this.swapVid && !this.hls) {
-          const rw = getRunwaySec(ct);
-          if (rw >= 0 && rw < 2.2 && this.prevRunwaySec > 0 && rw < this.prevRunwaySec - 0.25) {
-            this.runwayDrains = (this.runwayDrains || 0) + 1;
-            if (this.runwayDrains >= 2) {
-              this.runwayDrains = 0;
-              this.seamlessStepDown();
-            }
-          } else if (rw >= 3.0) {
-            this.runwayDrains = 0;
-          }
-          if (rw >= 0) this.prevRunwaySec = rw;
-        }
+        this.stallStartedAt = 0;
         return;
       }
       if (now < (this.ignoreStallUntil || 0)) return;
       if (video.readyState < 3) {
         armStallWatchdog();
       }
-      if (this.stallStartedAt) {
-        const ongoing = now - this.stallStartedAt;
-        const pastMs = (this.stallSamples || [])
-          .filter((x) => now - x.t <= 60000)
-          .reduce((s, x) => s + x.ms, 0);
-        const limitMs = (this.current?.height || 0) >= 2000 ? 2000 : 2500;
-        if (ongoing >= limitMs || (hasStepDownCandidate() && pastMs + ongoing >= 3500)) {
-          this.stallSamples = [];
-          this.stallStartedAt = 0;
-          clearTimeout(this.stallTimer);
-          this.stallTimer = null;
-          this.fallback({ stepDown: true });
-        }
+      if (this.stallStartedAt && now - this.stallStartedAt >= 7500) {
+        this.stallStartedAt = 0;
+        clearTimeout(this.stallTimer);
+        this.stallTimer = null;
+        this.fallback();
       }
     }, 1000);
 
@@ -4108,7 +3936,7 @@ const Player = {
         }, 350);
         return;
       }
-      this.fallback({ stepDown: true });
+      this.fallback();
     });
 
     this.visHandler = () => {
