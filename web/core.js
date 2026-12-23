@@ -5,7 +5,9 @@
 
 const RENDER_HOST = 'https://vivek-movies.onrender.com';
 const SERVER_ORIGIN =
-  typeof window !== 'undefined' && window.VIVEK_NATIVE ? RENDER_HOST : '';
+  typeof window !== 'undefined' && (window.VIVEK_NATIVE || window.VivekNative || location.hostname === 'app.vivek.local')
+    ? RENDER_HOST
+    : '';
 
 const CFG = {
   BRAND: 'VIVEK CINEMA',

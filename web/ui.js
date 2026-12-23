@@ -3,7 +3,7 @@
    Zero legacy watermarks, AbortController cancellation, hardened Player.
    ========================================================================== */
 
-const NATIVE = Boolean(window.VIVEK_NATIVE);
+const NATIVE = Boolean(window.VIVEK_NATIVE || window.VivekNative || location.hostname === 'app.vivek.local');
 if (NATIVE) document.body.classList.add('is-native');
 
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1743,8 +1743,15 @@ function buildVlcHref(rawUrl) {
   return `vlc://${abs}`;
 }
 
-function openExternalVlc(rawUrl) {
-  const href = buildVlcHref(rawUrl);
+function openExternalVlc(rawUrl, title = '') {
+  const abs = String(rawUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${rawUrl}` : String(rawUrl || '');
+  if (!abs) return;
+  if (NATIVE && window.VivekNative && typeof window.VivekNative.openExternal === 'function') {
+    try {
+      if (window.VivekNative.openExternal(abs, String(title || 'VIVEK CINEMA'))) return;
+    } catch {}
+  }
+  const href = buildVlcHref(abs);
   if (!href) return;
   if (/Android/i.test(navigator.userAgent) || NATIVE) window.location.href = href;
   else window.open(href, '_blank', 'noopener');
@@ -4460,7 +4467,10 @@ const Player = {
           ? [{
               label: 'Open in VLC Player',
               right: 'External ›',
-              run: () => openExternalVlc(this.current.url),
+              run: () => {
+                try { this.video?.pause(); } catch {}
+                openExternalVlc(this.current.url, this.ctx?.title || '');
+              },
             }]
           : []),
       ],
@@ -4564,16 +4574,26 @@ const Player = {
     const list = [...byQuality.values()].sort((a, b) => b.h - a.h);
     const items = [];
     list.forEach(({ stream: s, qKey, is4k, fromOtherGroup }) => {
-      const label = is4k ? '4K (2160p UHD)' : (s.quality || qKey);
-      const hasComp = is4k && s.audioWarn && Boolean(this.pickCompanionAacStream?.(s));
-      const sub = fromOtherGroup
-        ? `Ultra HD · ${s.label || 'Cloud'}${hasComp ? ' · Synced AAC' : ''}`
-        : `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${hasComp ? ' · Synced AAC' : ''}${group?.lang ? ` · ${group.lang}` : ''}`;
+      const needsVlc4k = is4k && Boolean(s.audioWarn || s.audioCodec === 'eac3');
+      const label = needsVlc4k ? '4K (2160p UHD · VLC)' : (is4k ? '4K (2160p UHD)' : (s.quality || qKey));
+      const sub = needsVlc4k
+        ? `Dolby 5.1 / MKV · Opens in VLC${s.label && s.label !== 'Original' ? ` (${s.label.replace(/^Audio\s*-\s*/i, '')})` : ''}`
+        : fromOtherGroup
+          ? `Ultra HD · ${s.label || 'Cloud'}`
+          : `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${group?.lang ? ` · ${group.lang}` : ''}`;
       items.push({
         label,
         sub,
-        active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
-        run: () => this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true }),
+        active: Boolean(!needsVlc4k && this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
+        run: () => {
+          if (needsVlc4k) {
+            try { this.video?.pause(); } catch {}
+            toast('Opening 4K in VLC Player...');
+            openExternalVlc(s.url, this.ctx?.title || '');
+            return;
+          }
+          this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true });
+        },
       });
     });
     if (!items.length) items.push({ label: 'Standard Stream', active: true, run: () => {} });
