@@ -51,6 +51,7 @@ function normLangCode(raw = '') {
 function normTitleTokens(str = '') {
   return String(str || '')
     .toLowerCase()
+    .replace(/\bcease\s*fire\b/g, 'ceasefire')
     .replace(/&/g, ' and ')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -128,14 +129,15 @@ export function lookupHdCatalog({ title = '', altTitle = '', year = 0, type = 'm
   const isTv = type === 'tv';
   const reqYear = Number(String(year || '').slice(0, 4)) || 0;
   const reqSeason = Number(season) || 1;
-  const targets = [normTitleTokens(title), normTitleTokens(altTitle)].filter((x) => x.length >= 2);
+  const mainSub = String(title || '').includes(':') ? String(title).split(':')[0].trim() : '';
+  const targets = [normTitleTokens(title), normTitleTokens(altTitle), normTitleTokens(mainSub)].filter((x) => x.length >= 2);
   if (!targets.length) return [];
 
   const candidates = [];
   const seen = new Set();
   for (const t of targets) {
     for (const item of hdExactMap.get(t) || []) {
-      if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push({ item, baseScore: 100 }); }
+      if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push({ item, baseScore: t === targets[0] ? 100 : 92 }); }
     }
     if (isTv) {
       for (const item of hdExactMap.get(`${t} season ${reqSeason}`) || []) {
@@ -144,13 +146,14 @@ export function lookupHdCatalog({ title = '', altTitle = '', year = 0, type = 'm
     }
   }
 
-  /* Prefix / token subset search if exact clean title didn't hit (e.g. "Pushpa 2" -> "pushpa 2 the rule") */
+  /* Prefix / token subset search if exact clean title didn't hit */
   if (!candidates.length) {
-    const words = targets[0].split(' ').filter((w) => w.length >= 2 || /^\d+$/.test(w));
-    if (words.length) {
+    for (const t of targets) {
+      const words = t.split(' ').filter((w) => w.length >= 2 || /^\d+$/.test(w));
+      if (!words.length) continue;
       for (const item of hdCatalogRows) {
         if (seen.has(item.slug) || !item.base) continue;
-        const startsPref = item.base === targets[0] || item.base.startsWith(targets[0] + ' ');
+        const startsPref = item.base === t || item.base.startsWith(t + ' ');
         const subsetOk = words.length >= 2 && words.every((w) => item.tokens.includes(w)) && Math.abs(item.tokens.length - words.length) <= 4;
         if (startsPref || subsetOk) {
           seen.add(item.slug);
@@ -264,8 +267,16 @@ async function probeMediaRange(url, referer = '') {
     const m = cr.match(/\/(\d+)$/);
     if (m) totalSize = Number(m[1]) || 0;
     else if (res.status === 200 && cl > 100000) totalSize = cl;
-    try { await res.body?.cancel(); } catch {}
-    if ((res.status === 206 || res.status === 200) && !ct.includes('text/html') && !ct.includes('image/')) {
+    let firstTxt = '';
+    if (ct.includes('json') || ct.includes('text') || totalSize < 500000) {
+      try { firstTxt = await res.text(); } catch {}
+    } else {
+      try { await res.body?.cancel(); } catch {}
+    }
+    if (/quota|"error":|access denied|file is deleted/i.test(firstTxt)) {
+      return { ok: false, status: 403 };
+    }
+    if ((res.status === 206 || res.status === 200) && !ct.includes('text/html') && !ct.includes('application/json') && !ct.includes('image/')) {
       return { ok: true, status: res.status, url: res.url || url, size: totalSize, ct };
     }
     return { ok: false, status: res.status };
@@ -564,7 +575,14 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
     }),
   );
 
-  const valid = resolvedGroups.filter(Boolean);
+  const valid = resolvedGroups
+    .filter(Boolean)
+    .sort((a, b) => {
+      const aR2 = /r2\.cloudflarestorage\.com/i.test(a.url) ? 1 : 0;
+      const bR2 = /r2\.cloudflarestorage\.com/i.test(b.url) ? 1 : 0;
+      if (bR2 !== aR2) return bR2 - aR2;
+      return (b.height || 0) - (a.height || 0);
+    });
   const sources = [];
   for (const v of valid) {
     /* Only expose 4K MKV in-app if it doesn't require E-AC3 surround, OR expose cleanly tagged so auto-pick never defaults to silent DDP5.1! */
