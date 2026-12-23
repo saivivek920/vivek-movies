@@ -1253,10 +1253,10 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
             : postBaseLang;
 
           if (langLbl.includes('/') && heightNum < 2000) {
-            if (!sharedProbeP) sharedProbeP = ffprobeAudioTracks(hit.url, langLbl);
+            const signedUrl = signMediaUrl(hit.url);
+            if (!sharedProbeP) sharedProbeP = ffprobeAudioTracks(`http://127.0.0.1:${PORT}${signedUrl}`, langLbl);
             const audioTracks = await sharedProbeP;
             if (audioTracks.length > 1) {
-              const signedUrl = signMediaUrl(hit.url);
               audioTracks.forEach((tr, idx) => {
                 const trackUrl = idx === 0
                   ? signedUrl
