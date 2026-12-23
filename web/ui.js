@@ -515,11 +515,38 @@ async function viewHome(sig) {
         const channels = Array.isArray(liveList) ? liveList : [];
         const liveHtml = channels.length ? homeLiveSectionHTML(channels) : '';
 
+        const langStripHtml = `
+          <section class="section">
+            <div class="section__head">
+              <h2 class="section__title">${icon('globe')}Browse by Language</h2>
+              <a class="section__more" href="#/browse">Explore All ${icon('chevronRight')}</a>
+            </div>
+            <div class="lang-strip">
+              ${BROWSE_LANGUAGES.map((l) => `<a class="lang-pill" href="#/browse?lang=${esc(l.code)}"><b>${esc(l.name)}</b><span>${esc(l.native)}</span></a>`).join('')}
+            </div>
+          </section>`;
+
+        const collectionsHtml = `
+          <section class="section">
+            <div class="section__head">
+              <h2 class="section__title">${icon('layers')}Iconic Franchises & Collections</h2>
+              <a class="section__more" href="#/hubs">All Studios ${icon('chevronRight')}</a>
+            </div>
+            <div class="col-grid">
+              ${COLLECTIONS.map((c) => `<a class="col-card" href="#/collection/${c.id}" style="background:${c.grad}">
+                <span class="col-card__tag">${esc(c.tag)}</span>
+                <span class="col-card__name">${esc(c.name)}</span>
+              </a>`).join('')}
+            </div>
+          </section>`;
+
         moreWrap.innerHTML = [
           liveHtml,
           madeForYou,
+          langStripHtml,
           rowHTML('Popular Movies', releasedList(movies).slice(0, 14), { more: '#/movies' }),
           rowHTML('New Releases', releasedList(newReleases).slice(0, 14), { more: '#/movies' }),
+          collectionsHtml,
           rowHTML('Latest Series', releasedList(series).slice(0, 14), { more: '#/series' }),
           rowHTML('Popular Anime', releasedList(anime).slice(0, 14), { more: '#/anime' }),
           prefLang === 'hi'
@@ -1048,7 +1075,11 @@ async function viewPlatform(slug, sig) {
 async function viewTitle(type, id, sig) {
   const data = await tmdb(
     `/${type}/${id}`,
-    { append_to_response: 'credits,videos,similar,recommendations', include_video_language: VIDEO_LANG_QUERY },
+    {
+      append_to_response: 'credits,videos,images,similar,recommendations,external_ids',
+      include_video_language: VIDEO_LANG_QUERY,
+      include_image_language: 'en,null',
+    },
     sig,
   );
   if (!data || !data.id) throw new Error('Title not found');
@@ -1073,12 +1104,16 @@ async function viewTitle(type, id, sig) {
     .slice(0, 18);
   const cast = (data.credits?.cast || []).slice(0, 14);
   const director = (data.credits?.crew || []).find((c) => c.job === 'Director');
+  const photos = (data.images?.backdrops || []).slice(0, 10);
+  const imdbId = data.external_ids?.imdb_id || data.imdb_id || '';
+  const collectionMeta = data.belongs_to_collection && data.belongs_to_collection.id ? data.belongs_to_collection : null;
   const resume = Progress.get({ type, id: data.id, season: 1, episode: 1 });
   const origLangCode = data.original_language || '';
   const spokenCodes = (data.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
   const released = isTitleReleased(data);
   const relDateRaw = data.release_date || data.first_air_date || '';
   const relDateFmt = relDateRaw ? fmtDate(relDateRaw) : '';
+  const fmtMoney = (v) => (Number(v) > 0 ? `$${Number(v).toLocaleString('en-US')}` : '');
   const titleCtx = {
     type,
     id: data.id,
@@ -1091,6 +1126,7 @@ async function viewTitle(type, id, sig) {
     status: data.status || '',
     originalLanguage: origLangCode,
     spokenLanguages: spokenCodes,
+    imdbId,
   };
 
   const html = `
@@ -1107,6 +1143,7 @@ async function viewTitle(type, id, sig) {
               ${year ? `<span>${esc(year)}</span>` : ''}
               ${runtime ? `<span>${esc(runtime)}</span>` : ''}
               <span class="chip">${type === 'tv' ? 'Series' : 'Movie'}</span>
+              ${imdbId ? `<a class="imdb-pill" href="https://www.imdb.com/title/${esc(imdbId)}/" target="_blank" rel="noopener noreferrer">IMDb</a>` : ''}
               ${!released ? '<span class="chip chip--soon">Coming Soon</span>' : tag ? `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}" id="detailQualChip">${esc(tag)}</span>` : '<span id="detailQualSlot"></span>'}
             </div>
           </div>
@@ -1117,10 +1154,14 @@ async function viewTitle(type, id, sig) {
             released
               ? `<button type="button" class="btn btn--primary" data-play="${esc(type)}/${data.id}">
                   ${icon('play')} ${resume && resume.t > 15 ? `Resume · ${fmtClock(resume.t)}` : type === 'tv' ? 'Watch S1 E1' : 'Watch Now'}
+                </button>
+                <button type="button" class="btn btn--glass" id="detailDownloadBtn" aria-label="Download options">
+                  ${icon('download')} Download
                 </button>`
               : `<button type="button" class="btn btn--glass" disabled aria-disabled="true">
                   ${icon('clock')} ${esc(relDateFmt ? `Releases ${relDateFmt}` : data.status || 'Coming Soon')}
-                </button>`
+                </button>
+                ${relDateRaw ? `<div class="soon-countdown" id="soonCountdown" data-target="${esc(relDateRaw)}"></div>` : ''}`
           }
           <button type="button" class="iconbtn ${inList ? 'is-on' : ''}" data-mylist="${esc(type)}/${data.id}" aria-label="${inList ? 'Remove from My List' : 'Add to My List'}">
             ${icon(inList ? 'bookmarkFill' : 'plus')}
@@ -1153,9 +1194,12 @@ async function viewTitle(type, id, sig) {
 
         <dl class="detail__facts">
           ${genres.length ? `<div class="fact"><dt>Genres</dt><dd>${esc(genres.join(' · '))}</dd></div>` : ''}
-          ${director ? `<div class="fact"><dt>Director</dt><dd>${esc(director.name)}</dd></div>` : ''}
+          ${director ? `<div class="fact"><dt>Director</dt><dd><a href="#/person/${director.id}" style="color:inherit;text-decoration:underline;text-underline-offset:3px">${esc(director.name)}</a></dd></div>` : ''}
           ${data.spoken_languages?.length ? `<div class="fact"><dt>Original Language</dt><dd>${esc(data.spoken_languages[0].english_name || data.spoken_languages[0].name)}</dd></div>` : ''}
           ${data.release_date || data.first_air_date ? `<div class="fact"><dt>Release Date</dt><dd>${esc(fmtDate(data.release_date || data.first_air_date) || year)}</dd></div>` : ''}
+          ${data.status ? `<div class="fact"><dt>Status</dt><dd>${esc(data.status)}</dd></div>` : ''}
+          ${fmtMoney(data.budget) ? `<div class="fact"><dt>Budget</dt><dd>${esc(fmtMoney(data.budget))}</dd></div>` : ''}
+          ${fmtMoney(data.revenue) ? `<div class="fact"><dt>Box Office</dt><dd>${esc(fmtMoney(data.revenue))}</dd></div>` : ''}
         </dl>
       </div>
 
@@ -1163,19 +1207,34 @@ async function viewTitle(type, id, sig) {
       ${
         cast.length
           ? `<section class="section" style="max-width:var(--maxw);margin-inline:auto">
-              <div class="section__head"><h2 class="section__title">Cast</h2></div>
+              <div class="section__head"><h2 class="section__title">Cast & Stars</h2></div>
               <div class="cast">${cast
                 .map(
-                  (c) => `<div class="cast__item">
+                  (c) => `<a class="cast__item cast__item--link" href="#/person/${c.id}">
                     <div class="cast__pic">${c.profile_path ? `<img src="${img(c.profile_path, 'w185')}" alt="${esc(c.name)}" loading="lazy" referrerpolicy="origin" />` : ''}</div>
                     <div class="cast__name">${esc(c.name)}</div>
                     <div class="cast__role">${esc((c.character || '').split('/')[0])}</div>
-                  </div>`,
+                  </a>`,
                 )
                 .join('')}</div>
             </section>`
           : ''
       }
+      ${
+        photos.length
+          ? `<section class="section" style="max-width:var(--maxw);margin-inline:auto">
+              <div class="section__head"><h2 class="section__title">Photos & Stills</h2></div>
+              <div class="photos-row">${photos
+                .map(
+                  (p) => `<button type="button" class="photo-thumb" data-photo="${esc(img(p.file_path, 'w1280'))}" aria-label="View still photo">
+                    <img src="${img(p.file_path, 'w500')}" alt="" loading="lazy" referrerpolicy="origin" />
+                  </button>`,
+                )
+                .join('')}</div>
+            </section>`
+          : ''
+      }
+      ${collectionMeta ? `<div id="collectionBlock" style="max-width:var(--maxw);margin-inline:auto"></div>` : ''}
       <div style="max-width:var(--maxw);margin-inline:auto">${related.length ? rowHTML('More Like This', related, {}) : ''}</div>
     </div>`;
 
@@ -1352,6 +1411,71 @@ async function viewTitle(type, id, sig) {
           });
       }
 
+      let countdownTimer = null;
+      const cdEl = $('#soonCountdown', root);
+      if (cdEl) {
+        const targetMs = Date.parse(cdEl.dataset.target || '');
+        const renderCd = () => {
+          const left = targetMs - Date.now();
+          if (!Number.isFinite(left) || left <= 0) {
+            clearInterval(countdownTimer);
+            cdEl.style.display = 'none';
+            return;
+          }
+          const d = Math.floor(left / 86400000);
+          const h = Math.floor((left / 3600000) % 24);
+          const m = Math.floor((left / 60000) % 60);
+          const s = Math.floor((left / 1000) % 60);
+          const box = (val, lbl) => `<div class="cd-box"><span class="cd-val">${String(val).padStart(2, '0')}</span><span class="cd-lbl">${lbl}</span></div>`;
+          cdEl.innerHTML = `${box(d, 'Days')}<span class="cd-sep">:</span>${box(h, 'Hrs')}<span class="cd-sep">:</span>${box(m, 'Min')}<span class="cd-sep">:</span>${box(s, 'Sec')}`;
+        };
+        renderCd();
+        countdownTimer = setInterval(renderCd, 1000);
+      }
+
+      $('#detailDownloadBtn', root)?.addEventListener('click', () => {
+        openDownloadModal(titleCtx);
+      });
+
+      $$('[data-photo]', root).forEach((btn) => {
+        btn.addEventListener('click', () => openPhotoLightbox(btn.dataset.photo));
+      });
+
+      if (collectionMeta?.id) {
+        const colWrap = $('#collectionBlock', root);
+        if (colWrap) {
+          tmdb(`/collection/${collectionMeta.id}`, {}, detailCtrl.signal)
+            .then((col) => {
+              if (detailCtrl.signal.aborted || !col || !Array.isArray(col.parts)) return;
+              const parts = col.parts
+                .filter((p) => Number(p.id) !== Number(data.id))
+                .map((p) => norm({ ...p, media_type: 'movie' }))
+                .filter((x) => x && (x.poster || x.backdrop));
+              if (!parts.length) return;
+              colWrap.innerHTML = rowHTML(`Part of ${col.name || collectionMeta.name}`, parts, { more: `#/collection/${collectionMeta.id}` });
+              bindRows(colWrap);
+              hydrateImages(colWrap);
+            })
+            .catch(() => {});
+        }
+      }
+
+      if (!cast.length && imdbId && typeof fetchCinemeta === 'function') {
+        fetchCinemeta(type, imdbId, detailCtrl.signal)
+          .then((cm) => {
+            if (detailCtrl.signal.aborted || !cm || !Array.isArray(cm.cast) || !cm.cast.length) return;
+            const facts = $('.detail__facts', root);
+            if (facts && !$('#cmCastFact', facts)) {
+              const div = document.createElement('div');
+              div.className = 'fact';
+              div.id = 'cmCastFact';
+              div.innerHTML = `<dt>Starring</dt><dd>${esc(cm.cast.slice(0, 6).join(', '))}</dd>`;
+              facts.appendChild(div);
+            }
+          })
+          .catch(() => {});
+      }
+
       const tr = $('[data-trailer]', root);
       if (tr) {
         tr.addEventListener('click', () => {
@@ -1381,6 +1505,7 @@ async function viewTitle(type, id, sig) {
       }
     },
     unmount() {
+      if (countdownTimer) clearInterval(countdownTimer);
       detailCtrl.abort();
     },
   };
@@ -1432,21 +1557,39 @@ function mountSeasons(root, data, sig) {
                 </span>
               </div>`;
             }
-            return `<button type="button" class="ep" data-play="tv/${data.id}" data-season="${n}" data-episode="${e.episode_number}">
-              <span class="ep__thumb">
-                ${e.still_path ? `<img src="${img(e.still_path, 'w300')}" alt="" loading="lazy" referrerpolicy="origin" />` : ''}
-                ${pct ? `<span class="card__progress" style="position:absolute;left:0;right:0;bottom:0"><i style="width:${pct}%"></i></span>` : ''}
-              </span>
-              <span class="ep__body">
-                <span class="ep__no">Episode ${e.episode_number}</span>
-                <span class="ep__name">${esc(e.name || `Episode ${e.episode_number}`)}</span>
-                <span class="ep__meta">${e.runtime ? `${e.runtime}m` : ''}${e.air_date ? ` · ${esc(fmtDate(e.air_date))}` : ''}</span>
-              </span>
-            </button>`;
+            return `<div class="ep-wrap">
+              <button type="button" class="ep" data-play="tv/${data.id}" data-season="${n}" data-episode="${e.episode_number}">
+                <span class="ep__thumb">
+                  ${e.still_path ? `<img src="${img(e.still_path, 'w300')}" alt="" loading="lazy" referrerpolicy="origin" />` : ''}
+                  ${pct ? `<span class="card__progress" style="position:absolute;left:0;right:0;bottom:0"><i style="width:${pct}%"></i></span>` : ''}
+                </span>
+                <span class="ep__body">
+                  <span class="ep__no">Episode ${e.episode_number}</span>
+                  <span class="ep__name">${esc(e.name || `Episode ${e.episode_number}`)}</span>
+                  <span class="ep__meta">${e.runtime ? `${e.runtime}m` : ''}${e.air_date ? ` · ${esc(fmtDate(e.air_date))}` : ''}</span>
+                </span>
+              </button>
+              <button type="button" class="ep-dl-btn" data-ep-dl="${e.episode_number}" data-ep-season="${n}" aria-label="Download Episode ${e.episode_number}" title="Download S${n}E${e.episode_number}">${icon('download')}</button>
+            </div>`;
           })
           .join('')
       : emptyHTML('No episodes yet', 'This season has no episode metadata yet.');
     hydrateImages(list);
+    $$('[data-ep-dl]', list).forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openDownloadModal({
+          type: 'tv',
+          id: data.id,
+          season: Number(btn.dataset.epSeason || n),
+          episode: Number(btn.dataset.epDl || 1),
+          title: data.title || data.name || 'Series',
+          year: (data.first_air_date || '').slice(0, 4),
+          releaseDate: data.first_air_date || '',
+          originalLanguage: data.original_language || '',
+        });
+      });
+    });
   };
 
   $$('[data-season]', block).forEach((btn) => {
@@ -1458,6 +1601,208 @@ function mountSeasons(root, data, sig) {
   });
 
   load(active);
+}
+
+function openPhotoLightbox(photoUrl) {
+  if (!photoUrl) return;
+  document.getElementById('vcPhotoModal')?.remove();
+  const ov = document.createElement('div');
+  ov.className = 'dl-overlay';
+  ov.id = 'vcPhotoModal';
+  ov.innerHTML = `<div style="position:relative;max-width:min(94vw,980px);width:100%;margin:auto">
+    <button type="button" class="iconbtn" id="vcPhotoClose" style="position:absolute;top:10px;right:10px;z-index:2;background:rgba(0,0,0,0.65)" aria-label="Close photo">${icon('x')}</button>
+    <img src="${esc(photoUrl)}" alt="Backdrop still" style="width:100%;border-radius:16px;display:block;max-height:85svh;object-fit:contain;box-shadow:0 24px 64px rgba(0,0,0,0.75)" referrerpolicy="origin" />
+  </div>`;
+  ov.addEventListener('click', (ev) => {
+    if (ev.target === ov || ev.target.closest('#vcPhotoClose')) ov.remove();
+  });
+  document.body.appendChild(ov);
+}
+
+async function openDownloadModal(ctx, preloadedStreams = null) {
+  if (!ctx) return;
+  document.getElementById('vcDownloadModal')?.remove();
+  const ctrl = new AbortController();
+  const epTag = ctx.type === 'tv' ? ` S${String(ctx.season || 1).padStart(2, '0')}E${String(ctx.episode || 1).padStart(2, '0')}` : '';
+  const fullLabel = `${ctx.title || 'VIVEK CINEMA'}${epTag}`;
+
+  const ov = document.createElement('div');
+  ov.className = 'dl-overlay';
+  ov.id = 'vcDownloadModal';
+  ov.innerHTML = `<div class="dl-sheet" role="dialog" aria-modal="true" aria-label="Download Options">
+    <div class="dl-sheet__head">
+      <div class="dl-sheet__title">${icon('download')}<span>Download ${esc(fullLabel)}</span></div>
+      <button type="button" class="sheet__close" id="dlClose" aria-label="Close download drawer">${icon('x')}</button>
+    </div>
+    <div class="dl-tabs" id="dlTabs" hidden></div>
+    <div class="dl-body" id="dlBody">
+      <div style="text-align:center;padding:28px 12px;color:var(--txt-2);font-size:13.5px">Finding downloadable streams & sizes...</div>
+    </div>
+  </div>`;
+  const close = () => {
+    ctrl.abort();
+    ov.remove();
+  };
+  ov.addEventListener('click', (ev) => {
+    if (ev.target === ov || ev.target.closest('#dlClose')) close();
+  });
+  document.body.appendChild(ov);
+
+  try {
+    let streams = Array.isArray(preloadedStreams) && preloadedStreams.length ? preloadedStreams : null;
+    if (!streams) {
+      const res = await resolveStreams(ctx, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+      streams = res?.streams || [];
+    }
+    const groups = groupByAudio(streams, ctx);
+    const tabsEl = $('#dlTabs', ov);
+    const bodyEl = $('#dlBody', ov);
+    if (!groups.length) {
+      bodyEl.innerHTML = `<div style="text-align:center;padding:26px 12px;color:var(--txt-2);font-size:13.5px">No direct download streams found for this title right now.</div>`;
+      return;
+    }
+    let activeKey = groups[0].key;
+    const renderRows = () => {
+      if (groups.length > 1) {
+        tabsEl.hidden = false;
+        tabsEl.innerHTML = groups
+          .map(
+            (g) => `<button type="button" class="chipbtn ${g.key === activeKey ? 'is-active' : ''}" data-dl-tab="${esc(g.key)}">${esc(g.lang)} (${g.streams.length})</button>`,
+          )
+          .join('');
+        $$('[data-dl-tab]', tabsEl).forEach((b) => {
+          b.addEventListener('click', () => {
+            activeKey = b.dataset.dlTab;
+            renderRows();
+          });
+        });
+      }
+      const grp = groups.find((g) => g.key === activeKey) || groups[0];
+      const list = [...(grp?.streams || [])].sort((a, b) => (b.height || 0) - (a.height || 0));
+      bodyEl.innerHTML = list
+        .map((s) => {
+          const q = s.quality || (s.height ? `${s.height}p` : 'HD');
+          const sz = fmtBytes(s.size);
+          const fName = `${fullLabel}-${grp?.lang || 'Original'}-${q}`;
+          const dlHref = buildDownloadUrl(s.url, fName);
+          const absPlay = s.url.startsWith('/') ? `${location.origin}${s.url}` : s.url;
+          const vlcHref = `vlc://${absPlay}`;
+          return `<div class="dl-row">
+            <div class="dl-row__info">
+              <div class="dl-row__name">${esc(q)} · ${esc(grp?.lang || s.label || 'Original')}</div>
+              <div class="dl-row__meta">${s.type === 'hls' ? 'HLS Stream' : 'MP4 Direct'}${sz ? ` · ${esc(sz)}` : ''}</div>
+            </div>
+            <div class="dl-row__acts">
+              <button type="button" class="btn btn--glass btn--sm" data-copy-url="${esc(dlHref.startsWith('/') ? `${location.origin}${dlHref}` : dlHref)}" title="Copy link">${icon('copy')}</button>
+              <a class="btn btn--glass btn--sm" href="${esc(vlcHref)}" title="Open in VLC">${icon('external')}</a>
+              <a class="btn btn--primary btn--sm" href="${esc(dlHref)}" target="_blank" rel="noopener noreferrer" download="${esc(fName)}.mp4">${icon('download')} Save</a>
+            </div>
+          </div>`;
+        })
+        .join('');
+
+      $$('[data-copy-url]', bodyEl).forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(btn.dataset.copyUrl);
+            toast('Download link copied');
+          } catch {
+            toast('Copy unavailable');
+          }
+        });
+      });
+    };
+    renderRows();
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
+    const bodyEl = $('#dlBody', ov);
+    if (bodyEl) bodyEl.innerHTML = `<div style="text-align:center;padding:24px;color:var(--txt-2)">Failed to load download links.</div>`;
+  }
+}
+
+async function viewPerson(id, sig) {
+  const person = await tmdb(`/person/${id}`, { append_to_response: 'combined_credits' }, sig);
+  if (!person || !person.id) throw new Error('Person not found');
+  document.title = `${person.name} — VIVEK CINEMA`;
+  const creditsRaw = [...(person.combined_credits?.cast || []), ...(person.combined_credits?.crew || [])];
+  const seen = new Set();
+  const credits = creditsRaw
+    .map((c) => norm(c))
+    .filter((x) => {
+      if (!x || !x.poster) return false;
+      const k = `${x.type}:${x.id}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .sort((a, b) => (b.rating || 0) - (a.rating || 0))
+    .slice(0, 36);
+
+  const html = `
+    <div class="page">
+      <div class="person-hero">
+        <div class="person-hero__pic">
+          ${person.profile_path ? `<img src="${img(person.profile_path, 'w342')}" alt="${esc(person.name)}" referrerpolicy="origin" />` : ''}
+        </div>
+        <div class="person-hero__body">
+          <h1 class="page__title">${esc(person.name)}</h1>
+          <p class="page__sub">
+            ${person.known_for_department ? `${esc(person.known_for_department)}` : ''}
+            ${person.birthday ? ` · Born ${esc(fmtDate(person.birthday))}` : ''}
+            ${person.place_of_birth ? ` · ${esc(person.place_of_birth)}` : ''}
+          </p>
+          ${person.biography ? `<p class="detail__overview is-clamped" id="pBio" style="margin-top:10px">${esc(person.biography)}</p><button type="button" class="detail__morebtn" id="pBioMore">Read more</button>` : ''}
+        </div>
+      </div>
+      <div class="section__head" style="padding-inline:0"><h2 class="section__title">Known For & Filmography</h2></div>
+      ${gridHTML(credits)}
+    </div>`;
+
+  return {
+    html,
+    mount(root) {
+      hydrateImages(root);
+      const bio = $('#pBio', root);
+      const more = $('#pBioMore', root);
+      if (bio && more) {
+        if (bio.scrollHeight <= bio.clientHeight + 4) more.style.display = 'none';
+        more.addEventListener('click', () => {
+          const c = bio.classList.toggle('is-clamped');
+          more.textContent = c ? 'Read more' : 'Show less';
+        });
+      }
+    },
+  };
+}
+
+async function viewCollection(id, sig) {
+  const col = await tmdb(`/collection/${id}`, {}, sig);
+  if (!col || !col.id) throw new Error('Collection not found');
+  document.title = `${col.name} — VIVEK CINEMA`;
+  const parts = (col.parts || [])
+    .map((p) => norm({ ...p, media_type: 'movie' }))
+    .filter((x) => x && (x.poster || x.backdrop))
+    .sort((a, b) => String(a.releaseDate || a.year || '9999').localeCompare(String(b.releaseDate || b.year || '9999')));
+
+  const html = `
+    <div class="page">
+      ${
+        col.backdrop_path
+          ? `<div class="hub-hero" style="background:linear-gradient(180deg,rgba(8,10,16,.45),rgba(8,10,16,.96)),url('${img(col.backdrop_path, 'w1280')}') center/cover;margin-bottom:20px;border-radius:18px;padding:28px 22px">
+              <div class="col-card__tag">Franchise Collection · ${parts.length} Titles</div>
+              <h1 class="page__title" style="margin-top:4px">${esc(col.name)}</h1>
+              ${col.overview ? `<p class="page__sub" style="max-width:72ch">${esc(col.overview)}</p>` : ''}
+            </div>`
+          : `<div class="page__head"><h1 class="page__title">${esc(col.name)}</h1>${col.overview ? `<p class="page__sub">${esc(col.overview)}</p>` : ''}</div>`
+      }
+      ${gridHTML(parts)}
+    </div>`;
+
+  return {
+    html,
+    mount: (root) => hydrateImages(root),
+  };
 }
 
 /* 9. Search, Filters & My List --------------------------------------------- */
@@ -3654,6 +3999,19 @@ const Player = {
         { label: 'Playback Speed', right: `${rate === 1 ? 'Normal' : rate + 'x'} ›`, keepOpen: true, run: () => this.speedSheet() },
         { label: 'Screen Fit', right: `${fitNames[this.fitMode]} ›`, keepOpen: true, run: () => this.fitSheet() },
         { label: 'Zoom Level', right: `${this.zoom}x ›`, keepOpen: true, run: () => this.zoomSheet() },
+        ...(this.ctx && this.ctx.type !== 'live'
+          ? [{ label: 'Download Options', right: 'MP4 ›', run: () => openDownloadModal(this.ctx, this.streams) }]
+          : []),
+        ...(this.current?.url
+          ? [{
+              label: 'Open in VLC Player',
+              right: 'External ›',
+              run: () => {
+                const abs = this.current.url.startsWith('/') ? `${location.origin}${this.current.url}` : this.current.url;
+                window.open(`vlc://${abs}`, '_blank', 'noopener');
+              },
+            }]
+          : []),
       ],
       `<div class="sheet__slider-row">
         <span style="font-size:12.5px;font-weight:600;color:var(--txt-2)">Brightness <b id="pbrightVal" style="color:#fff">${this.brightness}%</b></span>
@@ -3999,6 +4357,8 @@ async function renderRoute() {
     else if (parts[0] === 'hubs') view = await viewHubs(sig);
     else if (parts[0] === 'platform') view = await viewPlatform(parts[1] || 'netflix', sig);
     else if (parts[0] === 'title') view = await viewTitle(parts[1] === 'tv' ? 'tv' : 'movie', parts[2], sig);
+    else if (parts[0] === 'person') view = await viewPerson(parts[1], sig);
+    else if (parts[0] === 'collection') view = await viewCollection(parts[1], sig);
     else if (parts[0] === 'search') view = await viewSearch(params, sig);
     else if (parts[0] === 'list') view = await viewList();
     else {

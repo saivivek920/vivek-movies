@@ -229,6 +229,8 @@ const ICONS = {
   trash: '<path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/><path d="M9 7V4h6v3"/>',
   radio: '<circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.5 18.5a9 9 0 0 1 0-13M18.5 5.5a9 9 0 0 1 0 13"/>',
   tv: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M8 21h8M12 18v3"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  external: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14L21 3"/>',
 };
 
 function icon(name, cls = '') {
@@ -897,6 +899,7 @@ function parseSourcePayload(text, acc) {
       label: s.label || s.scraperName || 'Original',
       quality,
       height,
+      size: Number(s.size) || 0,
       tracks,
       provider: (s.scraperName || s.scraperId || 'Server') + (isMirror ? ' (Mirror)' : ''),
       isMirror,
@@ -1280,5 +1283,78 @@ function channelInitials(name) {
   if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
   return (words[0][0] + words[1][0]).toUpperCase();
 }
+
+/* --------------------------------------------------------------------------
+   8. Collections, Languages, Download & Cinemeta Helpers
+   -------------------------------------------------------------------------- */
+const COLLECTIONS = [
+  { id: 86311, name: 'The Avengers', tag: 'Marvel Saga', grad: 'linear-gradient(135deg,#dc2626,#7f1d1d)' },
+  { id: 1241, name: 'Harry Potter', tag: '8 Films', grad: 'linear-gradient(135deg,#4f46e5,#1e1b4b)' },
+  { id: 10, name: 'Star Wars', tag: '9 Films', grad: 'linear-gradient(135deg,#0284c7,#0f172a)' },
+  { id: 119, name: 'Lord of the Rings', tag: 'Middle-Earth', grad: 'linear-gradient(135deg,#d97706,#451a03)' },
+  { id: 87096, name: 'Avatar', tag: 'Pandora', grad: 'linear-gradient(135deg,#06b6d4,#083344)' },
+  { id: 404609, name: 'John Wick', tag: 'Action Saga', grad: 'linear-gradient(135deg,#7c3aed,#1e1b4b)' },
+  { id: 263, name: 'The Dark Knight', tag: 'Gotham Trilogy', grad: 'linear-gradient(135deg,#334155,#020617)' },
+  { id: 230, name: 'The Godfather', tag: 'Classic Trilogy', grad: 'linear-gradient(135deg,#991b1b,#1c1917)' },
+];
+
+const BROWSE_LANGUAGES = [
+  { code: 'te', name: 'Telugu', native: 'తెలుగు' },
+  { code: 'hi', name: 'Hindi', native: 'हिन्दी' },
+  { code: 'ta', name: 'Tamil', native: 'தமிழ்' },
+  { code: 'ml', name: 'Malayalam', native: 'മലയാളം' },
+  { code: 'kn', name: 'Kannada', native: 'ಕನ್ನಡ' },
+  { code: 'en', name: 'English', native: 'English' },
+  { code: 'ko', name: 'Korean', native: '한국어' },
+  { code: 'ja', name: 'Japanese', native: '日本語' },
+  { code: 'es', name: 'Spanish', native: 'Español' },
+  { code: 'fr', name: 'French', native: 'Français' },
+  { code: 'bn', name: 'Bengali', native: 'বাংলা' },
+  { code: 'pa', name: 'Punjabi', native: 'ਪੰਜਾਬੀ' },
+];
+
+function fmtBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)} GB`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(0)} MB`;
+  return `${(n / 1e3).toFixed(0)} KB`;
+}
+
+function buildDownloadUrl(streamUrl, fileName) {
+  if (!streamUrl) return '';
+  const safeName = String(fileName || 'vivek-cinema')
+    .replace(/[^a-zA-Z0-9._\- ]+/g, ' ')
+    .replace(/\s+/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 84) || 'vivek-cinema';
+  const finalName = /\.mp4$/i.test(safeName) ? safeName : `${safeName}.mp4`;
+  if (streamUrl.includes('/api/media?')) {
+    return `${streamUrl}&dl=${encodeURIComponent(finalName)}`;
+  }
+  return streamUrl;
+}
+
+const cinemetaCache = new Map();
+async function fetchCinemeta(type, imdbId, signal = null) {
+  if (!imdbId || !/^tt\d{5,12}$/.test(imdbId)) return null;
+  const cmType = type === 'tv' ? 'series' : 'movie';
+  const k = `${cmType}:${imdbId}`;
+  if (cinemetaCache.has(k)) return cinemetaCache.get(k);
+  try {
+    const res = await apiFetch(`${SERVER_ORIGIN}/api/cinemeta/${cmType}/${imdbId}`, {
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+    if (!res.ok) return null;
+    const j = await res.json();
+    const meta = j && j.meta ? j.meta : null;
+    cacheSetBounded(cinemetaCache, k, meta, 120);
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
 
 

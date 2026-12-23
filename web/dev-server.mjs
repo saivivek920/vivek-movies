@@ -926,6 +926,8 @@ const server = http.createServer(async (req, res) => {
     }
     let targetHost = '';
     try { targetHost = new URL(target).hostname; } catch {}
+    const rawDl = String(url.searchParams.get('dl') || '').replace(/[^a-zA-Z0-9._\- ]+/g, '').trim().slice(0, 96);
+    const dlName = rawDl ? (/\.mp4$/i.test(rawDl) ? rawDl : `${rawDl}.mp4`) : '';
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
     const refPool = ['https://movieboxhd.net/', 'https://123movienow.cc/'];
     const retryableBlock = new Set([403, 426, 429, 451]);
@@ -984,6 +986,9 @@ const server = http.createServer(async (req, res) => {
             'cache-control': 'private, max-age=1800',
             'referrer-policy': 'no-referrer',
           };
+          if (dlName && st >= 200 && st < 300) {
+            outHdrs['content-disposition'] = `attachment; filename="${dlName}"`;
+          }
           if (upRes.headers['content-length']) outHdrs['content-length'] = upRes.headers['content-length'];
           if (upRes.headers['content-range']) outHdrs['content-range'] = upRes.headers['content-range'];
           if (upRes.headers.etag) outHdrs.etag = upRes.headers.etag;
@@ -1232,6 +1237,30 @@ const server = http.createServer(async (req, res) => {
       res.end(payload);
     } catch {
       sendJsonError(req, res, 500, 'live_error');
+    }
+    return;
+  }
+
+  /* Cinemeta fallback metadata proxy (/api/cinemeta/movie|series/tt...) */
+  if (url.pathname.startsWith('/api/cinemeta/')) {
+    if (!requireApiGuard(req, res, 'cinemeta', 180)) return;
+    const cmMatch = url.pathname.match(/^\/api\/cinemeta\/(movie|series)\/(tt\d{5,12})$/);
+    if (!cmMatch) {
+      sendJsonError(req, res, 400, 'invalid_cinemeta_id');
+      return;
+    }
+    const [, cmType, imdbId] = cmMatch;
+    try {
+      const r = await apiCache.getOrLoad(`cm:${cmType}:${imdbId}`, 6 * 3600 * 1000, () =>
+        fetchWithRetry(`https://v3-cinemeta.strem.io/meta/${cmType}/${imdbId}.json`, 7000),
+      );
+      res.writeHead(r.status, apiHeaders(req, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'private, max-age=3600',
+      }));
+      res.end(r.body);
+    } catch {
+      sendJsonError(req, res, 502, 'cinemeta_upstream');
     }
     return;
   }
