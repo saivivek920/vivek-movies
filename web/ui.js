@@ -2509,6 +2509,7 @@ const Player = {
     this.loadSeq += 1;
     this.ctx = ctx;
     this.audioKey = ctx.preferredAudioKey || '';
+    this.userMuted = false;
     this.badUrls = new Set();
     this.triedForceRefresh = false;
     this.triedCatalogueFallback = false;
@@ -2698,6 +2699,7 @@ const Player = {
     this.hideTimer = null;
     this.flashTimer = null;
     this.cleanupSwapVid?.();
+    this.cleanupCompAv?.();
     const pv = document.getElementById('vcPrefetchVid');
     if (pv) {
       try { pv.removeAttribute('src'); pv.load(); pv.remove(); } catch {}
@@ -2961,6 +2963,20 @@ const Player = {
     }
 
     this.cleanupSwapVid?.();
+    this.cleanupCompAv?.();
+    const is4kInput = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
+    let compStream = null;
+    if (is4kInput && (stream.audioWarn || stream.audioCodec === 'eac3')) {
+      compStream = this.pickCompanionAacStream?.(stream) || null;
+      if (!compStream) {
+        const aacBest = this.pickBestAacStream?.();
+        if (aacBest && aacBest.url !== stream.url) {
+          stream = aacBest;
+          this.current = stream;
+          toast(`Playing ${aacBest.quality || 'HD'} AAC for in-app sound`);
+        }
+      }
+    }
     this.stallHistory = [];
     this.stallSamples = [];
     this.stallStartedAt = 0;
@@ -2983,6 +2999,12 @@ const Player = {
     if (isRemuxStream && savedOnOpen?.time > 15 && !/[?&]ss=/.test(stream.url || '')) {
       stream = { ...stream, url: `${stream.url}&ss=${Math.floor(savedOnOpen.time)}` };
       this.current = stream;
+    }
+    if (compStream) {
+      video.muted = true;
+      this.attachCompanionAv?.(video, compStream, seqAtStart);
+    } else {
+      video.muted = Boolean(this.userMuted);
     }
     const startLimitMs = isRemuxStream ? 12000 : ((stream.height || 0) >= 2000 ? 7500 : 5500);
     this.watchdogTimer = setTimeout(() => {
@@ -3007,7 +3029,9 @@ const Player = {
       }
       try {
         if (keep.rate && keep.rate !== 1) this.video.playbackRate = keep.rate;
-        this.video.muted = Boolean(keep.muted);
+        this.userMuted = Boolean(keep.muted);
+        this.video.muted = this.compAv ? true : this.userMuted;
+        if (this.compAv) this.compAv.muted = this.userMuted;
         this.video.currentTime = keep.time;
       } catch {
         /* noop */
@@ -3144,14 +3168,11 @@ const Player = {
       time: isRemux ? 0 : (video.currentTime || 0),
       playing: !video.paused && !video.ended,
       rate: video.playbackRate || 1,
-      muted: video.muted,
+      muted: this.compAv ? Boolean(this.userMuted) : video.muted,
     };
     this.playStream(targetStream, { keep });
     this.saveProgress(true);
     this.brandFlash(note || 'Stream Switched', sub || targetStream.quality || '');
-    if (is4k && targetStream.audioWarn) {
-      toast('4K UHD MKV loaded · Tap Quality → VLC 5.1 for Dolby audio or 1080p for in-app sound', 4500);
-    }
   },
 
   brandFlash(title, sub) {
@@ -3183,9 +3204,226 @@ const Player = {
     }
   },
 
+  cleanupCompAv() {
+    if (this.compSyncCleanup) {
+      try { this.compSyncCleanup(); } catch {}
+      this.compSyncCleanup = null;
+    }
+    if (this.compHls) {
+      try { this.compHls.destroy(); } catch {}
+      this.compHls = null;
+    }
+    if (this.compAv) {
+      try {
+        this.compAv.pause();
+        this.compAv.removeAttribute('src');
+        this.compAv.load();
+        this.compAv.remove();
+      } catch {
+        /* noop */
+      }
+      this.compAv = null;
+    }
+  },
+
+  pickCompanionAacStream(stream4k) {
+    const cands = (this.streams || []).filter(
+      (s) => s && s.url && s.url !== stream4k?.url && !s.audioWarn && s.audioCodec !== 'eac3' && !/[?&]mp4=1\b/.test(s.url) && (s.height || 0) < 2000 && (!this.badUrls || !this.badUrls.has(s.url)),
+    );
+    if (!cands.length) return null;
+    const wantKey = String(this.audioKey || audioInfo(stream4k, this.ctx).key || '').split(':')[0].trim().toLowerCase();
+    const score = (s) => {
+      const h = Number(s.height) || 720;
+      const isHls = s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url) || /\/api\/hls\?/i.test(s.url);
+      let sc = 0;
+      const lbl = String(s.label || '').toLowerCase();
+      if (wantKey && (audioInfo(s, this.ctx).key === wantKey || lbl.includes(wantKey))) sc += 5000;
+      if (isHls) sc += 1000;
+      if (h === 480) sc += 400;
+      else if (h === 360) sc += 350;
+      else if (h === 720) sc += 250;
+      else if (h <= 1080) sc += 120;
+      if (!s.isMirror) sc += 50;
+      return sc;
+    };
+    return [...cands].sort((a, b) => score(b) - score(a))[0] || null;
+  },
+
+  pickBestAacStream() {
+    const cands = (this.streams || []).filter(
+      (s) => s && s.url && !s.audioWarn && s.audioCodec !== 'eac3' && (s.height || 0) < 2000 && (!this.badUrls || !this.badUrls.has(s.url)),
+    );
+    if (!cands.length) return null;
+    const wantKey = String(this.audioKey || '').split(':')[0].trim().toLowerCase();
+    return [...cands].sort((a, b) => {
+      const am = wantKey && audioInfo(a, this.ctx).key === wantKey ? 1 : 0;
+      const bm = wantKey && audioInfo(b, this.ctx).key === wantKey ? 1 : 0;
+      if (am !== bm) return bm - am;
+      return (b.height || 0) - (a.height || 0);
+    })[0] || null;
+  },
+
+  async attachCompanionAv(video, compStream, seqAtStart) {
+    if (!this.el || !video || !compStream?.url) return;
+    const compAv = document.createElement('video');
+    compAv.id = 'pCompAv';
+    compAv.playsInline = true;
+    compAv.setAttribute('playsinline', '');
+    compAv.setAttribute('webkit-playsinline', '');
+    compAv.preload = 'auto';
+    compAv.muted = Boolean(this.userMuted);
+    compAv.volume = video.volume ?? 1;
+    compAv.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none';
+    this.el.appendChild(compAv);
+    this.compAv = compAv;
+
+    const isStale = () => seqAtStart !== this.loadSeq || this.compAv !== compAv || this.video !== video;
+    let verifiedCut = false;
+    const checkCutParity = () => {
+      if (isStale() || verifiedCut) return;
+      if (Number.isFinite(video.duration) && Number.isFinite(compAv.duration) && video.duration > 30 && compAv.duration > 30) {
+        verifiedCut = true;
+        if (Math.abs(video.duration - compAv.duration) > 4.0) {
+          this.cleanupCompAv();
+          const aac = this.pickBestAacStream();
+          if (aac) {
+            toast('4K cut differs — playing synced 1080p AAC');
+            this.switchStream(aac, `Synced: ${aac.quality || 'HD'}`, '');
+          }
+        }
+      }
+    };
+
+    const syncSnap = (shouldPlay) => {
+      if (isStale()) return;
+      compAv.muted = Boolean(this.userMuted);
+      compAv.volume = video.volume ?? 1;
+      const target = Math.max(0, video.currentTime || 0);
+      if (Math.abs((compAv.currentTime || 0) - target) > 0.25 && compAv.readyState >= 1) {
+        try { compAv.currentTime = target; } catch {}
+      }
+      compAv.playbackRate = video.playbackRate || 1;
+      if (shouldPlay && compAv.readyState >= 2) {
+        Promise.resolve(compAv.play()).catch(() => {});
+      }
+    };
+
+    const onPlay = () => syncSnap(true);
+    const onPlaying = () => syncSnap(true);
+    const onPause = () => { if (!isStale()) compAv.pause(); };
+    const onWaiting = () => { if (!isStale()) compAv.pause(); };
+    const onSeeking = () => { if (!isStale()) compAv.pause(); };
+    const onSeeked = () => syncSnap(!video.paused);
+    const onRate = () => { if (!isStale()) compAv.playbackRate = video.playbackRate || 1; };
+    const onMetaV = () => checkCutParity();
+    const onMetaC = () => {
+      checkCutParity();
+      syncSnap(!video.paused);
+    };
+    const onCanPlayC = () => {
+      if (isStale()) return;
+      if (!video.paused) syncSnap(true);
+    };
+    const onTime = () => {
+      if (isStale() || video.paused || compAv.paused || compAv.readyState < 2) return;
+      const baseRate = video.playbackRate || 1;
+      const drift = (video.currentTime || 0) - (compAv.currentTime || 0);
+      if (Math.abs(drift) > 0.35) {
+        try { compAv.currentTime = video.currentTime; } catch {}
+      } else if (Math.abs(drift) > 0.06) {
+        compAv.playbackRate = baseRate * (drift > 0 ? 1.03 : 0.97);
+      } else if (compAv.playbackRate !== baseRate) {
+        compAv.playbackRate = baseRate;
+      }
+    };
+    const onErrC = () => {
+      if (isStale()) return;
+      this.cleanupCompAv();
+      const aac = this.pickBestAacStream();
+      if (aac) this.switchStream(aac, `Audio Fallback: ${aac.quality || 'HD'}`, '');
+    };
+
+    video.addEventListener('play', onPlay);
+    video.addEventListener('playing', onPlaying);
+    video.addEventListener('pause', onPause);
+    video.addEventListener('waiting', onWaiting);
+    video.addEventListener('seeking', onSeeking);
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('ratechange', onRate);
+    video.addEventListener('loadedmetadata', onMetaV);
+    video.addEventListener('timeupdate', onTime);
+    compAv.addEventListener('loadedmetadata', onMetaC);
+    compAv.addEventListener('canplay', onCanPlayC);
+    compAv.addEventListener('error', onErrC);
+
+    this.compSyncCleanup = () => {
+      video.removeEventListener('play', onPlay);
+      video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('pause', onPause);
+      video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('seeking', onSeeking);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('ratechange', onRate);
+      video.removeEventListener('loadedmetadata', onMetaV);
+      video.removeEventListener('timeupdate', onTime);
+    };
+
+    const isCompHls = compStream.type === 'hls' || /\.m3u8(\?|$)/i.test(compStream.url) || /\/api\/hls\?/i.test(compStream.url);
+    const HlsCtor = isCompHls ? await ensureHls() : null;
+    if (isStale()) return;
+    if (isCompHls && HlsCtor && HlsCtor.isSupported()) {
+      const chls = new HlsCtor({
+        maxBufferLength: 18,
+        maxMaxBufferLength: 32,
+        enableWorker: true,
+        startFragPrefetch: true,
+        fragLoadingMaxRetry: 4,
+      });
+      this.compHls = chls;
+      chls.loadSource(compStream.url);
+      chls.attachMedia(compAv);
+      chls.on(HlsCtor.Events.ERROR, (_e, d) => { if (d?.fatal) onErrC(); });
+    } else {
+      compAv.src = compStream.url;
+      compAv.load();
+    }
+  },
+
+  toggleMute() {
+    if (!this.video) return false;
+    if (this.compAv) {
+      this.userMuted = !this.userMuted;
+      this.compAv.muted = this.userMuted;
+      this.video.muted = true;
+    } else {
+      this.userMuted = !this.video.muted;
+      this.video.muted = this.userMuted;
+    }
+    const muteBtn = this.el && $('#pmute', this.el);
+    if (muteBtn) muteBtn.innerHTML = icon(this.userMuted ? 'mute' : 'volume');
+    return this.userMuted;
+  },
+
+  setVolume(vol) {
+    if (!this.video) return;
+    const v = Math.max(0, Math.min(1, Number(vol) || 0));
+    this.video.volume = v;
+    this.userMuted = v === 0;
+    if (this.compAv) {
+      this.compAv.volume = v;
+      this.compAv.muted = this.userMuted;
+      this.video.muted = true;
+    } else {
+      this.video.muted = this.userMuted;
+    }
+    const muteBtn = this.el && $('#pmute', this.el);
+    if (muteBtn) muteBtn.innerHTML = icon(this.userMuted ? 'mute' : 'volume');
+  },
+
   async fallback() {
     if (!this.el || !this.video || !this.current) return;
     this.cleanupSwapVid?.();
+    this.cleanupCompAv?.();
     clearTimeout(this.watchdogTimer);
     clearTimeout(this.stallTimer);
     this.el.classList.remove('is-buffering');
@@ -3193,7 +3431,7 @@ const Player = {
     const failedStream = this.current;
     const failedH = failedStream.height || 1080;
     const time = video.currentTime > 3 ? video.currentTime : 0;
-    const keep = time ? { time, playing: !video.paused, rate: video.playbackRate || 1, muted: video.muted } : null;
+    const keep = time ? { time, playing: !video.paused, rate: video.playbackRate || 1, muted: this.compAv ? this.userMuted : video.muted } : null;
 
     this.badUrls = this.badUrls || new Set();
     if (failedStream?.url) this.badUrls.add(failedStream.url);
@@ -3674,15 +3912,8 @@ const Player = {
     /* Desktop Volume & PiP */
     const muteBtn = $('#pmute', el);
     const volSlider = $('#pvol', el);
-    muteBtn?.addEventListener('click', () => {
-      video.muted = !video.muted;
-      muteBtn.innerHTML = icon(video.muted ? 'mute' : 'volume');
-    });
-    volSlider?.addEventListener('input', () => {
-      video.volume = Number(volSlider.value);
-      video.muted = video.volume === 0;
-      if (muteBtn) muteBtn.innerHTML = icon(video.muted ? 'mute' : 'volume');
-    });
+    muteBtn?.addEventListener('click', () => { this.toggleMute(); });
+    volSlider?.addEventListener('input', () => { this.setVolume(volSlider.value); });
     $('#ppip', el)?.addEventListener('click', async () => {
       try {
         if (document.pictureInPictureElement) await document.exitPictureInPicture();
@@ -4053,8 +4284,8 @@ const Player = {
       else if (k === 'ArrowLeft') this.seekBy(-10);
       else if (k === 'f') toggleFullscreen(el, stage);
       else if (k === 'm') {
-        video.muted = !video.muted;
-        toast(video.muted ? 'Muted' : 'Sound on');
+        const isM = this.toggleMute();
+        toast(isM ? 'Muted' : 'Sound on');
       }
     };
     document.addEventListener('keydown', this.keyHandler);
@@ -4195,23 +4426,16 @@ const Player = {
     const items = [];
     list.forEach(({ stream: s, qKey, is4k, fromOtherGroup }) => {
       const label = is4k ? '4K (2160p UHD)' : (s.quality || qKey);
+      const hasComp = is4k && s.audioWarn && Boolean(this.pickCompanionAacStream?.(s));
       const sub = fromOtherGroup
-        ? `Ultra HD · ${s.label || 'Cloud'}${s.audioWarn ? ' · In-App Video' : ''}`
-        : `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${group?.lang ? ` · ${group.lang}` : ''}`;
+        ? `Ultra HD · ${s.label || 'Cloud'}${hasComp ? ' · Synced AAC' : ''}`
+        : `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${hasComp ? ' · Synced AAC' : ''}${group?.lang ? ` · ${group.lang}` : ''}`;
       items.push({
         label,
         sub,
         active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
         run: () => this.switchStream(s, `Quality: ${label}`, ''),
       });
-      if (is4k && s.audioWarn) {
-        items.push({
-          label: '4K (2160p · Open in VLC 5.1)',
-          sub: 'Full Dolby 5.1 audio + smooth HDR in VLC Player',
-          active: false,
-          run: () => openExternalVlc(s.url),
-        });
-      }
     });
     if (!items.length) items.push({ label: 'Standard Stream', active: true, run: () => {} });
     this.openSheet('Video Quality', items);
