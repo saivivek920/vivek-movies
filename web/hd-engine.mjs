@@ -329,23 +329,28 @@ export function checkHas4kForTitles(items = []) {
 }
 
 async function fetchText(url, { headers = {}, timeoutMs = 8000 } = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      redirect: 'follow',
-      headers: {
-        'User-Agent': CHROME_UA,
-        'Accept': '*/*',
-        'Accept-Language': 'en-US,en;q=0.9',
-        ...headers,
-      },
-    });
-    const text = await res.text();
-    return { status: res.status, url: res.url, headers: res.headers, text };
-  } finally {
-    clearTimeout(timer);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        signal: ctrl.signal,
+        redirect: 'follow',
+        headers: {
+          'User-Agent': CHROME_UA,
+          'Accept': '*/*',
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...headers,
+        },
+      });
+      const text = await res.text();
+      return { status: res.status, url: res.url, headers: res.headers, text };
+    } catch (err) {
+      if (attempt === 1) throw err;
+      await new Promise((r) => setTimeout(r, 180));
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -408,8 +413,8 @@ async function probeMediaRange(url, referer = '') {
           });
           const ct2 = String(r2.headers.get('content-type') || '').toLowerCase();
           const b2 = Buffer.from(await r2.arrayBuffer());
-          const tx2 = b2.toString('utf8', 0, Math.min(b2.length, 256));
-          if (r2.status >= 400 || ct2.includes('json') || ct2.includes('text/html') || /quota|"error":|exceeded/i.test(tx2)) {
+          const tx2 = b2.toString('utf8', 0, Math.min(b2.length, 256)).trimStart();
+          if (r2.status >= 400 || ct2.includes('json') || ct2.includes('text/html') || (/^[{<]/.test(tx2) && /quota|"error":|exceeded/i.test(tx2))) {
             return { ok: false, status: r2.status || 403 };
           }
         } catch {

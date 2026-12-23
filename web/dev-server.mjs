@@ -1262,7 +1262,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
                   ? signedUrl
                   : `${signedUrl}&mp4=1&at=${tr.idx}${tr.isAac ? '&acopy=1' : ''}`;
                 extracted.push({
-                  id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${extracted.length}-a${tr.idx}`)}`,
+                  id: `vc-r2-${sidKey(topPost.p.id, `${qual}-a${tr.idx}`)}`,
                   scraperName: 'VIVEK Cloud R2',
                   label: `Audio - ${tr.name}`,
                   quality: qual,
@@ -1278,7 +1278,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
           }
 
           extracted.push({
-            id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${extracted.length}`)}`,
+            id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${langLbl}`)}`,
             scraperName: 'VIVEK Cloud R2',
             label: langLbl,
             quality: qual,
@@ -1330,7 +1330,7 @@ function ffprobeAudioTracks(mediaUrl, fallbackLabel = '') {
     execFile(
       'ffprobe',
       ['-v', 'error', '-seekable', '0', '-analyzeduration', '300000', '-probesize', '300000', '-select_streams', 'a', '-show_entries', 'stream=codec_name:stream_tags=language', '-of', 'json', mediaUrl],
-      { timeout: 5500 },
+      { timeout: 8000 },
       (err, stdout) => {
         if (err || !stdout) { resolve([]); return; }
         try {
@@ -1758,7 +1758,7 @@ const server = http.createServer(async (req, res) => {
       const CHUNK = 524288;
       const CONC = 4;
       const fetchChunk = async (sByte, eByte) => {
-        const hdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': CHROME_UA, Range: eByte >= sByte ? `bytes=${sByte}-${eByte}` : `bytes=${sByte}-${sByte + CHUNK - 1}` };
+        const hdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': UPSTREAM_UAS[0], Range: eByte >= sByte ? `bytes=${sByte}-${eByte}` : `bytes=${sByte}-${sByte + CHUNK - 1}` };
         for (let t = 0; t < 4; t += 1) {
           if (finished) return null;
           try {
@@ -2727,13 +2727,20 @@ function parseSourcesFromResp(resp) {
 function buildMergedResp(resps) {
   const seenUrls = new Set();
   const seenIds = new Set();
+  const seenKeys = new Set();
   const merged = [];
   for (const r of resps) {
     for (const s of parseSourcesFromResp(r)) {
       if (!s?.url || seenUrls.has(s.url)) continue;
       if (s.id && seenIds.has(s.id)) continue;
+      const atM = String(s.url).match(/[?&]at=(\d+)/);
+      const semKey = /\/api\/media\?/i.test(s.url)
+        ? `${s.scraperName || ''}|${s.label || ''}|${s.quality || ''}|${atM ? atM[1] : '0'}|${/[?&]mp4=1/.test(s.url) ? 'mp4' : 'raw'}`
+        : '';
+      if (semKey && seenKeys.has(semKey)) continue;
       seenUrls.add(s.url);
       if (s.id) seenIds.add(s.id);
+      if (semKey) seenKeys.add(semKey);
       merged.push(s);
     }
   }
