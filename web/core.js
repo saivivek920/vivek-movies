@@ -1496,6 +1496,27 @@ async function sync4kBadges(items = [], signal = null) {
   }
 }
 
+async function fetch4kStreamSources(ctx, signal = null) {
+  if (!ctx || !ctx.id || ctx.type === 'live') return [];
+  const qs = new URLSearchParams({
+    type: ctx.type === 'tv' ? 'tv' : 'movie',
+    tmdb_id: String(ctx.id),
+    title: ctx.title || '',
+    originalTitle: ctx.originalTitle || '',
+    year: String(ctx.year || '').slice(0, 4),
+    season: String(ctx.season || '1'),
+    episode: String(ctx.episode || '1'),
+  });
+  try {
+    const res = await apiFetch(`${SERVER_ORIGIN}/api/4k-stream?${qs.toString()}`, { signal, headers: { Accept: 'application/json' } });
+    if (!res.ok) return [];
+    const txt = await res.text();
+    return parseSourcePayload(txt, []);
+  } catch {
+    return [];
+  }
+}
+
 const cinemetaCache = new Map();
 async function fetchCinemeta(type, imdbId, signal = null) {
   if (!imdbId || !/^tt\d{5,12}$/.test(imdbId)) return null;

@@ -437,8 +437,8 @@ function resolveDownloadFile(name) {
 const PROXY_RULES = [
   { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', fallbackTarget: ZAKA_HOST + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
   { prefix: '/api/provide/vod/', target: 'https://cj.lziapi.com/api.php/provide/vod/', ttl: 15 * 60 * 1000 },
-  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 45 * 60 * 1000 },
-  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 45 * 60 * 1000 },
+  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 8 * 60 * 1000 },
+  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 8 * 60 * 1000 },
 ];
 
 function sendJsonError(req, res, status, code, extraHeaders = {}) {
@@ -1961,6 +1961,55 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  /* Non-blocking 4K & Cloud Mirror Stream Fetcher (/api/4k-stream) */
+  if (url.pathname === '/api/4k-stream') {
+    if (!requireApiGuard(req, res, 'stream4k', 120)) return;
+    const type = url.searchParams.get('type') === 'tv' ? 'tv' : 'movie';
+    const tmdbId = url.searchParams.get('tmdb_id') || url.searchParams.get('id') || '';
+    const title = url.searchParams.get('title') || '';
+    const originalTitle = url.searchParams.get('originalTitle') || '';
+    const year = url.searchParams.get('year') || '';
+    const season = url.searchParams.get('season') || '1';
+    const episode = url.searchParams.get('episode') || '1';
+    const relCheck = await isTmdbTitleReleased(type, tmdbId, season, episode);
+    if (!relCheck.released) {
+      const payload = Buffer.from('{"sources":[],"unreleased":true}', 'utf8');
+      res.writeHead(200, apiHeaders(req, { 'content-type': 'application/json; charset=utf-8' }));
+      res.end(payload);
+      return;
+    }
+    const cacheKey = `s4k:${type}:${tmdbId}:${season}:${episode}`;
+    try {
+      const data = await apiCache.getOrLoad(cacheKey, 8 * 60 * 1000, async () => {
+        const cachedMeta = /^\d+$/.test(String(tmdbId || '')) ? apiCache.store.get(`rel:${type}:${tmdbId}`)?.val : null;
+        const hdRes = await resolveHdhub4uStreams(
+          {
+            type,
+            tmdbId,
+            title: cachedMeta?.title || cachedMeta?.name || title,
+            originalTitle: cachedMeta?.original_title || cachedMeta?.original_name || originalTitle,
+            year: String(cachedMeta?.release_date || cachedMeta?.first_air_date || '').slice(0, 4) || year,
+            season,
+            episode,
+          },
+          { signMediaUrl, maxItems: 6 },
+        ).catch(() => ({ sources: [] }));
+        return { sources: hdRes?.sources || [], has4k: Boolean(hdRes?.has4k) };
+      });
+      if (!data.sources?.length) apiCache.store.delete(cacheKey);
+      const body = Buffer.from(JSON.stringify(data), 'utf8');
+      res.writeHead(200, apiHeaders(req, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(body.length),
+        'cache-control': data.sources?.length ? 'private, max-age=180' : 'no-store',
+      }));
+      res.end(body);
+    } catch {
+      sendJsonError(req, res, 502, 'stream4k_failed');
+    }
+    return;
+  }
+
   /* Fast Batch 4K Badge Checker against 13k-title Archive Index (/api/hd-badges?items=...) */
   if (url.pathname === '/api/hd-badges') {
     if (!requireApiGuard(req, res, 'badges', 360)) return;
@@ -2419,12 +2468,12 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
                   } else {
                     good.push(res);
                   }
-                  if ((p4Success && (hdDone || (!has4kTitle && mbDone))) || (hdDone && p4Done)) {
+                  if ((p4Success && (hdDone || mbDone)) || (hdDone && p4Done)) {
                     finish();
                     return;
                   }
                   if (!graceTimer) {
-                    graceTimer = setTimeout(finish, has4kTitle ? 5200 : (p4Success ? 400 : 2800));
+                    graceTimer = setTimeout(finish, p4Success ? 550 : 2200);
                   }
                 }
                 if (res && isUnreleasedResp(res)) unrel = res;

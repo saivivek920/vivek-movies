@@ -2841,6 +2841,24 @@ const Player = {
         try { pv.pause(); pv.remove(); } catch {}
       }
       this.playStream(this.pickDefault());
+      if (ctx.type !== 'live' && typeof fetch4kStreamSources === 'function' && !(this.streams || []).some((s) => (s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || '')))) {
+        fetch4kStreamSources(ctx, this.loadCtrl.signal).then((extra) => {
+          if (seq !== this.loadSeq || !this.el || !Array.isArray(extra) || !extra.length) return;
+          const seenUrls = new Set((this.streams || []).map((s) => s.url));
+          let added4k = false;
+          for (const s of extra) {
+            if (s && s.url && !seenUrls.has(s.url)) {
+              seenUrls.add(s.url);
+              this.streams.push(s);
+              if ((s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''))) added4k = true;
+            }
+          }
+          if (added4k) {
+            Quality.set(ctx.id, '4K');
+            this.updateQualityLabel?.();
+          }
+        }).catch(() => {});
+      }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       if (seq === this.loadSeq && this.el) {
@@ -2926,9 +2944,10 @@ const Player = {
     }
 
     /* Watchdog stays active until real playback advances, catching post-metadata / seek hangs */
-    const startLimitMs = (stream.height || 0) >= 2000 ? 6000 : 5500;
+    const isRemuxStream = /[?&]mp4=1\b/.test(stream.url || '');
+    const startLimitMs = isRemuxStream ? 10000 : ((stream.height || 0) >= 2000 ? 7500 : 5500);
     this.watchdogTimer = setTimeout(() => {
-      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 4500)) {
+      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 6500)) {
         this.fallback();
       }
     }, startLimitMs);
@@ -3065,7 +3084,7 @@ const Player = {
     ) {
       targetStream = {
         ...stream,
-        url: `${stream.url}&mp4=1${curSec > 2 ? `&ss=${curSec}` : ''}`,
+        url: `${stream.url}&mp4=1${curSec > 15 ? `&ss=${curSec}` : ''}`,
         audioWarn: false,
         audioCodec: 'aac',
       };
