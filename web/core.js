@@ -848,6 +848,17 @@ function groupByAudio(streams, ctx = null) {
     .map((s) => ({ stream: s, info: audioInfo(s, ctx) }));
 
   const hasNonEnglishTrack = rawEntries.some((e) => e.info.lang.toLowerCase() !== 'english');
+  const splitLangNames = new Set(
+    rawEntries
+      .map((e) => e.info.lang.toLowerCase())
+      .filter((l) => l && !l.includes('/')),
+  );
+  const hasAnySplitOfCompound = (lang) =>
+    lang.includes('/') &&
+    lang
+      .split('/')
+      .map((x) => x.trim().toLowerCase())
+      .some((part) => splitLangNames.has(part));
   const shouldSuppressFalseEnglish =
     !englishLikelyVerified &&
     INDIAN_LANGS.has(origCode);
@@ -855,6 +866,7 @@ function groupByAudio(streams, ctx = null) {
   const map = new Map();
   rawEntries.forEach(({ stream, info }) => {
     let fixedInfo = info;
+    if (hasAnySplitOfCompound(fixedInfo.lang)) return;
     if (shouldSuppressFalseEnglish && fixedInfo.lang.toLowerCase() === 'english') {
       if (hasNonEnglishTrack) return; /* Drop bogus duplicate English slot when real Indian tracks exist */
       if (origName) {

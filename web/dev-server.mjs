@@ -1564,11 +1564,14 @@ const server = http.createServer(async (req, res) => {
         upHdrs.Referer = refPool[refIdx % refPool.length];
       }
       const isSignedS3Get = method === 'HEAD' && /X-Amz-Signature=/i.test(u.search);
+      const isSynthRange = method === 'GET' && !req.headers.range && resumeOffset === 0 && /X-Amz-Signature=/i.test(u.search);
       const upMethod = isSignedS3Get ? 'GET' : method;
       if (resumeOffset > 0) {
         upHdrs.Range = `bytes=${resumeOffset}-`;
       } else if (isSignedS3Get) {
         upHdrs.Range = 'bytes=0-0';
+      } else if (isSynthRange) {
+        upHdrs.Range = 'bytes=0-';
       } else {
         if (req.headers.range) upHdrs.Range = req.headers.range;
         if (req.headers['if-range']) upHdrs['If-Range'] = req.headers['if-range'];
@@ -1617,19 +1620,20 @@ const server = http.createServer(async (req, res) => {
             };
             const cr = String(upRes.headers['content-range'] || '');
             const totalM = cr.match(/\/(\d+)$/);
-            const outSt = isSignedS3Get && st === 206 ? 200 : st;
+            const outSt = (isSignedS3Get || isSynthRange) && st === 206 ? 200 : st;
             if (dlName && outSt >= 200 && outSt < 300) {
               outHdrs['content-disposition'] = `attachment; filename="${dlName}"`;
             }
-            if (isSignedS3Get && totalM) {
+            if ((isSignedS3Get || isSynthRange) && totalM) {
               outHdrs['content-length'] = totalM[1];
+              if (dlName && !req.headers.range) expectedTotal = Number(totalM[1]) || 0;
             } else if (upRes.headers['content-length']) {
               outHdrs['content-length'] = upRes.headers['content-length'];
               if (dlName && !req.headers.range && st === 200) {
                 expectedTotal = Number(upRes.headers['content-length']) || 0;
               }
             }
-            if (!isSignedS3Get && upRes.headers['content-range']) outHdrs['content-range'] = upRes.headers['content-range'];
+            if (!isSignedS3Get && !isSynthRange && upRes.headers['content-range']) outHdrs['content-range'] = upRes.headers['content-range'];
             if (upRes.headers.etag) outHdrs.etag = upRes.headers.etag;
             if (!res.headersSent) res.writeHead(outSt, outHdrs);
             if (method === 'HEAD') {
