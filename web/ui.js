@@ -1733,25 +1733,40 @@ function openPhotoLightbox(photoUrl) {
   document.body.appendChild(ov);
 }
 
-function buildVlcHref(rawUrl) {
-  const abs = String(rawUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${rawUrl}` : String(rawUrl || '');
+function buildVlcHref(rawUrl, chooseAny = false) {
+  let abs = String(rawUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${rawUrl}` : String(rawUrl || '');
   if (!abs) return '';
+  if (/\/api\/media\?m=/i.test(abs) && !/[?&]direct=1\b/i.test(abs)) {
+    abs += '&direct=1';
+  }
   if (/Android/i.test(navigator.userAgent) || NATIVE) {
     const scheme = abs.startsWith('http://') ? 'http' : 'https';
-    return `intent://${abs.replace(/^https?:\/\//i, '')}#Intent;scheme=${scheme};package=org.videolan.vlc;type=video/*;end`;
+    const pkgPart = chooseAny ? 'action=android.intent.action.VIEW;' : 'package=org.videolan.vlc;';
+    return `intent://${abs.replace(/^https?:\/\//i, '')}#Intent;${pkgPart}scheme=${scheme};type=video/*;end`;
   }
   return `vlc://${abs}`;
 }
 
-function openExternalVlc(rawUrl, title = '') {
-  const abs = String(rawUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${rawUrl}` : String(rawUrl || '');
+function openExternalVlc(rawOrStream, title = '', chooseAny = false) {
+  const chosenUrl = rawOrStream && typeof rawOrStream === 'object'
+    ? (rawOrStream.extUrl || rawOrStream.url || '')
+    : String(rawOrStream || '');
+  let abs = String(chosenUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${chosenUrl}` : String(chosenUrl || '');
   if (!abs) return;
-  if (NATIVE && window.VivekNative && typeof window.VivekNative.openExternal === 'function') {
+  if (/\/api\/media\?m=/i.test(abs) && !/[?&]direct=1\b/i.test(abs)) {
+    abs += '&direct=1';
+  }
+  if (NATIVE && window.VivekNative) {
     try {
-      if (window.VivekNative.openExternal(abs, String(title || 'VIVEK CINEMA'))) return;
+      if (chooseAny && typeof window.VivekNative.openChooser === 'function') {
+        if (window.VivekNative.openChooser(abs, String(title || 'VIVEK CINEMA'))) return;
+      }
+      if (!chooseAny && typeof window.VivekNative.openExternal === 'function') {
+        if (window.VivekNative.openExternal(abs, String(title || 'VIVEK CINEMA'))) return;
+      }
     } catch {}
   }
-  const href = buildVlcHref(abs);
+  const href = buildVlcHref(abs, chooseAny);
   if (!href) return;
   if (/Android/i.test(navigator.userAgent) || NATIVE) window.location.href = href;
   else window.open(href, '_blank', 'noopener');
@@ -4575,14 +4590,24 @@ const Player = {
           ? [{ label: 'Download Options', right: 'MP4 ›', run: () => openDownloadModal(this.ctx, this.streams) }]
           : []),
         ...(this.current?.url
-          ? [{
-              label: 'Open in VLC Player',
-              right: 'External ›',
-              run: () => {
-                try { this.video?.pause(); } catch {}
-                openExternalVlc(this.current.url, this.ctx?.title || '');
+          ? [
+              {
+                label: 'Open in VLC Player',
+                right: 'External ›',
+                run: () => {
+                  try { this.video?.pause(); } catch {}
+                  openExternalVlc(this.current, this.ctx?.title || '', false);
+                },
               },
-            }]
+              {
+                label: 'Open in Any Player (MX / Nova)',
+                right: 'Chooser ›',
+                run: () => {
+                  try { this.video?.pause(); } catch {}
+                  openExternalVlc(this.current, this.ctx?.title || '', true);
+                },
+              },
+            ]
           : []),
       ],
       `<div class="sheet__slider-row">
@@ -4699,8 +4724,8 @@ const Player = {
         run: () => {
           if (needsVlc4k) {
             try { this.video?.pause(); } catch {}
-            toast('Opening 4K in VLC Player...');
-            openExternalVlc(s.url, this.ctx?.title || '');
+            toast('Opening 4K in VLC / External Player...');
+            openExternalVlc(s, this.ctx?.title || '', false);
             return;
           }
           this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true });

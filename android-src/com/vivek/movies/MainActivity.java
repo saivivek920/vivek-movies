@@ -90,32 +90,33 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean launchVideoInVlc(String mediaUrl, String title) {
+    private boolean launchVideoInVlc(String mediaUrl, String title, boolean chooseAny) {
         if (mediaUrl == null || mediaUrl.isEmpty()) return false;
-        try {
-            Intent vlc = new Intent(Intent.ACTION_VIEW);
-            vlc.setDataAndType(Uri.parse(mediaUrl), "video/*");
-            vlc.setPackage("org.videolan.vlc");
-            if (title != null && !title.isEmpty()) {
-                vlc.putExtra("title", title);
-            }
-            vlc.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(vlc);
-            return true;
-        } catch (Exception ignored) {
+        if (!chooseAny) {
             try {
-                Intent gen = new Intent(Intent.ACTION_VIEW);
-                gen.setDataAndType(Uri.parse(mediaUrl), "video/*");
+                Intent vlc = new Intent(Intent.ACTION_VIEW);
+                vlc.setDataAndType(Uri.parse(mediaUrl), "video/*");
+                vlc.setPackage("org.videolan.vlc");
                 if (title != null && !title.isEmpty()) {
-                    gen.putExtra("title", title);
+                    vlc.putExtra("title", title);
                 }
-                Intent chooser = Intent.createChooser(gen, "Play 4K in VLC / External Player");
-                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(chooser);
+                vlc.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(vlc);
                 return true;
-            } catch (Exception ignored2) {
-                return false;
+            } catch (Exception ignored) {}
+        }
+        try {
+            Intent gen = new Intent(Intent.ACTION_VIEW);
+            gen.setDataAndType(Uri.parse(mediaUrl), "video/*");
+            if (title != null && !title.isEmpty()) {
+                gen.putExtra("title", title);
             }
+            Intent chooser = Intent.createChooser(gen, "Play 4K in VLC / External Player");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(chooser);
+            return true;
+        } catch (Exception ignored2) {
+            return false;
         }
     }
 
@@ -160,7 +161,12 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean openExternal(String url, String title) {
-            return launchVideoInVlc(url, title);
+            return launchVideoInVlc(url, title, false);
+        }
+
+        @JavascriptInterface
+        public boolean openChooser(String url, String title) {
+            return launchVideoInVlc(url, title, true);
         }
     }
 
@@ -176,7 +182,7 @@ public class MainActivity extends Activity {
             }
             if ("vlc".equals(scheme)) {
                 String clean = url.replaceFirst("^vlc://", "");
-                return launchVideoInVlc(clean, "");
+                return launchVideoInVlc(clean, "", false);
             }
             if ("intent".equals(scheme)) {
                 try {
@@ -187,7 +193,7 @@ public class MainActivity extends Activity {
                         return true;
                     } catch (Exception notInstalled) {
                         Uri data = intent.getData();
-                        if (data != null && launchVideoInVlc(data.toString(), "")) {
+                        if (data != null && launchVideoInVlc(data.toString(), "", false)) {
                             return true;
                         }
                         String pkg = intent.getPackage();

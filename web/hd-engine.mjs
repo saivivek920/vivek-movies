@@ -396,26 +396,42 @@ async function probeMediaRange(url, referer = '') {
     }
     if ((res.status === 206 || res.status === 200) && !ct.includes('text/html') && !ct.includes('application/json') && !ct.includes('image/')) {
       const finalUrl = res.url || url;
-      /* Verify workers.dev Google Drive proxies against mid-file downloadQuotaExceeded */
+      const isDirectCdn = /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.com/i.test(finalUrl);
+      let noRefOk = isDirectCdn;
+      /* Verify workers.dev Google Drive proxies against mid-file quota AND VLC no-Referer 403s */
       if (/\.workers\.dev\b/i.test(finalUrl) && totalSize > 4 * 1024 * 1024) {
         const ctrl2 = new AbortController();
         const t2 = setTimeout(() => ctrl2.abort(), 3500);
         try {
-          const r2 = await fetch(finalUrl, {
-            method: 'GET',
-            signal: ctrl2.signal,
-            redirect: 'follow',
-            headers: {
-              'User-Agent': CHROME_UA,
-              'Range': 'bytes=2097152-2098175',
-              ...(referer ? { Referer: referer } : {}),
-            },
-          });
+          const [r2, rVlc] = await Promise.all([
+            fetch(finalUrl, {
+              method: 'GET',
+              signal: ctrl2.signal,
+              redirect: 'follow',
+              headers: {
+                'User-Agent': CHROME_UA,
+                'Range': 'bytes=2097152-2098175',
+                ...(referer ? { Referer: referer } : {}),
+              },
+            }),
+            fetch(finalUrl, {
+              method: 'GET',
+              signal: ctrl2.signal,
+              redirect: 'follow',
+              headers: { 'User-Agent': 'VLC/3.5.4 LibVLC/3.0.18', 'Range': 'bytes=0-1023' },
+            }).catch(() => null),
+          ]);
           const ct2 = String(r2.headers.get('content-type') || '').toLowerCase();
           const b2 = Buffer.from(await r2.arrayBuffer());
           const tx2 = b2.toString('utf8', 0, Math.min(b2.length, 256)).trimStart();
           if (r2.status >= 400 || ct2.includes('json') || ct2.includes('text/html') || (/^[{<]/.test(tx2) && /quota|"error":|exceeded/i.test(tx2))) {
             return { ok: false, status: r2.status || 403 };
+          }
+          const vlcCt = String(rVlc?.headers?.get?.('content-type') || '').toLowerCase();
+          noRefOk = Boolean(rVlc && (rVlc.status === 206 || rVlc.status === 200) && !vlcCt.includes('text/html') && !vlcCt.includes('application/json'));
+          try { await rVlc?.body?.cancel(); } catch {}
+          if (!noRefOk) {
+            return { ok: false, status: rVlc?.status || 403 };
           }
         } catch {
           return { ok: false };
@@ -423,7 +439,7 @@ async function probeMediaRange(url, referer = '') {
           clearTimeout(t2);
         }
       }
-      return { ok: true, status: res.status, url: finalUrl, size: totalSize, ct };
+      return { ok: true, status: res.status, url: finalUrl, size: totalSize, ct, noRefOk };
     }
     return { ok: false, status: res.status };
   } catch {
@@ -757,6 +773,7 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
           return {
             url: probe.url,
             signedUrl: signMediaUrl ? signMediaUrl(probe.url) : probe.url,
+            extUrl: probe.noRefOk ? probe.url : '',
             quality: qNum >= 2160 ? '4K' : `${qNum}p`,
             height: qNum,
             size: probe.size || 0,
@@ -788,6 +805,7 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
     const primaryLang = v.langs[0] || 'Original';
     sources.push({
       url: v.signedUrl,
+      ...(v.extUrl ? { extUrl: v.extUrl } : {}),
       type: 'mp4',
       quality: v.quality,
       label: `Cloud - ${primaryLang}`,

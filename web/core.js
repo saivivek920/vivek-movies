@@ -974,6 +974,7 @@ function parseSourcePayload(text, acc) {
       : [];
     acc.push({
       url: cleanUrl,
+      extUrl: s.extUrl ? absStreamUrl(s.extUrl) : '',
       compAudioUrl: s.compAudioUrl ? absStreamUrl(s.compAudioUrl) : '',
       type: /\.m3u8(\?|$)/i.test(cleanUrl) || /\/api\/hls\?/i.test(cleanUrl) || s.type === 'hls' ? 'hls' : 'mp4',
       label: s.label || s.scraperName || 'Original',

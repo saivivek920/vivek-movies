@@ -1629,6 +1629,28 @@ const server = http.createServer(async (req, res) => {
     const dlExt = /\.mkv(?:["\s?&#]|$)/i.test(decodedTarget) ? '.mkv' : '.mp4';
     const dlName = rawDl ? (/\.(mp4|mkv|webm)$/i.test(rawDl) ? rawDl : `${rawDl}${dlExt}`) : '';
     const wantRemuxMp4 = url.searchParams.get('mp4') === '1' && !dlName && req.method !== 'HEAD';
+    const reqUa = String(req.headers['user-agent'] || '');
+    const isNativeExtPlayer =
+      !req.headers.origin &&
+      (url.searchParams.get('direct') === '1' || /\b(?:VLC|LibVLC|MXPlayer|ExoPlayer|mpv|Kodi|Nova|JustVideoPlayer|stagefright|Lavf)\b/i.test(reqUa)) &&
+      !/Lavf/i.test(reqUa);
+    if (
+      req.method === 'GET' &&
+      !dlName &&
+      !wantRemuxMp4 &&
+      isNativeExtPlayer &&
+      /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.com/i.test(targetHost)
+    ) {
+      res.writeHead(302, {
+        location: target,
+        'cache-control': 'no-store',
+        'access-control-allow-origin': '*',
+        'referrer-policy': 'no-referrer',
+      });
+      res.end();
+      return;
+    }
+
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
     const refPool = ['https://movieboxhd.net/', 'https://123movienow.cc/', 'https://gamerxyt.com/'];
     const retryableBlock = new Set([403, 426, 429, 451]);
@@ -1956,6 +1978,8 @@ const server = http.createServer(async (req, res) => {
         pipeFrom(target, 0, 2, 0, 0);
         return;
       }
+      const endByte = (reqEndByte >= reqStartByte && reqEndByte < totalSize) ? reqEndByte : (totalSize - 1);
+      const expectedLen = Math.max(1, endByte - reqStartByte + 1);
       let outCt = firstRes.headers.get('content-type') || 'video/x-matroska';
       const firstCd = firstRes.headers.get('content-disposition') || '';
       if (/octet-stream/i.test(outCt)) {
@@ -1964,8 +1988,8 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(206, {
         'content-type': outCt,
         'accept-ranges': 'bytes',
-        'content-range': `bytes ${reqStartByte}-${totalSize - 1}/${totalSize}`,
-        'content-length': String(totalSize - reqStartByte),
+        'content-range': `bytes ${reqStartByte}-${endByte}/${totalSize}`,
+        'content-length': String(expectedLen),
         'access-control-allow-origin': '*',
         'cache-control': 'private, max-age=1800',
         'referrer-policy': 'no-referrer',
@@ -1975,11 +1999,11 @@ const server = http.createServer(async (req, res) => {
       let cursor = reqStartByte + CHUNK;
       let nextBatchP = null;
       const enqueueNext = () => {
-        if (finished || cursor >= totalSize) return null;
+        if (finished || cursor > endByte) return null;
         const b = [];
-        for (let i = 0; i < CONC && cursor < totalSize; i += 1) {
+        for (let i = 0; i < CONC && cursor <= endByte; i += 1) {
           const sB = cursor;
-          const eB = Math.min(totalSize - 1, sB + CHUNK - 1);
+          const eB = Math.min(endByte, sB + CHUNK - 1);
           b.push(fetchChunk(sB, eB));
           cursor = eB + 1;
         }
@@ -1988,15 +2012,21 @@ const server = http.createServer(async (req, res) => {
       nextBatchP = enqueueNext();
 
       let streamedFirst = 0;
+      const firstTargetLen = Math.min(CHUNK, expectedLen);
       const rdr = firstRes.body.getReader();
       try {
         while (!finished) {
           const { done, value } = await rdr.read();
           if (done) break;
           if (value && value.byteLength) {
-            streamedFirst += value.byteLength;
-            if (!res.write(value)) {
+            const take = streamedFirst + value.byteLength > expectedLen ? value.subarray(0, expectedLen - streamedFirst) : value;
+            streamedFirst += take.byteLength;
+            if (take.byteLength && !res.write(take)) {
               await new Promise((resolve) => res.once('drain', resolve));
+            }
+            if (streamedFirst >= expectedLen) {
+              try { await rdr.cancel(); } catch {}
+              break;
             }
           }
         }
@@ -2004,7 +2034,12 @@ const server = http.createServer(async (req, res) => {
         if (!finished) { finished = true; res.end(); }
         return;
       }
-      if (!finished && streamedFirst < Math.min(CHUNK, totalSize - reqStartByte)) {
+      if (!finished && streamedFirst < firstTargetLen) {
+        finished = true;
+        res.end();
+        return;
+      }
+      if (!finished && streamedFirst >= expectedLen) {
         finished = true;
         res.end();
         return;
@@ -2034,7 +2069,7 @@ const server = http.createServer(async (req, res) => {
 
     const edgeUntil = (!EDGE_MODE && EDGE_URL && targetHost) ? (edgeMediaHosts.get(targetHost) || 0) : 0;
     const isInternalFf = /Lavf/i.test(String(req.headers['user-agent'] || ''));
-    const useParallelR2 = !dlName && !isInternalFf && method === 'GET' && Boolean(openRangeMatch) && /r2\.cloudflarestorage\.com/i.test(targetHost || '');
+    const useParallelR2 = !dlName && !isInternalFf && method === 'GET' && (Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 524288)) && /r2\.cloudflarestorage\.com/i.test(targetHost || '');
     if (useParallelR2) {
       void pipeParallelR2(target);
     } else if (edgeUntil > Date.now()) {
@@ -2405,6 +2440,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const cacheKey = `s4k:${type}:${tmdbId}:${season}:${episode}`;
+    if (url.searchParams.get('fresh') === '1') apiCache.store.delete(cacheKey);
     try {
       const data = await apiCache.getOrLoad(cacheKey, 8 * 60 * 1000, async () => {
         const cachedMeta = /^\d+$/.test(String(tmdbId || '')) ? apiCache.store.get(`rel:${type}:${tmdbId}`)?.val : null;
@@ -2422,7 +2458,11 @@ const server = http.createServer(async (req, res) => {
         ).catch(() => ({ sources: [] }));
         return { sources: hdRes?.sources || [], has4k: Boolean(hdRes?.has4k) };
       });
-      if (!data.sources?.length) apiCache.store.delete(cacheKey);
+      if (!data.sources?.length) {
+        apiCache.store.delete(cacheKey);
+      } else if (data.sources.some((s) => /\.workers\.dev\b/i.test(String(s.extUrl || '')))) {
+        apiCache.store.set(cacheKey, { val: data, exp: Date.now() + 90 * 1000 });
+      }
       const body = Buffer.from(JSON.stringify(data), 'utf8');
       res.writeHead(200, apiHeaders(req, {
         'content-type': 'application/json; charset=utf-8',
