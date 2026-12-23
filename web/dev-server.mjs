@@ -539,15 +539,21 @@ async function getMbCookie() {
     return arr.map((x) => String(x).split(';')[0]).filter(Boolean).join('; ');
   };
   try {
-    const r = await mbRequest('https://h5.aoneroom.com/wefeed-h5-bff/web/home', { timeoutMs: 4500 });
-    let ck = extractCk(r);
-    if (!ck) {
-      const r2 = await mbRequest('https://h5.aoneroom.com/wefeed-h5-bff/app/get-latest-app-pkgs?appName=moviebox', {
+    const ck = await Promise.any([
+      mbRequest('https://h5.aoneroom.com/wefeed-h5-bff/web/home', { timeoutMs: 3800 }).then((r) => {
+        const c = extractCk(r);
+        if (!c) throw new Error('empty');
+        return c;
+      }),
+      mbRequest('https://h5-api.aoneroom.com/wefeed-h5api-bff/app/get-latest-app-pkgs?appName=moviebox', {
         headers: { Origin: 'https://h5.aoneroom.com', Referer: 'https://h5.aoneroom.com/' },
-        timeoutMs: 4500,
-      }).catch(() => null);
-      ck = extractCk(r2);
-    }
+        timeoutMs: 3800,
+      }).then((r) => {
+        const c = extractCk(r);
+        if (!c) throw new Error('empty');
+        return c;
+      }),
+    ]).catch(() => '');
     if (ck) {
       mbCookieCache = { val: ck, exp: Date.now() + 3 * 3600 * 1000 };
       return ck;
@@ -845,7 +851,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       const fetchOneDp = async (dp) => {
         const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
         const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
-        let st = await tryFetch(`${H5}${qPath}`, hdr, 3800);
+        let st = await tryFetch(`${H5}${qPath}`, hdr, 5200);
         if (!st.length) {
           st = await tryFetch(`https://movieboxhd.net${qPath}`, { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, 3200);
         }
@@ -860,7 +866,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       })();
       const foundStreams = await Promise.race([
         workP,
-        new Promise((resolve) => setTimeout(() => resolve([]), 5500)),
+        new Promise((resolve) => setTimeout(() => resolve([]), 6500)),
       ]);
       return { dub: d, streams: foundStreams };
     }),
@@ -1411,6 +1417,7 @@ const server = http.createServer(async (req, res) => {
     }
     const sp = url.searchParams;
     const edgeKey = `edge:${sp.get('type') || 'movie'}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`;
+    if (sp.get('fresh') === '1') apiCache.store.delete(edgeKey);
     const hasUrls = (r) => Boolean(r && r.status === 200 && r.body && r.body.includes('"url"'));
     const isUnrel = (r) => Boolean(r && r.status === 200 && r.body && r.body.includes('"unreleased":true'));
     const result = await apiCache.getOrLoad(edgeKey, 45 * 60 * 1000, async () => {
@@ -1425,50 +1432,52 @@ const server = http.createServer(async (req, res) => {
       const p1 = resolveDirectMovieBox(eCtx).catch(() => null);
       const p2 = fetchWithRetry(`${UP}/api/cinemaos-extract?${sp.toString()}`, 6500).catch(() => null);
       const p3 = resolveM4uVcloud(eCtx).catch(() => null);
+      Promise.allSettled([p1, p3, p2]).then((settled) => {
+        const merged = buildMergedResp(settled.map((x) => (x.status === 'fulfilled' ? x.value : null)));
+        if (merged && hasUrls(merged)) {
+          apiCache.store.set(edgeKey, { val: merged, exp: Date.now() + 45 * 60 * 1000 });
+        }
+      }).catch(() => {});
       const first = await new Promise((resolve) => {
         let done = 0;
         let settled = false;
-        let fallbackDirect = null;
-        let r2Backup = null;
+        let r1 = null;
+        let r2 = null;
+        let r3 = null;
         let graceTimer = null;
-        const finish = (r) => {
+        const finish = () => {
+          if (settled) return;
           settled = true;
           clearTimeout(graceTimer);
-          resolve(r);
+          resolve(buildMergedResp([r1, r3, r2]) || null);
         };
-        p2.then((r) => {
-          if (hasUrls(r)) {
-            if (!settled) finish(r);
-            else apiCache.set(edgeKey, r, 45 * 60 * 1000);
-            return;
-          }
-          done += 1;
-          if (!settled) {
-            if (fallbackDirect) finish(fallbackDirect);
-            else if (done >= 3) finish(r2Backup || null);
-          }
-        });
         p1.then((r) => {
           if (isUnrel(r)) {
-            if (!settled) finish(r);
+            if (!settled) { settled = true; clearTimeout(graceTimer); resolve(r); }
             return;
           }
-          if (hasUrls(r)) {
-            fallbackDirect = r;
-            done += 1;
-            if (!settled) {
-              if (done >= 3) finish(r);
-              else graceTimer = setTimeout(() => finish(fallbackDirect), 350);
-            }
-            return;
-          }
+          if (hasUrls(r)) r1 = r;
           done += 1;
-          if (!settled && done >= 3) finish(fallbackDirect || r2Backup || null);
+          if (!settled) {
+            if (done >= 3 || (r1 && done >= 2)) finish();
+            else if (r1 && !graceTimer) graceTimer = setTimeout(finish, 300);
+          }
         });
         p3.then((r) => {
-          if (hasUrls(r)) r2Backup = r;
+          if (hasUrls(r)) r3 = r;
           done += 1;
-          if (!settled && done >= 3) finish(fallbackDirect || r2Backup || null);
+          if (!settled) {
+            if (done >= 3 || (r1 && r3)) finish();
+            else if (r3 && !graceTimer) graceTimer = setTimeout(finish, 600);
+          }
+        });
+        p2.then((r) => {
+          if (hasUrls(r)) r2 = r;
+          done += 1;
+          if (!settled) {
+            if (done >= 3) finish();
+            else if (r2 && !graceTimer) graceTimer = setTimeout(finish, 1800);
+          }
         });
       });
       return first || { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
