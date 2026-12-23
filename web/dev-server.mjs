@@ -781,26 +781,31 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const mbCookie = await mbCookieP;
 
   let dubs = [];
-  try {
-    const detRes = await mbRequest(`${H5_API}/wefeed-h5api-bff/detail?detailPath=${encodeURIComponent(hit.detailPath)}`, {
-      headers: baseHeaders,
-      timeoutMs: 6500,
-    });
-    if (detRes.status === 200) {
-      const detJson = JSON.parse(detRes.body.toString('utf8'));
-      const subj = detJson?.data?.subject;
-      const subjDur = Number(subj?.duration) || 0;
-      if (kind === 'movie' && targetRuntimeMin >= 60 && subjDur > 0) {
-        const diffRatio = Math.abs(subjDur / 60 - targetRuntimeMin) / targetRuntimeMin;
-        if (diffRatio > 0.30) return null;
+  for (let dTry = 0; dTry < 2; dTry += 1) {
+    try {
+      const detRes = await mbRequest(`${H5_API}/wefeed-h5api-bff/detail?detailPath=${encodeURIComponent(hit.detailPath)}`, {
+        headers: baseHeaders,
+        timeoutMs: 4500,
+      });
+      if (detRes.status === 200) {
+        const detJson = JSON.parse(detRes.body.toString('utf8'));
+        const subj = detJson?.data?.subject;
+        const subjDur = Number(subj?.duration) || 0;
+        if (kind === 'movie' && targetRuntimeMin >= 60 && subjDur > 0) {
+          const diffRatio = Math.abs(subjDur / 60 - targetRuntimeMin) / targetRuntimeMin;
+          if (diffRatio > 0.30) return null;
+        }
+        dubs = subj?.dubs || [];
+        break;
       }
-      dubs = subj?.dubs || [];
+    } catch {
+      /* retry once */
     }
-  } catch {
-    /* fall back to primary hit */
   }
   if (!Array.isArray(dubs) || !dubs.length) {
-    dubs = [{ subjectId: hit.subjectId, lanName: 'Original Audio', detailPath: hit.detailPath }];
+    dubs = Array.isArray(hit.dubs) && hit.dubs.length
+      ? hit.dubs
+      : [{ subjectId: hit.subjectId, lanName: 'Original Audio', detailPath: hit.detailPath }];
   }
 
   /* Keep Original Audio + genuine dubbed tracks in priority order */
@@ -832,45 +837,62 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const se = kind === 'tv' ? reqSeason : 0;
   const ep = kind === 'tv' ? Math.max(1, Number(episode) || 1) : 0;
 
-  const dubResults = await Promise.allSettled(
-    selectedDubs.map(async (d) => {
-      const sid = d.subjectId;
-      const primaryDp = d.detailPath || hit.detailPath;
-      const altDp = sidDetailMap.get(String(sid));
-      const dpCandidates = [primaryDp, ...(altDp && altDp !== primaryDp ? [altDp] : [])];
-      const tryFetch = async (url, customHdr, ms = 3800) => {
-        const r = await mbRequest(url, { headers: customHdr, timeoutMs: ms }).catch(() => null);
-        if (!r || r.status !== 200) return [];
+  const tryMbPlay = async (baseUrl, dp, sid, customHdr, ms = 4200, retryTransient = false) => {
+    const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
+    for (let attempt = 0; attempt < (retryTransient ? 2 : 1); attempt += 1) {
+      const r = await mbRequest(`${baseUrl}${qPath}`, { headers: customHdr, timeoutMs: ms }).catch(() => null);
+      if (r && r.status === 200) {
         try {
           const j = JSON.parse(r.body.toString('utf8'));
           return Array.isArray(j?.data?.streams) ? j.data.streams : [];
         } catch {
           return [];
         }
-      };
-      const fetchOneDp = async (dp) => {
-        const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
-        const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
-        let st = await tryFetch(`${H5}${qPath}`, hdr, 5200);
-        if (!st.length) {
-          st = await tryFetch(`https://movieboxhd.net${qPath}`, { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, 3200);
-        }
-        return st;
-      };
+      }
+      if (attempt === 0 && retryTransient && (!r || r.status === 429 || r.status >= 500)) {
+        await new Promise((res) => setTimeout(res, 250));
+        continue;
+      }
+      break;
+    }
+    return [];
+  };
+
+  let dubResults = await Promise.allSettled(
+    selectedDubs.map(async (d) => {
+      const sid = d.subjectId;
+      const primaryDp = d.detailPath || hit.detailPath;
+      const altDp = sidDetailMap.get(String(sid));
+      const hdrFor = (dp) => ({ Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) });
       const workP = (async () => {
-        let streams = await fetchOneDp(dpCandidates[0]);
-        if (!streams.length && dpCandidates[1]) {
-          streams = await fetchOneDp(dpCandidates[1]);
+        let streams = await tryMbPlay(H5, primaryDp, sid, hdrFor(primaryDp), 4500, true);
+        if (!streams.length && altDp && altDp !== primaryDp) {
+          streams = await tryMbPlay(H5, altDp, sid, hdrFor(altDp), 3800, false);
         }
         return streams;
       })();
       const foundStreams = await Promise.race([
         workP,
-        new Promise((resolve) => setTimeout(() => resolve([]), 6500)),
+        new Promise((resolve) => setTimeout(() => resolve([]), 5500)),
       ]);
       return { dub: d, streams: foundStreams };
     }),
   );
+
+  const anyH5Hits = dubResults.some((r) => r.status === 'fulfilled' && r.value?.streams?.length);
+  if (!anyH5Hits && selectedDubs.length) {
+    dubResults = await Promise.allSettled(
+      selectedDubs.slice(0, 3).map(async (d) => {
+        const sid = d.subjectId;
+        const dp = d.detailPath || hit.detailPath;
+        const streams = await tryMbPlay('https://movieboxhd.net', dp, sid, {
+          Origin: 'https://movieboxhd.net',
+          Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}`,
+        }, 3500, false);
+        return { dub: d, streams };
+      }),
+    );
+  }
 
   const rawList = [];
   let capSeed = null;
