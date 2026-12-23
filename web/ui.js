@@ -2968,8 +2968,14 @@ const Player = {
     this.cleanupCompAv?.();
     const is4kInput = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
     let compStream = null;
-    if (is4kInput && (stream.audioWarn || stream.audioCodec === 'eac3')) {
+    if (stream.compAudioUrl) {
+      compStream = { url: stream.compAudioUrl, type: 'audio', label: stream.label || '' };
+    } else if (is4kInput && (stream.audioWarn || stream.audioCodec === 'eac3')) {
       compStream = this.pickCompanionAacStream?.(stream, this.audioKey) || null;
+      if (!compStream && /\/api\/media\?m=([^&]+)/i.test(stream.url || '')) {
+        const mTok = String(stream.url).match(/\/api\/media\?m=([^&]+)/i)?.[1];
+        if (mTok) compStream = { url: `${SERVER_ORIGIN}/api/audio?m=${mTok}&at=0`, type: 'audio', label: stream.label || '' };
+      }
       if (!compStream) {
         const aacBest = this.pickBestAacStream?.();
         if (aacBest && aacBest.url !== stream.url) {
@@ -2986,7 +2992,7 @@ const Player = {
     this.prevRunwaySec = -1;
     this.runwayDrains = 0;
     this.lastPosAdvancedAt = Date.now();
-    this.ignoreStallUntil = Date.now() + 2500;
+    this.ignoreStallUntil = Date.now() + 3000;
 
     const overlay = $('#poverlay', this.el);
     if (!keep && overlay) {
@@ -2995,36 +3001,17 @@ const Player = {
       if (msg) msg.textContent = `Loading ${stream.quality || 'stream'}...`;
     }
 
-    /* Watchdog stays active until real playback advances, catching post-metadata / seek hangs */
-    const isRemuxStream = /[?&]mp4=1\b/.test(stream.url || '');
+    /* Watchdog only fires on true dead streams, never on transient slow buffering */
+    const startLimitMs = is4kInput ? 12000 : 8500;
     const savedOnOpen = !keep && this.ctx ? Progress.get(this.ctx) : null;
-    if (isRemuxStream && savedOnOpen?.time > 15 && !/[?&]ss=/.test(stream.url || '')) {
-      stream = { ...stream, url: `${stream.url}&ss=${Math.floor(savedOnOpen.time)}` };
-      this.current = stream;
-    }
+    const initSeekSec = keep ? (keep.time || 0) : (savedOnOpen?.t > 10 && (!savedOnOpen.d || savedOnOpen.t / savedOnOpen.d <= 0.96) ? savedOnOpen.t : 0);
     if (compStream) {
-      video.muted = true;
-      /* Synchronously pre-unlock #pCompAv inside user click gesture BEFORE any await */
-      const preAv = document.createElement('video');
-      preAv.id = 'pCompAv';
-      preAv.playsInline = true;
-      preAv.setAttribute('playsinline', '');
-      preAv.setAttribute('webkit-playsinline', '');
-      preAv.preload = 'auto';
-      preAv.muted = Boolean(this.userMuted);
-      preAv.volume = video.volume ?? 1;
-      preAv.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none';
-      preAv.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-      this.el.appendChild(preAv);
-      this.compAv = preAv;
-      Promise.resolve(preAv.play()).catch(() => {});
-      this.attachCompanionAv?.(video, compStream, seqAtStart, preAv);
+      this.mountCompAudio(video, compStream, initSeekSec);
     } else {
       video.muted = Boolean(this.userMuted);
     }
-    const startLimitMs = isRemuxStream ? 12000 : ((stream.height || 0) >= 2000 ? 7500 : 5500);
     this.watchdogTimer = setTimeout(() => {
-      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 6500)) {
+      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 10500)) {
         this.fallback();
       }
     }, startLimitMs);
@@ -3036,11 +3023,7 @@ const Player = {
       this.hideOverlay();
       if (!this.video) return;
       if (!keep) {
-        if (isRemuxStream && /[?&]ss=/.test(stream.url || '')) {
-          Promise.resolve(this.video.play()).catch(() => this.showControls());
-        } else {
-          this.restore();
-        }
+        this.restore();
         return;
       }
       try {
@@ -3052,7 +3035,7 @@ const Player = {
       } catch {
         /* noop */
       }
-      this.ignoreStallUntil = Date.now() + 2500;
+      this.ignoreStallUntil = Date.now() + 3000;
       if (keep.playing) Promise.resolve(this.video.play()).catch(() => this.showControls());
       else this.showControls(true);
     };
@@ -3107,7 +3090,6 @@ const Player = {
         if (!d) return;
         if (!d.fatal) {
           if (d.details === 'bufferStalledError' || d.details === 'fragLoadTimeOut') {
-            if (hls.currentLevel > 0) hls.nextLevel = hls.currentLevel - 1;
             this.recordBuffering?.(1800);
           }
           return;
@@ -3156,43 +3138,41 @@ const Player = {
 
   switchStream(stream, note, sub, opts = {}) {
     const video = this.video;
-    if (!video || !stream || stream.url === this.current?.url) return;
+    if (!video || !stream) return;
+    const sameVideo = stream.url === this.current?.url;
+    const sameComp = (stream.compAudioUrl || '') === (this.current?.compAudioUrl || '');
+    if (sameVideo && sameComp) return;
+
     const prevAudioKey = this.audioKey;
     const newAudioKey = audioInfo(stream, this.ctx).key;
     if (!opts.preserveAudio || !prevAudioKey || prevAudioKey === 'original') {
       this.audioKey = newAudioKey;
     }
-    let targetStream = stream;
-    const is4k = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
-    const curSec = Math.floor(video.currentTime || 0);
-    if (
-      !is4k &&
-      (stream.audioWarn || stream.audioCodec === 'eac3') &&
-      /\/api\/media\?/i.test(stream.url || '') &&
-      !/[?&]mp4=1\b/.test(stream.url || '')
-    ) {
-      targetStream = {
-        ...stream,
-        url: `${stream.url}&mp4=1${curSec > 15 ? `&ss=${curSec}` : ''}`,
-        audioWarn: false,
-        audioCodec: 'aac',
-      };
-    } else if (!is4k && /[?&]mp4=1\b/.test(stream.url || '') && curSec > 10 && !/[?&]ss=/.test(stream.url || '')) {
-      targetStream = {
-        ...stream,
-        url: `${stream.url}&ss=${curSec}`,
-      };
+
+    /* Zero-reload instant swap when multi-audio MKV switches between Hindi/Tamil/Telugu on same video URL */
+    if (sameVideo) {
+      this.current = stream;
+      this.cleanupCompAv?.();
+      if (stream.compAudioUrl) {
+        this.mountCompAudio(video, { url: stream.compAudioUrl, type: 'audio', label: stream.label || '' }, Math.floor(video.currentTime || 0));
+      } else {
+        video.muted = Boolean(this.userMuted);
+      }
+      this.updateAudioLabel?.();
+      this.saveProgress(true);
+      this.brandFlash(note || 'Audio Switched', sub || stream.quality || '');
+      return;
     }
-    const isRemux = /[?&]mp4=1\b/.test(targetStream.url || '');
+
     const keep = {
-      time: isRemux ? 0 : (video.currentTime || 0),
+      time: video.currentTime || 0,
       playing: !video.paused && !video.ended,
       rate: video.playbackRate || 1,
       muted: this.compAv ? Boolean(this.userMuted) : video.muted,
     };
-    this.playStream(targetStream, { keep, keepAudio: opts.preserveAudio ? prevAudioKey : '' });
+    this.playStream(stream, { keep, keepAudio: opts.preserveAudio ? prevAudioKey : '' });
     this.saveProgress(true);
-    this.brandFlash(note || 'Stream Switched', sub || targetStream.quality || '');
+    this.brandFlash(note || 'Stream Switched', sub || stream.quality || '');
   },
 
   brandFlash(title, sub) {
@@ -3284,30 +3264,62 @@ const Player = {
     })[0] || null;
   },
 
-  async attachCompanionAv(video, compStream, seqAtStart, preAv = null) {
+  /**
+   * Synchronously mute primary video and gesture-unlock a lightweight <audio> companion element.
+   */
+  mountCompAudio(video, compStream, initSeekSec = 0) {
+    if (!this.el || !video || !compStream?.url) return null;
+    video.muted = true;
+    const preAv = document.createElement('audio');
+    preAv.id = 'pCompAv';
+    preAv.preload = 'auto';
+    preAv.muted = Boolean(this.userMuted);
+    preAv.volume = video.volume ?? 1;
+    preAv.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+    this.el.appendChild(preAv);
+    this.compAv = preAv;
+    Promise.resolve(preAv.play()).catch(() => {});
+    this.attachCompanionAv?.(video, compStream, this.loadSeq, preAv, initSeekSec);
+    return preAv;
+  },
+
+  async attachCompanionAv(video, compStream, seqAtStart, preAv = null, initSeekSec = 0) {
     if (!this.el || !video || !compStream?.url) return;
-    const compAv = preAv || document.createElement('video');
+    const compAv = preAv || document.createElement('audio');
     if (!preAv) {
       compAv.id = 'pCompAv';
-      compAv.playsInline = true;
-      compAv.setAttribute('playsinline', '');
-      compAv.setAttribute('webkit-playsinline', '');
       compAv.preload = 'auto';
       compAv.muted = Boolean(this.userMuted);
       compAv.volume = video.volume ?? 1;
-      compAv.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none';
       this.el.appendChild(compAv);
       this.compAv = compAv;
     }
 
     const isStale = () => seqAtStart !== this.loadSeq || this.compAv !== compAv || this.video !== video;
+    const isDirectAdts = /\/api\/audio\b/i.test(compStream.url || '') || compStream.type === 'audio';
+    const baseAudioUrl = String(compStream.url || '').replace(/([?&])ss=[^&]*/g, '').replace(/[?&]$/, '');
+    let compBaseSec = isDirectAdts ? Math.max(0, Math.floor(initSeekSec || 0)) : 0;
+    let lastReloadedAt = 0;
     let verifiedCut = false;
     let waitPauseTimer = null;
+
+    const loadDirectAudioAt = (sec) => {
+      if (isStale()) return;
+      const s = Math.max(0, Math.floor(sec || 0));
+      compBaseSec = s;
+      lastReloadedAt = Date.now();
+      const sep = baseAudioUrl.includes('?') ? '&' : '?';
+      compAv.src = s > 1 ? `${baseAudioUrl}${sep}ss=${s}` : baseAudioUrl;
+      compAv.load();
+    };
+
+    const effectiveCompTime = () => (isDirectAdts ? (compBaseSec + (compAv.currentTime || 0)) : (compAv.currentTime || 0));
+
     const checkCutParity = () => {
-      if (isStale() || verifiedCut) return;
+      if (isStale() || verifiedCut || isDirectAdts) return;
       if (Number.isFinite(video.duration) && Number.isFinite(compAv.duration) && video.duration > 30 && compAv.duration > 30) {
         verifiedCut = true;
-        if (Math.abs(video.duration - compAv.duration) > 4.0) {
+        if (Math.abs(video.duration - compAv.duration) > 4.5) {
           this.cleanupCompAv();
           const aac = this.pickBestAacStream();
           if (aac) {
@@ -3324,7 +3336,13 @@ const Player = {
       compAv.muted = Boolean(this.userMuted);
       compAv.volume = video.volume ?? 1;
       const target = Math.max(0, video.currentTime || 0);
-      if (Math.abs((compAv.currentTime || 0) - target) > 0.25 && compAv.readyState >= 1) {
+      if (isDirectAdts) {
+        const curPos = effectiveCompTime();
+        if (Math.abs(curPos - target) > 3.5 && Date.now() - lastReloadedAt > 1800) {
+          loadDirectAudioAt(target);
+          return;
+        }
+      } else if (Math.abs((compAv.currentTime || 0) - target) > 0.25 && compAv.readyState >= 1) {
         try { compAv.currentTime = target; } catch {}
       }
       compAv.playbackRate = video.playbackRate || 1;
@@ -3340,7 +3358,7 @@ const Player = {
       clearTimeout(waitPauseTimer);
       waitPauseTimer = setTimeout(() => {
         if (!isStale() && video.readyState < 3) compAv.pause();
-      }, 280);
+      }, 350);
     };
     const onSeeking = () => { clearTimeout(waitPauseTimer); if (!isStale()) compAv.pause(); };
     const onSeeked = () => syncSnap(!video.paused);
@@ -3363,8 +3381,10 @@ const Player = {
         return;
       }
       const baseRate = video.playbackRate || 1;
-      const drift = (video.currentTime || 0) - (compAv.currentTime || 0);
-      if (Math.abs(drift) > 0.35) {
+      const drift = (video.currentTime || 0) - effectiveCompTime();
+      if (isDirectAdts && Math.abs(drift) > 3.5 && Date.now() - lastReloadedAt > 2500) {
+        loadDirectAudioAt(video.currentTime || 0);
+      } else if (!isDirectAdts && Math.abs(drift) > 0.35) {
         try { compAv.currentTime = video.currentTime; } catch {}
       } else if (Math.abs(drift) > 0.06) {
         compAv.playbackRate = baseRate * (drift > 0 ? 1.03 : 0.97);
@@ -3374,9 +3394,16 @@ const Player = {
     };
     const onErrC = () => {
       if (isStale()) return;
+      /* Last resort: convert video URL's audio via /api/audio stereo AAC instead of losing 4K */
+      const curM = String(this.current?.url || '').match(/\/api\/media\?m=([^&]+)/i)?.[1];
+      if (!isDirectAdts && curM) {
+        this.cleanupCompAv();
+        this.attachCompanionAv(video, { url: `${SERVER_ORIGIN}/api/audio?m=${curM}&at=0`, type: 'audio', label: this.current?.label || '' }, seqAtStart, null, video.currentTime || 0);
+        return;
+      }
       this.cleanupCompAv();
       const aac = this.pickBestAacStream();
-      if (aac) this.switchStream(aac, `Audio Fallback: ${aac.quality || 'HD'}`, '');
+      if (aac && aac.url !== this.current?.url) this.switchStream(aac, `Audio Fallback: ${aac.quality || 'HD'}`, '');
     };
 
     video.addEventListener('play', onPlay);
@@ -3405,50 +3432,101 @@ const Player = {
       video.removeEventListener('timeupdate', onTime);
     };
 
+    if (isDirectAdts) {
+      loadDirectAudioAt(compBaseSec);
+      return;
+    }
+
     const isCompHls = compStream.type === 'hls' || /\.m3u8(\?|$)/i.test(compStream.url) || /\/api\/hls\?/i.test(compStream.url);
     const HlsCtor = isCompHls ? await ensureHls() : null;
     if (isStale()) return;
     if (isCompHls && HlsCtor && HlsCtor.isSupported()) {
+      /* Extract pure stereo AAC audio-only sub-playlist (#EXT-X-MEDIA:TYPE=AUDIO) so <audio> downloads ~25KB/s & zero video! */
+      let hlsSource = compStream.url;
+      let usedPureAudio = false;
+      try {
+        const mr = await fetch(compStream.url);
+        if (isStale()) return;
+        if (mr.ok) {
+          const mtxt = await mr.text();
+          if (isStale()) return;
+          const wantLang = String(this.audioKey || this.ctx?.preferredAudioKey || '').split(':')[0].trim().toLowerCase();
+          const codeHint = typeof LANG_CODES === 'object' && LANG_CODES[wantLang] ? LANG_CODES[wantLang].toLowerCase() : '';
+          const audioLines = mtxt.split(/\r?\n/).filter((l) => l.startsWith('#EXT-X-MEDIA:TYPE=AUDIO') && /URI="([^"]+)"/.test(l));
+          if (audioLines.length) {
+            const pickLine = (langReq, stereoOnly) => audioLines.find((l) => {
+              const nm = (l.match(/NAME="([^"]+)"/)?.[1] || '').toLowerCase();
+              const lg = (l.match(/LANGUAGE="([^"]+)"/)?.[1] || '').toLowerCase();
+              const ch = l.match(/CHANNELS="(\d+)"/)?.[1] || '';
+              if (stereoOnly && (ch === '6' || /5\.1/i.test(nm))) return false;
+              if (!langReq) return true;
+              return nm === langReq || nm.startsWith(langReq + ' ') || (codeHint && lg === codeHint);
+            });
+            const chosenLine =
+              pickLine(wantLang, true) ||
+              pickLine(wantLang, false) ||
+              pickLine('', true) ||
+              audioLines[0];
+            const uriM = chosenLine?.match(/URI="([^"]+)"/);
+            if (uriM && uriM[1]) {
+              hlsSource = uriM[1].startsWith('/') ? `${SERVER_ORIGIN}${uriM[1]}` : uriM[1];
+              usedPureAudio = true;
+            }
+          }
+        }
+      } catch {}
+      if (isStale()) return;
       const chls = new HlsCtor({
         startLevel: 0,
         capLevelToPlayerSize: false,
-        maxBufferLength: 12,
-        maxMaxBufferLength: 20,
+        maxBufferLength: 16,
+        maxMaxBufferLength: 28,
         enableWorker: true,
         startFragPrefetch: true,
         abrEwmaDefaultEstimate: 500000,
         fragLoadingMaxRetry: 4,
       });
       this.compHls = chls;
-      chls.loadSource(compStream.url);
+      chls.loadSource(hlsSource);
       chls.attachMedia(compAv);
       chls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
         if (isStale()) return;
-        try {
-          chls.startLevel = 0;
-          chls.currentLevel = 0;
-          chls.loadLevel = 0;
-          chls.autoLevelCapping = 0;
-        } catch {}
-        const wantLang = String(this.audioKey || this.ctx?.preferredAudioKey || '').split(':')[0].trim().toLowerCase();
-        if (wantLang && Array.isArray(chls.audioTracks) && chls.audioTracks.length > 1) {
-          const codeHint = typeof LANG_CODES === 'object' && LANG_CODES[wantLang] ? LANG_CODES[wantLang].toLowerCase() : '';
-          const matchTrack = (with51) => chls.audioTracks.findIndex((tr) => {
-            const tn = String(tr.name || '').toLowerCase();
-            const tl = String(tr.lang || '').toLowerCase();
-            const is51 = /\(5\.1\)|\b5\.1\b/i.test(tn);
-            if (!with51 && is51) return false;
-            return tn === wantLang || tn.startsWith(wantLang + ' ') || (codeHint && tl === codeHint);
-          });
-          let tIdx = matchTrack(false);
-          if (tIdx < 0) tIdx = matchTrack(true);
-          if (tIdx >= 0 && chls.audioTrack !== tIdx) {
-            try { chls.audioTrack = tIdx; } catch {}
+        if (!usedPureAudio) {
+          try {
+            chls.startLevel = 0;
+            chls.currentLevel = 0;
+            chls.loadLevel = 0;
+            chls.autoLevelCapping = 0;
+          } catch {}
+          const wantLang = String(this.audioKey || this.ctx?.preferredAudioKey || '').split(':')[0].trim().toLowerCase();
+          if (wantLang && Array.isArray(chls.audioTracks) && chls.audioTracks.length > 1) {
+            const codeHint = typeof LANG_CODES === 'object' && LANG_CODES[wantLang] ? LANG_CODES[wantLang].toLowerCase() : '';
+            const matchTrack = (with51) => chls.audioTracks.findIndex((tr) => {
+              const tn = String(tr.name || '').toLowerCase();
+              const tl = String(tr.lang || '').toLowerCase();
+              const is51 = /\(5\.1\)|\b5\.1\b/i.test(tn);
+              if (!with51 && is51) return false;
+              return tn === wantLang || tn.startsWith(wantLang + ' ') || (codeHint && tl === codeHint);
+            });
+            let tIdx = matchTrack(false);
+            if (tIdx < 0) tIdx = matchTrack(true);
+            if (tIdx >= 0 && chls.audioTrack !== tIdx) {
+              try { chls.audioTrack = tIdx; } catch {}
+            }
           }
         }
         syncSnap(!video.paused);
       });
       chls.on(HlsCtor.Events.ERROR, (_e, d) => { if (d?.fatal) onErrC(); });
+    } else if (/\/api\/media\?m=([^&]+)/i.test(compStream.url || '')) {
+      const mTok = String(compStream.url).match(/\/api\/media\?m=([^&]+)/i)?.[1];
+      if (mTok) {
+        this.cleanupCompAv();
+        this.attachCompanionAv(video, { url: `${SERVER_ORIGIN}/api/audio?m=${mTok}&at=0`, type: 'audio', label: compStream.label || '' }, seqAtStart, null, video.currentTime || 0);
+        return;
+      }
+      compAv.src = compStream.url;
+      compAv.load();
     } else {
       compAv.src = compStream.url;
       compAv.load();
@@ -3521,15 +3599,6 @@ const Player = {
     };
 
     const group = this.activeGroup();
-    if (failedH < 2000 && /\/api\/media\?/i.test(failedStream.url || '') && !/[?&]mp4=1\b/.test(failedStream.url || '')) {
-      const remuxUrl = `${failedStream.url}&mp4=1${time > 2 ? `&ss=${Math.floor(time)}` : ''}`;
-      if (!this.badUrls.has(remuxUrl)) {
-        const compatStream = { ...failedStream, url: remuxUrl, audioWarn: false, audioCodec: 'aac' };
-        toast(`Optimizing audio/video (${compatStream.quality || 'HD'})...`);
-        this.playStream(compatStream, { keep: keep ? { ...keep, time: 0 } : null });
-        return;
-      }
-    }
     let next = pickCandidate((group && group.streams) || []) || pickCandidate(this.streams || []);
 
     /* Mint fresh signed URLs once if cached links timed out / expired */
@@ -4214,6 +4283,8 @@ const Player = {
       el.classList.add('is-buffering');
       const now = Date.now();
       const activeStream = this.current;
+      const is4kCur = (activeStream?.height || 0) >= 2000 || /4k|2160/i.test(String(activeStream?.quality || ''));
+      const stallLimitMs = is4kCur ? 15000 : 12000;
       if (now >= (this.ignoreStallUntil || 0) && !this.stallStartedAt) {
         this.stallStartedAt = now;
       }
@@ -4225,7 +4296,7 @@ const Player = {
         if (Math.abs(video.currentTime - stuckAt) < 0.35 && video.readyState < 3) {
           this.fallback();
         }
-      }, 7500);
+      }, stallLimitMs);
     };
 
     clearInterval(this.bufHealthTimer);
@@ -4243,7 +4314,9 @@ const Player = {
       if (video.readyState < 3) {
         armStallWatchdog();
       }
-      if (this.stallStartedAt && now - this.stallStartedAt >= 7500) {
+      const is4kCur = (this.current?.height || 0) >= 2000 || /4k|2160/i.test(String(this.current?.quality || ''));
+      const stallLimitMs = is4kCur ? 15000 : 12000;
+      if (this.stallStartedAt && now - this.stallStartedAt >= stallLimitMs) {
         this.stallStartedAt = 0;
         clearTimeout(this.stallTimer);
         this.stallTimer = null;
@@ -4540,6 +4613,8 @@ const Player = {
   audioSheet() {
     const groups = this.audioMenu();
     const current = this.activeGroup();
+    const curIs4k = (this.current?.height || 0) >= 2000 || /4k|2160/i.test(String(this.current?.quality || ''));
+    const curIsHls = Boolean(this.hls && Array.isArray(this.hls.audioTracks) && this.hls.audioTracks.length > 1);
     const items = groups.map((g) => {
       const best = g.streams[0] || {};
       return {
@@ -4547,6 +4622,40 @@ const Player = {
         sub: `${[...new Set(g.streams.map((s) => s.quality).filter(Boolean))].join(', ') || 'Stream'}${best.height ? ` · up to ${best.height}p` : ''}`,
         active: Boolean(current && g.key === current.key),
         run: () => {
+          const wantKey = String(g.key || '').split(':')[0].trim().toLowerCase();
+          /* 1) Zero-reload in-place HLS audio track switch if active HLS already carries this language */
+          if (curIsHls && wantKey) {
+            const codeHint = typeof LANG_CODES === 'object' && LANG_CODES[wantKey] ? LANG_CODES[wantKey].toLowerCase() : '';
+            const findHlsIdx = (with51) => this.hls.audioTracks.findIndex((tr) => {
+              const tn = String(tr.name || '').toLowerCase();
+              const tl = String(tr.lang || '').toLowerCase();
+              if (!with51 && /\(5\.1\)|\b5\.1\b/i.test(tn)) return false;
+              return tn === wantKey || tn.startsWith(wantKey + ' ') || (codeHint && tl === codeHint);
+            });
+            let hIdx = findHlsIdx(false);
+            if (hIdx < 0) hIdx = findHlsIdx(true);
+            if (hIdx >= 0) {
+              try { this.hls.audioTrack = hIdx; } catch {}
+              this.audioKey = g.key;
+              this.updateAudioLabel();
+              this.saveProgress(true);
+              this.brandFlash(`Audio: ${g.lang}`, this.current?.quality || 'HLS');
+              return;
+            }
+          }
+          /* 2) Keep 4K video playing smoothly & swap companion <audio> track when a matching companion exists */
+          if (curIs4k && this.compAv && this.video) {
+            const compForLang = this.pickCompanionAacStream(this.current, g.key);
+            if (compForLang && (audioInfo(compForLang, this.ctx).key === g.key || String(compForLang.label || '').toLowerCase().includes(wantKey))) {
+              this.audioKey = g.key;
+              this.cleanupCompAv?.();
+              this.mountCompAudio(this.video, compForLang, Math.floor(this.video.currentTime || 0));
+              this.updateAudioLabel();
+              this.saveProgress(true);
+              this.brandFlash(`Audio: ${g.lang}`, '4K Ultra HD');
+              return;
+            }
+          }
           const target = closestQuality(g, this.current?.height || 1080);
           if (!target) return;
           this.audioKey = g.key;

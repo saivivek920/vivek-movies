@@ -1257,19 +1257,21 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
             if (!sharedProbeP) sharedProbeP = ffprobeAudioTracks(`http://127.0.0.1:${PORT}${signedUrl}`, langLbl);
             const audioTracks = await sharedProbeP;
             if (audioTracks.length > 1) {
+              const rawMParam = signedUrl.replace(/^\/api\/media\?m=/, '');
               audioTracks.forEach((tr, idx) => {
-                const trackUrl = idx === 0
-                  ? signedUrl
-                  : `${signedUrl}&mp4=1&at=${tr.idx}${tr.isAac ? '&acopy=1' : ''}`;
+                const compAudioUrl = idx > 0
+                  ? `/api/audio?m=${rawMParam}&at=${tr.idx}${tr.isAac ? '&acopy=1' : ''}`
+                  : undefined;
                 extracted.push({
                   id: `vc-r2-${sidKey(topPost.p.id, `${qual}-a${tr.idx}`)}`,
                   scraperName: 'VIVEK Cloud R2',
                   label: `Audio - ${tr.name}`,
                   quality: qual,
                   type: 'mp4',
-                  isHevc: idx === 0 ? isHevc : false,
-                  audioCodec: idx === 0 ? (tr.isAac ? 'aac' : 'eac3') : 'aac',
-                  url: trackUrl,
+                  isHevc,
+                  audioCodec: tr.isAac ? 'aac' : 'eac3',
+                  url: signedUrl,
+                  ...(compAudioUrl ? { compAudioUrl } : {}),
                   height: heightNum,
                 });
               });
@@ -1469,6 +1471,81 @@ const server = http.createServer(async (req, res) => {
     const body = Buffer.from(srtToVtt(subRes.body.toString('utf8')), 'utf8');
     res.writeHead(200, { 'content-type': 'text/vtt; charset=utf-8', 'cache-control': 'no-store' });
     res.end(body);
+    return;
+  }
+
+  /* Audio-Only Companion Stream (/api/audio?m=...&at=N&acopy=0|1&ss=T) -> ADTS AAC with zero video overhead */
+  if (url.pathname === '/api/audio') {
+    const rawM = url.searchParams.get('m') || '';
+    const target = verifyMediaToken(rawM);
+    if (!target) {
+      sendJsonError(req, res, 403, 'unauthorized_audio');
+      return;
+    }
+    const ssSec = Math.max(0, Number(url.searchParams.get('ss') || 0));
+    const atIdx = Math.max(0, Math.min(7, Number(url.searchParams.get('at') || 0))) || 0;
+    const copyAudio = url.searchParams.get('acopy') === '1';
+    const localSrc = `http://127.0.0.1:${PORT}/api/media?m=${encodeURIComponent(rawM)}`;
+    let clientClosed = false;
+    let activeFf = null;
+    req.once('close', () => {
+      clientClosed = true;
+      try { activeFf?.kill('SIGKILL'); } catch {}
+    });
+    const startAudio = (attempt) => {
+      if (clientClosed || res.writableEnded) return;
+      const probeSz = attempt === 0 ? '500000' : '1500000';
+      const analyzeUs = attempt === 0 ? '400000' : '1200000';
+      const ffArgs = [
+        '-nostdin', '-hide_banner', '-loglevel', 'error',
+        '-analyzeduration', analyzeUs, '-probesize', probeSz,
+        ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : ['-seekable', '0']),
+        '-i', localSrc,
+        '-vn', '-map', `0:a:${atIdx}?`,
+        ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '128k']),
+        '-f', 'adts', 'pipe:1',
+      ];
+      const ff = spawn('ffmpeg', ffArgs);
+      activeFf = ff;
+      let wroteHead = false;
+      let settled = false;
+      const headGuard = setTimeout(() => {
+        if (!wroteHead && !settled) {
+          try { ff.kill('SIGKILL'); } catch {}
+        }
+      }, attempt === 0 ? 11000 : 14000);
+      ff.stdout.on('data', (chunk) => {
+        if (!wroteHead) {
+          wroteHead = true;
+          clearTimeout(headGuard);
+          res.writeHead(200, {
+            'content-type': 'audio/aac',
+            'access-control-allow-origin': '*',
+            'cache-control': 'no-store',
+            'referrer-policy': 'no-referrer',
+          });
+        }
+        if (!res.writableEnded && !res.write(chunk)) {
+          ff.stdout.pause();
+          res.once('drain', () => ff.stdout.resume());
+        }
+      });
+      const onDone = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(headGuard);
+        if (clientClosed || res.writableEnded) return;
+        if (!wroteHead && attempt < 1) {
+          setTimeout(() => startAudio(attempt + 1), 400);
+          return;
+        }
+        if (!res.headersSent) sendJsonError(req, res, 502, 'audio_stream_failed');
+        else if (!res.writableEnded) res.end();
+      };
+      ff.on('error', onDone);
+      ff.on('close', onDone);
+    };
+    startAudio(0);
     return;
   }
 
@@ -1754,18 +1831,19 @@ const server = http.createServer(async (req, res) => {
       if (!res.writableEnded) abortUpstream();
     });
 
+    /* Instant-TTFB streaming R2 pipelining: streams initial chunk packet-by-packet (<400ms), then pipelines 256KB x2 */
     const pipeParallelR2 = async (uStr) => {
-      const CHUNK = 524288;
-      const CONC = 4;
+      const CHUNK = 262144;
+      const CONC = 2;
       const fetchChunk = async (sByte, eByte) => {
-        const hdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': UPSTREAM_UAS[0], Range: eByte >= sByte ? `bytes=${sByte}-${eByte}` : `bytes=${sByte}-${sByte + CHUNK - 1}` };
+        const hdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': UPSTREAM_UAS[0], Range: `bytes=${sByte}-${eByte}` };
         for (let t = 0; t < 4; t += 1) {
           if (finished) return null;
           try {
             const rr = await fetch(uStr, { headers: hdrs, signal: parallelR2Ctrl.signal });
             if (rr.status === 429 && t < 3) {
               try { await rr.body?.cancel(); } catch {}
-              await new Promise((r) => setTimeout(r, 400 * (t + 1)));
+              await new Promise((r) => setTimeout(r, 350 * (t + 1)));
               continue;
             }
             if (rr.status !== 206 && rr.status !== 200) return { status: rr.status };
@@ -1781,22 +1859,42 @@ const server = http.createServer(async (req, res) => {
             };
           } catch {
             if (finished || t === 3) return null;
-            await new Promise((r) => setTimeout(r, 350));
+            await new Promise((r) => setTimeout(r, 300));
           }
         }
         return null;
       };
 
-      const first = await fetchChunk(reqStartByte, reqStartByte + CHUNK - 1);
+      const firstHdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': UPSTREAM_UAS[0], Range: `bytes=${reqStartByte}-${reqStartByte + CHUNK - 1}` };
+      let firstRes = null;
+      for (let t = 0; t < 3 && !finished; t += 1) {
+        try {
+          firstRes = await fetch(uStr, { headers: firstHdrs, signal: parallelR2Ctrl.signal });
+          if (firstRes.status === 429 && t < 2) {
+            try { await firstRes.body?.cancel(); } catch {}
+            firstRes = null;
+            await new Promise((r) => setTimeout(r, 350 * (t + 1)));
+            continue;
+          }
+          break;
+        } catch {
+          firstRes = null;
+          if (t < 2) await new Promise((r) => setTimeout(r, 250));
+        }
+      }
       if (finished) return;
-      if (!first || !first.buf || !first.buf.length || !first.total || first.status !== 206) {
+      const fCr = String(firstRes?.headers?.get('content-range') || '');
+      const fTm = fCr.match(/\/(\d+)$/);
+      const totalSize = fTm ? Number(fTm[1]) : 0;
+      if (!firstRes || firstRes.status !== 206 || !totalSize || !firstRes.body) {
+        try { await firstRes?.body?.cancel(); } catch {}
         pipeFrom(target, 0, 2, 0, 0);
         return;
       }
-      const totalSize = first.total;
-      let outCt = first.ct;
+      let outCt = firstRes.headers.get('content-type') || 'video/x-matroska';
+      const firstCd = firstRes.headers.get('content-disposition') || '';
       if (/octet-stream/i.test(outCt)) {
-        outCt = (/\.mkv(?:["\s?&#]|$)/i.test(decodedTarget) || /\.mkv(?:["\s;]|$)/i.test(first.cd)) ? 'video/x-matroska' : 'video/mp4';
+        outCt = (/\.mkv(?:["\s?&#]|$)/i.test(decodedTarget) || /\.mkv(?:["\s;]|$)/i.test(firstCd)) ? 'video/x-matroska' : 'video/mp4';
       }
       res.writeHead(206, {
         'content-type': outCt,
@@ -1807,19 +1905,50 @@ const server = http.createServer(async (req, res) => {
         'cache-control': 'private, max-age=1800',
         'referrer-policy': 'no-referrer',
       });
-      if (!res.write(first.buf)) {
-        await new Promise((resolve) => res.once('drain', resolve));
-      }
-      let cursor = reqStartByte + first.buf.length;
-      while (cursor < totalSize && !finished) {
-        const batch = [];
+
+      /* Pre-start next batch in parallel while streaming initial 256KB packets immediately */
+      let cursor = reqStartByte + CHUNK;
+      let nextBatchP = null;
+      const enqueueNext = () => {
+        if (finished || cursor >= totalSize) return null;
+        const b = [];
         for (let i = 0; i < CONC && cursor < totalSize; i += 1) {
           const sB = cursor;
           const eB = Math.min(totalSize - 1, sB + CHUNK - 1);
-          batch.push(fetchChunk(sB, eB));
+          b.push(fetchChunk(sB, eB));
           cursor = eB + 1;
         }
-        const results = await Promise.all(batch);
+        return Promise.all(b);
+      };
+      nextBatchP = enqueueNext();
+
+      let streamedFirst = 0;
+      const rdr = firstRes.body.getReader();
+      try {
+        while (!finished) {
+          const { done, value } = await rdr.read();
+          if (done) break;
+          if (value && value.byteLength) {
+            streamedFirst += value.byteLength;
+            if (!res.write(value)) {
+              await new Promise((resolve) => res.once('drain', resolve));
+            }
+          }
+        }
+      } catch {
+        if (!finished) { finished = true; res.end(); }
+        return;
+      }
+      if (!finished && streamedFirst < Math.min(CHUNK, totalSize - reqStartByte)) {
+        finished = true;
+        res.end();
+        return;
+      }
+
+      while (nextBatchP && !finished) {
+        const curBatchP = nextBatchP;
+        nextBatchP = enqueueNext();
+        const results = await curBatchP;
         for (const item of results) {
           if (finished) break;
           if (!item || !item.buf || !item.buf.length) {
@@ -1839,7 +1968,8 @@ const server = http.createServer(async (req, res) => {
     };
 
     const edgeUntil = (!EDGE_MODE && EDGE_URL && targetHost) ? (edgeMediaHosts.get(targetHost) || 0) : 0;
-    const useParallelR2 = !dlName && method === 'GET' && Boolean(openRangeMatch) && /r2\.cloudflarestorage\.com/i.test(targetHost || '');
+    const isInternalFf = /Lavf/i.test(String(req.headers['user-agent'] || ''));
+    const useParallelR2 = !dlName && !isInternalFf && method === 'GET' && Boolean(openRangeMatch) && /r2\.cloudflarestorage\.com/i.test(targetHost || '');
     if (useParallelR2) {
       void pipeParallelR2(target);
     } else if (edgeUntil > Date.now()) {
@@ -2731,14 +2861,15 @@ function buildMergedResp(resps) {
   const merged = [];
   for (const r of resps) {
     for (const s of parseSourcesFromResp(r)) {
-      if (!s?.url || seenUrls.has(s.url)) continue;
+      const urlKey = s?.url ? `${s.url}|${s.compAudioUrl || ''}` : '';
+      if (!urlKey || seenUrls.has(urlKey)) continue;
       if (s.id && seenIds.has(s.id)) continue;
-      const atM = String(s.url).match(/[?&]at=(\d+)/);
-      const semKey = /\/api\/media\?/i.test(s.url)
-        ? `${s.scraperName || ''}|${s.label || ''}|${s.quality || ''}|${atM ? atM[1] : '0'}|${/[?&]mp4=1/.test(s.url) ? 'mp4' : 'raw'}`
+      const atM = String(s.compAudioUrl || s.url).match(/[?&]at=(\d+)/);
+      const semKey = /\/api\/(?:media|audio)\?/i.test(s.url)
+        ? `${s.scraperName || ''}|${s.label || ''}|${s.quality || ''}|${atM ? atM[1] : '0'}|${s.compAudioUrl ? 'aud' : 'raw'}`
         : '';
       if (semKey && seenKeys.has(semKey)) continue;
-      seenUrls.add(s.url);
+      seenUrls.add(urlKey);
       if (s.id) seenIds.add(s.id);
       if (semKey) seenKeys.add(semKey);
       merged.push(s);

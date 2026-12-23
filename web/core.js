@@ -972,6 +972,7 @@ function parseSourcePayload(text, acc) {
       : [];
     acc.push({
       url: cleanUrl,
+      compAudioUrl: s.compAudioUrl ? absStreamUrl(s.compAudioUrl) : '',
       type: /\.m3u8(\?|$)/i.test(cleanUrl) || /\/api\/hls\?/i.test(cleanUrl) || s.type === 'hls' ? 'hls' : 'mp4',
       label: s.label || s.scraperName || 'Original',
       quality,
@@ -1150,11 +1151,12 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
       return { streams: [], unreleased: true, at: Date.now() };
     }
 
-    /* Deduplicate URLs while preferring primary URLs before mirrors and higher resolution */
+    /* Deduplicate URLs (+ companion audio keys) while preferring primary URLs before mirrors and higher resolution */
     const seen = new Set();
     const unique = collected.filter((s) => {
-      if (!s.url || seen.has(s.url)) return false;
-      seen.add(s.url);
+      const dedupKey = s.url ? `${s.url}|${s.compAudioUrl || ''}` : '';
+      if (!dedupKey || seen.has(dedupKey)) return false;
+      seen.add(dedupKey);
       return true;
     });
     unique.sort((a, b) => {
