@@ -3310,17 +3310,27 @@ const Player = {
     const baseAudioUrl = String(compStream.url || '').replace(/([?&])ss=[^&]*/g, '').replace(/[?&]$/, '');
     let compBaseSec = isDirectAdts ? Math.max(0, Math.floor(initSeekSec || 0)) : 0;
     let lastReloadedAt = 0;
+    let lastSnapAt = 0;
     let loadingDirect = false;
     let pausedForAudio = false;
     let waitDirectTimer = null;
     let verifiedCut = false;
     let waitPauseTimer = null;
 
+    const effectiveCompTime = () => (isDirectAdts ? (compBaseSec + (compAv.currentTime || 0)) : (compAv.currentTime || 0));
+
     const resumeHeldVideo = () => {
       clearTimeout(waitDirectTimer);
       if (isStale()) return;
       if (pausedForAudio) {
         pausedForAudio = false;
+        const aTime = effectiveCompTime();
+        if (isDirectAdts && video.readyState >= 1 && Math.abs((video.currentTime || 0) - aTime) > 0.14) {
+          try {
+            video.currentTime = aTime;
+            lastSnapAt = Date.now();
+          } catch {}
+        }
         Promise.resolve(video.play()).catch(() => {});
       }
     };
@@ -3348,8 +3358,6 @@ const Player = {
       Promise.resolve(compAv.play()).catch(() => {});
     };
 
-    const effectiveCompTime = () => (isDirectAdts ? (compBaseSec + (compAv.currentTime || 0)) : (compAv.currentTime || 0));
-
     const checkCutParity = () => {
       if (isStale() || verifiedCut || isDirectAdts) return;
       if (Number.isFinite(video.duration) && Number.isFinite(compAv.duration) && video.duration > 30 && compAv.duration > 30) {
@@ -3372,11 +3380,28 @@ const Player = {
       compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
       const target = Math.max(0, video.currentTime || 0);
       if (isDirectAdts) {
-        if (loadingDirect && compAv.readyState < 2) return;
+        if (loadingDirect || compAv.readyState < 2) {
+          if (shouldPlay && !video.paused && !pausedForAudio) {
+            pausedForAudio = true;
+            try { video.pause(); } catch {}
+            clearTimeout(waitDirectTimer);
+            waitDirectTimer = setTimeout(() => {
+              loadingDirect = false;
+              resumeHeldVideo();
+            }, 9500);
+          }
+          return;
+        }
         const curPos = effectiveCompTime();
-        if (!loadingDirect && Math.abs(curPos - target) > 7.5 && Date.now() - lastReloadedAt > 5000) {
+        if (Math.abs(curPos - target) > 4.5 && Date.now() - lastReloadedAt > 5000) {
           loadDirectAudioAt(target, !video.paused);
           return;
+        }
+        if (Math.abs(curPos - target) > 0.14 && video.readyState >= 1 && Date.now() - lastSnapAt > 1200) {
+          try {
+            video.currentTime = curPos;
+            lastSnapAt = Date.now();
+          } catch {}
         }
       } else if (Math.abs((compAv.currentTime || 0) - target) > 0.25 && compAv.readyState >= 1) {
         try { compAv.currentTime = target; } catch {}
@@ -3406,8 +3431,9 @@ const Player = {
     const onSeeked = () => {
       if (isStale()) return;
       if (isDirectAdts) {
+        if (Date.now() - lastSnapAt < 700) return;
         const target = Math.max(0, video.currentTime || 0);
-        if (Math.abs(effectiveCompTime() - target) > 4.0) {
+        if (Math.abs(effectiveCompTime() - target) > 3.5) {
           loadDirectAudioAt(target, !video.paused);
           return;
         }
@@ -3419,9 +3445,18 @@ const Player = {
     const onAudioReady = () => {
       if (isStale()) return;
       loadingDirect = false;
-      resumeHeldVideo();
       compAv.muted = Boolean(this.userMuted);
       compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
+      resumeHeldVideo();
+      if (isDirectAdts && !video.paused) {
+        const aTime = effectiveCompTime();
+        if (video.readyState >= 1 && Math.abs((video.currentTime || 0) - aTime) > 0.14 && Date.now() - lastSnapAt > 1200) {
+          try {
+            video.currentTime = aTime;
+            lastSnapAt = Date.now();
+          } catch {}
+        }
+      }
       if (!video.paused) Promise.resolve(compAv.play()).catch(() => {});
     };
     const onMetaC = () => {
@@ -3439,13 +3474,32 @@ const Player = {
         return;
       }
       const baseRate = video.playbackRate || 1;
-      const drift = (video.currentTime || 0) - effectiveCompTime();
-      if (isDirectAdts && !loadingDirect && Math.abs(drift) > 7.5 && Date.now() - lastReloadedAt > 5000) {
-        loadDirectAudioAt(video.currentTime || 0, true);
-      } else if (!isDirectAdts && Math.abs(drift) > 0.35) {
+      const aPos = effectiveCompTime();
+      const drift = (video.currentTime || 0) - aPos;
+      if (isDirectAdts) {
+        if (!loadingDirect && Math.abs(drift) > 4.5 && Date.now() - lastReloadedAt > 5000) {
+          loadDirectAudioAt(video.currentTime || 0, true);
+          return;
+        }
+        if (Math.abs(drift) > 0.18 && compAv.currentTime > 0.15 && Date.now() - lastSnapAt > 1400 && video.readyState >= 1) {
+          try {
+            video.currentTime = aPos;
+            lastSnapAt = Date.now();
+            compAv.playbackRate = baseRate;
+          } catch {}
+          return;
+        }
+        if (Math.abs(drift) > 0.06) {
+          compAv.playbackRate = baseRate * (drift > 0 ? 1.015 : 0.985);
+        } else if (compAv.playbackRate !== baseRate) {
+          compAv.playbackRate = baseRate;
+        }
+        return;
+      }
+      if (Math.abs(drift) > 0.35) {
         try { compAv.currentTime = video.currentTime; } catch {}
-      } else if (Math.abs(drift) > 0.12) {
-        compAv.playbackRate = baseRate * (drift > 0 ? 1.05 : 0.95);
+      } else if (Math.abs(drift) > 0.06) {
+        compAv.playbackRate = baseRate * (drift > 0 ? 1.02 : 0.98);
       } else if (compAv.playbackRate !== baseRate) {
         compAv.playbackRate = baseRate;
       }

@@ -1564,7 +1564,11 @@ const server = http.createServer(async (req, res) => {
         '-vn', '-map', `0:a:${atIdx}?`,
         ...(copyAudio
           ? ['-c:a', 'copy', '-f', 'adts', 'pipe:1']
-          : ['-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '128k', '-f', 'mp3', 'pipe:1']),
+          : [
+              '-af', 'aresample=matrix_encoding=dplii,volume=0.68,alimiter=limit=0.90',
+              '-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '192k',
+              '-f', 'mp3', 'pipe:1',
+            ]),
       ];
       const ff = spawn('ffmpeg', ffArgs);
       activeFf = ff;
