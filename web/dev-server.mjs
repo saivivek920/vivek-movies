@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   resolvePlay4uStreams,
+  resolveAnimeWorldStreams,
   resolveHdhub4uStreams,
   resolveGamerxytOrHubcloud,
   rewriteHlsPlaylist,
@@ -1091,7 +1092,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
       url: 'https://movies4u.fast/solo-leveling-season-1-2-hindi-dubbed-multi-audio-720p-1080p/',
       lang: 'Audio - Hindi / Japanese',
       mdEntries: [
-        { url: 'https://mdrive.sbs/mdisk/8811', q: '1080p', qNum: 1080, isHevc: false, seasonScore: 2 },
+        { url: 'https://mdrive.sbs/mdisk/8815', q: '1080p', qNum: 1080, isHevc: false, seasonScore: 2 },
         { url: 'https://mdrive.sbs/mdisk/8809', q: '720p', qNum: 720, isHevc: false, seasonScore: 2 },
       ],
     },
@@ -2358,14 +2359,17 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
 
           if (rule.prefix === '/api3/') {
             const cleanStreamUrl = `${UP}/api/stream${q ? `?${q}` : ''}`;
-            const [hdRes, p4Res, m4uRes, upStreamRes, dmRes] = await Promise.all([
+            const [hdRes, p4Res, anRes, m4uRes, upStreamRes, dmRes] = await Promise.all([
               resolveHdhub4uStreams(extractCtx, { signMediaUrl, maxItems: 6 }).then((r) => wrapSources(r?.sources)).catch(() => null),
               resolvePlay4uStreams(extractCtx, { imdbId: extractCtx.imdbId, tmdbKey: TMDB_KEY, signHlsUrl, signHlsSubUrl }).then((r) => wrapSources(r?.sources)).catch(() => null),
+              extractCtx.type === 'tv'
+                ? resolveAnimeWorldStreams(extractCtx, { signHlsUrl, signHlsSubUrl }).then((r) => wrapSources(r?.sources)).catch(() => null)
+                : Promise.resolve(null),
               resolveM4uVcloud(extractCtx).catch(() => null),
               fetchWithRetry(cleanStreamUrl, 7500).catch(() => null),
               resolveDirectMovieBox(extractCtx).catch(() => null),
             ]);
-            const merged = buildMergedResp([hdRes, p4Res, m4uRes, dmRes, upStreamRes]);
+            const merged = buildMergedResp([hdRes, p4Res, anRes, m4uRes, dmRes, upStreamRes]);
             if (merged) return merged;
             return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
           }
@@ -2550,11 +2554,16 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
         })
     : Promise.resolve(null);
   const directP = resolveDirectMovieBox(extractCtx).catch(() => null);
+  const animeP = extractCtx.type === 'tv'
+    ? resolveAnimeWorldStreams(extractCtx, { signHlsUrl, signHlsSubUrl })
+        .then((r) => wrapSources(r?.sources))
+        .catch(() => null)
+    : Promise.resolve(null);
   const m4uP = resolveM4uVcloud(extractCtx).catch(() => null);
   const upP = upstreamUrl ? fetchWithRetry(upstreamUrl, 7500).catch(() => null) : Promise.resolve(null);
   const fbP = fallbackUrl ? fetchUpstream(fallbackUrl, 6500).catch(() => null) : Promise.resolve(null);
 
-  const allTasks = [play4uP, hdhubP, edgeP, directP, upP, fbP, m4uP];
+  const allTasks = [play4uP, hdhubP, edgeP, directP, animeP, upP, fbP, m4uP];
   const winner = await new Promise((resolve) => {
     let pending = allTasks.length;
     let settled = false;
@@ -2578,7 +2587,7 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
       if (tag === 'mb') mbDone = true;
       if (tag === 'hd') hdDone = true;
       if (res && hasPlayableUrl(res)) {
-        if (tag === 'p4') {
+        if (tag === 'p4' || tag === 'an') {
           p4Success = true;
           good.unshift(res);
         } else if (tag === 'hd') {
@@ -2600,6 +2609,7 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
     hdhubP.then((r) => onTask('hd', r));
     edgeP.then((r) => onTask('mb', r));
     directP.then((r) => onTask('mb', r));
+    animeP.then((r) => onTask('an', r));
     upP.then((r) => onTask('up', r));
     fbP.then((r) => onTask('fb', r));
     m4uP.then((r) => onTask('m4', r));

@@ -896,6 +896,65 @@ function parseMasterM3u8Meta(masterTxt, masterUrl) {
   return { audios, subs, variants };
 }
 
+/**
+ * Parse a multi-audio master HLS playlist and emit signed per-language stereo AAC + quality variants.
+ */
+function buildHlsAudioQualitySources(masterTxt, masterUrl, refererUrl, { signHlsUrl, signHlsSubUrl } = {}) {
+  const meta = parseMasterM3u8Meta(masterTxt, masterUrl);
+  if (!meta.variants.length) return null;
+
+  /* Deduplicate unique video qualities (prefer avc1 H.264 over hvc1 at identical height for 100% browser compat) */
+  const qMap = new Map();
+  for (const v of meta.variants) {
+    const prev = qMap.get(v.labelH);
+    if (!prev || (!prev.isAvc && v.isAvc) || (prev.isAvc === v.isAvc && v.bandwidth > prev.bandwidth)) {
+      qMap.set(v.labelH, v);
+    }
+  }
+  const uniqueVariants = [...qMap.values()].sort((a, b) => b.labelH - a.labelH);
+
+  /* Deduplicate unique audio languages (always preferring crisp 2ch stereo AAC internally!) */
+  const langMap = new Map();
+  for (const a of meta.audios) {
+    const k = a.code || normLangCode(a.dispName);
+    if (!k) continue;
+    const prev = langMap.get(k);
+    if (!prev || (prev.channels !== 2 && a.channels === 2)) {
+      langMap.set(k, { code: k, name: a.dispName });
+    }
+  }
+  const langs = [...langMap.values()];
+  if (!langs.length) langs.push({ code: '', name: 'Original' });
+
+  const tracks = meta.subs.slice(0, 12).map((st) => ({
+    lang: st.lang || 'en',
+    label: st.label,
+    url: signHlsSubUrl ? signHlsSubUrl(st.rawUrl, refererUrl) : st.rawUrl,
+  }));
+
+  const sources = [];
+  for (const lg of langs) {
+    for (const v of uniqueVariants) {
+      sources.push({
+        url: signHlsUrl(masterUrl, refererUrl, lg.code, v.labelH),
+        type: 'hls',
+        quality: v.quality,
+        label: `Fast HLS - ${lg.name}`,
+        audioCodec: 'aac',
+        scraperName: 'VIVEK Fast',
+        tracks,
+      });
+    }
+  }
+
+  return {
+    sources,
+    has4k: uniqueVariants.some((v) => v.labelH >= 2160),
+    masterUrl,
+    watchUrl: refererUrl,
+  };
+}
+
 export async function resolvePlay4uStreams(ctx, { imdbId = '', tmdbKey = '', signHlsUrl, signHlsSubUrl } = {}) {
   const kind = ctx.type === 'tv' ? 'tv' : 'movie';
   let resolvedImdb = String(imdbId || '').trim();
@@ -957,60 +1016,68 @@ export async function resolvePlay4uStreams(ctx, { imdbId = '', tmdbKey = '', sig
   const masterUrl = masterUrls[0];
   const mRes = await fetchText(masterUrl, { headers: { Referer: watchUrl }, timeoutMs: 6500 }).catch(() => null);
   if (!mRes || mRes.status !== 200 || !mRes.text.includes('#EXTM3U')) return null;
+  return buildHlsAudioQualitySources(mRes.text, masterUrl, watchUrl, { signHlsUrl, signHlsSubUrl });
+}
 
-  const meta = parseMasterM3u8Meta(mRes.text, masterUrl);
-  if (!meta.variants.length) return null;
+const ANIMEWORLD_ORIGIN = 'https://watchanimeworld.one';
 
-  /* Deduplicate unique video qualities (prefer avc1 H.264 over hvc1 at identical height for 100% browser compat) */
-  const qMap = new Map();
-  for (const v of meta.variants) {
-    const prev = qMap.get(v.labelH);
-    if (!prev || (!prev.isAvc && v.isAvc) || (prev.isAvc === v.isAvc && v.bandwidth > prev.bandwidth)) {
-      qMap.set(v.labelH, v);
-    }
-  }
-  const uniqueVariants = [...qMap.values()].sort((a, b) => b.labelH - a.labelH);
+/**
+ * Resolve multi-audio anime episodes (Japanese, English, Hindi, Telugu, Tamil) via WatchAnimeWorld/Zephyrix FirePlayer HLS.
+ */
+export async function resolveAnimeWorldStreams(ctx, { signHlsUrl, signHlsSubUrl } = {}) {
+  if (ctx.type !== 'tv' || !ctx.title) return null;
+  const se = Math.max(1, Number(ctx.season) || 1);
+  const ep = Math.max(1, Number(ctx.episode) || 1);
+  const slug = String(ctx.title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (!slug) return null;
 
-  /* Deduplicate unique audio languages (always preferring crisp 2ch stereo AAC internally!) */
-  const langMap = new Map();
-  for (const a of meta.audios) {
-    const k = a.code || normLangCode(a.dispName);
-    if (!k) continue;
-    const prev = langMap.get(k);
-    if (!prev || (prev.channels !== 2 && a.channels === 2)) {
-      langMap.set(k, { code: k, name: a.dispName });
-    }
-  }
-  const langs = [...langMap.values()];
-  if (!langs.length) langs.push({ code: '', name: 'Original' });
+  let epRes = await fetchText(`${ANIMEWORLD_ORIGIN}/episode/${slug}-${se}x${ep}/`, {
+    headers: { Referer: `${ANIMEWORLD_ORIGIN}/` },
+    timeoutMs: 4500,
+  }).catch(() => null);
 
-  const tracks = meta.subs.slice(0, 12).map((st) => ({
-    lang: st.lang || 'en',
-    label: st.label,
-    url: signHlsSubUrl ? signHlsSubUrl(st.rawUrl, watchUrl) : st.rawUrl,
-  }));
-
-  const sources = [];
-  for (const lg of langs) {
-    for (const v of uniqueVariants) {
-      sources.push({
-        url: signHlsUrl(masterUrl, watchUrl, lg.code, v.labelH),
-        type: 'hls',
-        quality: v.quality,
-        label: `Fast HLS - ${lg.name}`,
-        audioCodec: 'aac',
-        scraperName: 'VIVEK Fast',
-        tracks,
-      });
-    }
+  if (!epRes || epRes.status !== 200 || !/\/video\/[a-z0-9]+/i.test(epRes.text)) {
+    const sRes = await fetchText(`${ANIMEWORLD_ORIGIN}/?s=${encodeURIComponent(ctx.title)}`, {
+      headers: { Referer: `${ANIMEWORLD_ORIGIN}/` },
+      timeoutMs: 4500,
+    }).catch(() => null);
+    if (!sRes || sRes.status !== 200) return null;
+    const seriesM = sRes.text.match(/href="(https?:\/\/watchanimeworld\.one\/series\/[^"]+)"/i);
+    if (!seriesM) return null;
+    const foundSlug = seriesM[1].replace(/\/+$/, '').split('/').pop();
+    if (!foundSlug || foundSlug === slug) return null;
+    epRes = await fetchText(`${ANIMEWORLD_ORIGIN}/episode/${foundSlug}-${se}x${ep}/`, {
+      headers: { Referer: seriesM[1] },
+      timeoutMs: 4500,
+    }).catch(() => null);
   }
 
-  return {
-    sources,
-    has4k: uniqueVariants.some((v) => v.labelH >= 2160),
-    masterUrl,
-    watchUrl,
-  };
+  if (!epRes || epRes.status !== 200) return null;
+  const embedM = epRes.text.match(/https?:\/\/play\.zephyrix\.org\/video\/([a-z0-9]+)/i);
+  if (!embedM) return null;
+
+  const embedUrl = embedM[0];
+  const hash = embedM[1];
+  const origin = new URL(embedUrl).origin;
+  const vidRes = await fetch(`${origin}/player/index.php?data=${encodeURIComponent(hash)}&do=getVideo`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'X-Requested-With': 'XMLHttpRequest',
+      Referer: embedUrl,
+      'User-Agent': CHROME_UA,
+    },
+    body: `hash=${encodeURIComponent(hash)}&r=${encodeURIComponent(`${ANIMEWORLD_ORIGIN}/`)}`,
+    signal: AbortSignal.timeout(5500),
+  }).catch(() => null);
+  if (!vidRes || !vidRes.ok) return null;
+  const vidJson = await vidRes.json().catch(() => null);
+  const masterUrl = vidJson?.securedLink || vidJson?.videoSource || '';
+  if (!masterUrl || !/^https?:\/\//i.test(masterUrl)) return null;
+
+  const mRes = await fetchText(masterUrl, { headers: { Referer: `${origin}/` }, timeoutMs: 5500 }).catch(() => null);
+  if (!mRes || mRes.status !== 200 || !mRes.text.includes('#EXTM3U')) return null;
+  return buildHlsAudioQualitySources(mRes.text, masterUrl, `${origin}/`, { signHlsUrl, signHlsSubUrl });
 }
 
 /* Rewrites master or media playlist so chosen language's 2ch stereo AAC is DEFAULT=YES & chosen height is pinned */
