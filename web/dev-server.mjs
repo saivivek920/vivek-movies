@@ -1405,17 +1405,18 @@ const server = http.createServer(async (req, res) => {
 
     if (wantRemuxMp4) {
       const ssSec = Math.max(0, Number(url.searchParams.get('ss') || 0));
+      const localSrc = `http://127.0.0.1:${PORT}/api/media?m=${encodeURIComponent(rawM)}`;
       const ffArgs = [
         '-nostdin', '-hide_banner', '-loglevel', 'error',
+        '-analyzeduration', '400000', '-probesize', '500000',
         ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : []),
-        '-user_agent', UPSTREAM_UAS[0],
-        ...(/r2\.cloudflarestorage\.com/i.test(target) ? [] : ['-headers', 'Referer: https://gamerxyt.com/\r\n']),
-        '-analyzeduration', '1500000', '-probesize', '1500000',
-        '-i', target,
+        '-i', localSrc,
         '-map', '0:v:0', '-map', '0:a:0?',
         '-c:v', 'copy',
         '-c:a', 'aac', '-ac', '2', '-b:a', '128k',
+        '-avoid_negative_ts', 'make_zero',
         '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        '-frag_duration', '1000000',
         '-f', 'mp4', 'pipe:1',
       ];
       const ff = spawn('ffmpeg', ffArgs);

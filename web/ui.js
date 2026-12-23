@@ -3056,15 +3056,30 @@ const Player = {
     const video = this.video;
     if (!video || !stream || stream.url === this.current?.url) return;
     this.audioKey = audioInfo(stream, this.ctx).key;
+    let targetStream = stream;
+    const curSec = Math.floor(video.currentTime || 0);
+    if (
+      (stream.audioWarn || stream.audioCodec === 'eac3') &&
+      /\/api\/media\?/i.test(stream.url || '') &&
+      !/[?&]mp4=1\b/.test(stream.url || '')
+    ) {
+      targetStream = {
+        ...stream,
+        url: `${stream.url}&mp4=1${curSec > 2 ? `&ss=${curSec}` : ''}`,
+        audioWarn: false,
+        audioCodec: 'aac',
+      };
+    }
+    const isRemux = /[?&]mp4=1\b/.test(targetStream.url || '');
     const keep = {
-      time: video.currentTime || 0,
+      time: isRemux ? 0 : (video.currentTime || 0),
       playing: !video.paused && !video.ended,
       rate: video.playbackRate || 1,
       muted: video.muted,
     };
-    this.playStream(stream, { keep });
+    this.playStream(targetStream, { keep });
     this.saveProgress(true);
-    this.brandFlash(note || 'Stream Switched', sub || stream.quality || '');
+    this.brandFlash(note || 'Stream Switched', sub || targetStream.quality || '');
   },
 
   brandFlash(title, sub) {
@@ -3130,7 +3145,7 @@ const Player = {
     };
 
     const group = this.activeGroup();
-    if (/^\/api\/media\?/i.test(failedStream.url || '') && !/[?&]mp4=1\b/.test(failedStream.url || '')) {
+    if (/\/api\/media\?/i.test(failedStream.url || '') && !/[?&]mp4=1\b/.test(failedStream.url || '')) {
       const remuxUrl = `${failedStream.url}&mp4=1${time > 2 ? `&ss=${Math.floor(time)}` : ''}`;
       if (!this.badUrls.has(remuxUrl)) {
         const compatStream = { ...failedStream, url: remuxUrl, audioWarn: false, audioCodec: 'aac' };
@@ -4117,12 +4132,7 @@ const Player = {
         label,
         sub,
         active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
-        run: () => {
-          const target = s.audioWarn && /^\/api\/media\?/i.test(s.url) && !/[?&]mp4=1\b/.test(s.url)
-            ? { ...s, url: `${s.url}&mp4=1`, audioWarn: false, audioCodec: 'aac' }
-            : s;
-          this.switchStream(target, `Quality: ${label}`, '');
-        },
+        run: () => this.switchStream(s, `Quality: ${label}`, ''),
       };
     });
     if (!items.length) items.push({ label: 'Standard Stream', active: true, run: () => {} });
