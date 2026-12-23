@@ -769,11 +769,16 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
       const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
       let r = await mbRequest(`${H5}${qPath}`, { headers: hdr, timeoutMs: 7000 });
-      if (r.status !== 200) {
-        r = await mbRequest(`https://movieboxhd.net${qPath}`, { headers: { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, timeoutMs: 7000 }).catch(() => r);
+      let j = r.status === 200 ? (() => { try { return JSON.parse(r.body.toString('utf8')); } catch { return null; } })() : null;
+      if (!j?.data?.streams?.length) {
+        const r2 = await mbRequest(`https://movieboxhd.net${qPath}`, { headers: { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, timeoutMs: 7000 }).catch(() => null);
+        if (r2 && r2.status === 200) {
+          try {
+            const j2 = JSON.parse(r2.body.toString('utf8'));
+            if (j2?.data?.streams?.length) j = j2;
+          } catch {}
+        }
       }
-      if (r.status !== 200) return { dub: d, streams: [] };
-      const j = JSON.parse(r.body.toString('utf8'));
       return { dub: d, streams: j?.data?.streams || [] };
     }),
   );
@@ -842,6 +847,30 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   return { status: 200, ct: 'application/x-ndjson; charset=utf-8', body: Buffer.from(lines.join('\n') + '\n', 'utf8') };
 }
 
+async function fastFetchText(url, extraHeaders = {}, timeoutMs = 6500) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const ua = UPSTREAM_UAS[(uaIdx + attempt) % UPSTREAM_UAS.length];
+    uaIdx += 1;
+    try {
+      const r = await fetch(url, {
+        headers: {
+          Accept: 'text/html,application/json,*/*',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'User-Agent': ua,
+          ...extraHeaders,
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const body = await r.text();
+      return { status: r.status, url: r.url, body };
+    } catch (e) {
+      if (attempt === 1) throw e;
+    }
+  }
+  return { status: 502, url, body: '' };
+}
+
 let dynamicHostsCache = {
   m4u: 'https://movies4u.fast',
   md: 'https://new7.moviesdrive.cyou',
@@ -850,9 +879,9 @@ let dynamicHostsCache = {
 async function getDynamicProviderHosts() {
   if (Date.now() < dynamicHostsCache.exp) return dynamicHostsCache;
   try {
-    const r = await fetchUpstream('https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/urls.json', 4500);
+    const r = await fastFetchText('https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/urls.json', {}, 4500);
     if (r && r.status === 200) {
-      const reg = JSON.parse(r.body.toString('utf8'));
+      const reg = JSON.parse(r.body);
       const clean = (u) => String(u || '').replace(/\/+$/, '');
       const m4u = clean(reg?.movies4u?.url);
       const md = clean(reg?.drive?.url);
@@ -881,9 +910,9 @@ function parsePostLangLabel(text) {
 async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/') {
   const resUrls = [];
   try {
-    const r1 = await fetchUpstream(vUrl, 6000, 'text/html,*/*', { Referer: referer });
+    const r1 = await fastFetchText(vUrl, { Referer: referer }, 6000);
     if (r1.status !== 200) return resUrls;
-    const h1 = r1.body.toString('utf8');
+    const h1 = r1.body;
     let nextUrl = '';
     const b64m = h1.match(/atob\(atob\(['"]([A-Za-z0-9+/=]+)['"]\)\)/);
     if (b64m) {
@@ -893,9 +922,9 @@ async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/') {
       if (vm) nextUrl = vm[1];
     }
     if (!nextUrl || !isSafePublicHttpsUrl(nextUrl)) return resUrls;
-    const r2 = await fetchUpstream(nextUrl, 6500, 'text/html,*/*', { Referer: vUrl });
+    const r2 = await fastFetchText(nextUrl, { Referer: vUrl }, 6500);
     if (r2.status !== 200) return resUrls;
-    const h2 = r2.body.toString('utf8');
+    const h2 = r2.body;
     for (const m of h2.matchAll(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]{0,160}?)<\/a>/gi)) {
       const rawH = m[1].replace(/&amp;/g, '&');
       const labelTxt = m[2].replace(/<[^>]+>/g, ' ').trim();
@@ -942,9 +971,9 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
 
   const searchPost = async (baseHost, kw) => {
     const u = `${baseHost}/wp-json/wp/v2/search?search=${encodeURIComponent(kw)}&per_page=8`;
-    const r = await fetchUpstream(u, 5500);
+    const r = await fastFetchText(u, {}, 5500);
     if (r.status !== 200) return [];
-    const arr = JSON.parse(r.body.toString('utf8'));
+    const arr = JSON.parse(r.body);
     return Array.isArray(arr) ? arr.filter((x) => x && x.url && x.title) : [];
   };
 
@@ -995,9 +1024,9 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
   const topPost = scored[0];
   if (!topPost) return null;
 
-  const postRes = await fetchUpstream(topPost.p.url, 6000, 'text/html,*/*');
+  const postRes = await fastFetchText(topPost.p.url, {}, 6000);
   if (postRes.status !== 200) return null;
-  const postHtml = postRes.body.toString('utf8');
+  const postHtml = postRes.body;
   const postBaseLang = parsePostLangLabel(topPost.rawT);
 
   const mdEntries = [];
@@ -1024,9 +1053,9 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
   const extracted = [];
   await Promise.allSettled(
     mdPicked.map(async (entry) => {
-      const mr = await fetchUpstream(entry.url, 5500, 'text/html,*/*');
+      const mr = await fastFetchText(entry.url, { Referer: topPost.p.url }, 5500);
       if (mr.status !== 200) return;
-      const mh = mr.body.toString('utf8');
+      const mh = mr.body;
       let vcloudUrls = [];
       if (kind === 'tv') {
         const epRegex = new RegExp(`(?:-:Episodes?:|Episode|Ep)\\s*0?${reqEp}(?:\\b|:-)`, 'i');
