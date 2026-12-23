@@ -3277,15 +3277,18 @@ const Player = {
   mountCompAudio(video, compStream, initSeekSec = 0) {
     if (!this.el || !video || !compStream?.url) return null;
     video.muted = true;
+    const isDirect = /\/api\/audio\b/i.test(compStream.url || '') || compStream.type === 'audio';
     const preAv = document.createElement('audio');
     preAv.id = 'pCompAv';
     preAv.preload = 'auto';
     preAv.muted = Boolean(this.userMuted);
-    preAv.volume = video.volume ?? 1;
-    preAv.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+    preAv.volume = Math.max(0.05, Number(video.volume ?? 1));
+    if (!isDirect) {
+      preAv.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+    }
     this.el.appendChild(preAv);
     this.compAv = preAv;
-    Promise.resolve(preAv.play()).catch(() => {});
+    if (!isDirect) Promise.resolve(preAv.play()).catch(() => {});
     this.attachCompanionAv?.(video, compStream, this.loadSeq, preAv, initSeekSec);
     return preAv;
   },
@@ -3297,7 +3300,7 @@ const Player = {
       compAv.id = 'pCompAv';
       compAv.preload = 'auto';
       compAv.muted = Boolean(this.userMuted);
-      compAv.volume = video.volume ?? 1;
+      compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
       this.el.appendChild(compAv);
       this.compAv = compAv;
     }
@@ -3307,17 +3310,42 @@ const Player = {
     const baseAudioUrl = String(compStream.url || '').replace(/([?&])ss=[^&]*/g, '').replace(/[?&]$/, '');
     let compBaseSec = isDirectAdts ? Math.max(0, Math.floor(initSeekSec || 0)) : 0;
     let lastReloadedAt = 0;
+    let loadingDirect = false;
+    let pausedForAudio = false;
+    let waitDirectTimer = null;
     let verifiedCut = false;
     let waitPauseTimer = null;
 
-    const loadDirectAudioAt = (sec) => {
+    const resumeHeldVideo = () => {
+      clearTimeout(waitDirectTimer);
+      if (isStale()) return;
+      if (pausedForAudio) {
+        pausedForAudio = false;
+        Promise.resolve(video.play()).catch(() => {});
+      }
+    };
+
+    const loadDirectAudioAt = (sec, holdVideo = false) => {
       if (isStale()) return;
       const s = Math.max(0, Math.floor(sec || 0));
       compBaseSec = s;
       lastReloadedAt = Date.now();
+      loadingDirect = true;
+      clearTimeout(waitDirectTimer);
+      if (holdVideo && !video.paused && !video.ended) {
+        pausedForAudio = true;
+        try { video.pause(); } catch {}
+        waitDirectTimer = setTimeout(() => {
+          loadingDirect = false;
+          resumeHeldVideo();
+        }, 4200);
+      }
       const sep = baseAudioUrl.includes('?') ? '&' : '?';
+      compAv.muted = Boolean(this.userMuted);
+      compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
       compAv.src = s > 1 ? `${baseAudioUrl}${sep}ss=${s}` : baseAudioUrl;
       compAv.load();
+      Promise.resolve(compAv.play()).catch(() => {});
     };
 
     const effectiveCompTime = () => (isDirectAdts ? (compBaseSec + (compAv.currentTime || 0)) : (compAv.currentTime || 0));
@@ -3341,12 +3369,13 @@ const Player = {
       if (isStale()) return;
       clearTimeout(waitPauseTimer);
       compAv.muted = Boolean(this.userMuted);
-      compAv.volume = video.volume ?? 1;
+      compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
       const target = Math.max(0, video.currentTime || 0);
       if (isDirectAdts) {
+        if (loadingDirect && compAv.readyState < 2) return;
         const curPos = effectiveCompTime();
-        if (Math.abs(curPos - target) > 3.5 && Date.now() - lastReloadedAt > 1800) {
-          loadDirectAudioAt(target);
+        if (!loadingDirect && Math.abs(curPos - target) > 7.5 && Date.now() - lastReloadedAt > 5000) {
+          loadDirectAudioAt(target, !video.paused);
           return;
         }
       } else if (Math.abs((compAv.currentTime || 0) - target) > 0.25 && compAv.readyState >= 1) {
@@ -3360,48 +3389,72 @@ const Player = {
 
     const onPlay = () => syncSnap(true);
     const onPlaying = () => syncSnap(true);
-    const onPause = () => { clearTimeout(waitPauseTimer); if (!isStale()) compAv.pause(); };
+    const onPause = () => {
+      clearTimeout(waitPauseTimer);
+      if (!isStale() && !pausedForAudio) compAv.pause();
+    };
     const onWaiting = () => {
       clearTimeout(waitPauseTimer);
       waitPauseTimer = setTimeout(() => {
-        if (!isStale() && video.readyState < 3) compAv.pause();
+        if (!isStale() && !pausedForAudio && video.readyState < 3) compAv.pause();
       }, 350);
     };
-    const onSeeking = () => { clearTimeout(waitPauseTimer); if (!isStale()) compAv.pause(); };
-    const onSeeked = () => syncSnap(!video.paused);
-    const onRate = () => { if (!isStale()) compAv.playbackRate = video.playbackRate || 1; };
-    const onMetaV = () => checkCutParity();
-    const onMetaC = () => {
-      checkCutParity();
+    const onSeeking = () => {
+      clearTimeout(waitPauseTimer);
+      if (!isStale()) compAv.pause();
+    };
+    const onSeeked = () => {
+      if (isStale()) return;
+      if (isDirectAdts) {
+        const target = Math.max(0, video.currentTime || 0);
+        if (Math.abs(effectiveCompTime() - target) > 4.0) {
+          loadDirectAudioAt(target, !video.paused);
+          return;
+        }
+      }
       syncSnap(!video.paused);
     };
-    const onCanPlayC = () => {
+    const onRate = () => { if (!isStale()) compAv.playbackRate = video.playbackRate || 1; };
+    const onMetaV = () => checkCutParity();
+    const onAudioReady = () => {
       if (isStale()) return;
-      if (!video.paused) syncSnap(true);
+      loadingDirect = false;
+      resumeHeldVideo();
+      compAv.muted = Boolean(this.userMuted);
+      compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
+      if (!video.paused) Promise.resolve(compAv.play()).catch(() => {});
     };
+    const onMetaC = () => {
+      checkCutParity();
+      if (!loadingDirect && !video.paused) syncSnap(true);
+    };
+    const onCanPlayC = () => onAudioReady();
+    const onPlayingC = () => onAudioReady();
     const onTime = () => {
-      if (isStale() || video.paused) return;
+      if (isStale() || video.paused || pausedForAudio) return;
       clearTimeout(waitPauseTimer);
       if (compAv.readyState < 2) return;
       if (compAv.paused) {
-        syncSnap(true);
+        Promise.resolve(compAv.play()).catch(() => {});
         return;
       }
       const baseRate = video.playbackRate || 1;
       const drift = (video.currentTime || 0) - effectiveCompTime();
-      if (isDirectAdts && Math.abs(drift) > 3.5 && Date.now() - lastReloadedAt > 2500) {
-        loadDirectAudioAt(video.currentTime || 0);
+      if (isDirectAdts && !loadingDirect && Math.abs(drift) > 7.5 && Date.now() - lastReloadedAt > 5000) {
+        loadDirectAudioAt(video.currentTime || 0, true);
       } else if (!isDirectAdts && Math.abs(drift) > 0.35) {
         try { compAv.currentTime = video.currentTime; } catch {}
-      } else if (Math.abs(drift) > 0.06) {
-        compAv.playbackRate = baseRate * (drift > 0 ? 1.03 : 0.97);
+      } else if (Math.abs(drift) > 0.12) {
+        compAv.playbackRate = baseRate * (drift > 0 ? 1.05 : 0.95);
       } else if (compAv.playbackRate !== baseRate) {
         compAv.playbackRate = baseRate;
       }
     };
     const onErrC = () => {
       if (isStale()) return;
-      /* Last resort: convert video URL's audio via /api/audio stereo AAC instead of losing 4K */
+      loadingDirect = false;
+      resumeHeldVideo();
+      /* Last resort: convert video URL's audio via /api/audio stereo MP3 instead of losing 4K */
       const curM = String(this.current?.url || '').match(/\/api\/media\?m=([^&]+)/i)?.[1];
       if (!isDirectAdts && curM) {
         this.cleanupCompAv();
@@ -3424,10 +3477,14 @@ const Player = {
     video.addEventListener('timeupdate', onTime);
     compAv.addEventListener('loadedmetadata', onMetaC);
     compAv.addEventListener('canplay', onCanPlayC);
+    compAv.addEventListener('playing', onPlayingC);
     compAv.addEventListener('error', onErrC);
 
     this.compSyncCleanup = () => {
       clearTimeout(waitPauseTimer);
+      clearTimeout(waitDirectTimer);
+      pausedForAudio = false;
+      loadingDirect = false;
       video.removeEventListener('play', onPlay);
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('pause', onPause);
@@ -3440,7 +3497,7 @@ const Player = {
     };
 
     if (isDirectAdts) {
-      loadDirectAudioAt(compBaseSec);
+      loadDirectAudioAt(compBaseSec, !video.paused);
       return;
     }
 

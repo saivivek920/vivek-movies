@@ -765,6 +765,13 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const best = scored[0];
   if (!best) return null;
   const hit = best.it;
+  const sidDetailMap = new Map();
+  for (const cand of scored.slice(0, 8)) {
+    const cIt = cand.it;
+    if (cIt?.subjectId && cIt?.detailPath && !sidDetailMap.has(String(cIt.subjectId))) {
+      sidDetailMap.set(String(cIt.subjectId), cIt.detailPath);
+    }
+  }
   const mbCookie = await mbCookieP;
 
   let dubs = [];
@@ -814,7 +821,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
     })
     .sort((a, b) => dubRank(b.lanName) - dubRank(a.lanName));
   const majorDubs = allDubs.filter((d) => dubRank(d.lanName) >= 50);
-  const selectedDubs = (majorDubs.length ? majorDubs : allDubs.length ? allDubs : dubs).slice(0, 5);
+  const selectedDubs = (majorDubs.length ? majorDubs : allDubs.length ? allDubs : dubs).slice(0, 6);
 
   const se = kind === 'tv' ? reqSeason : 0;
   const ep = kind === 'tv' ? Math.max(1, Number(episode) || 1) : 0;
@@ -822,21 +829,33 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const dubResults = await Promise.allSettled(
     selectedDubs.map(async (d) => {
       const sid = d.subjectId;
-      const dp = d.detailPath || hit.detailPath;
-      const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
-      const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
-      let r = await mbRequest(`${H5}${qPath}`, { headers: hdr, timeoutMs: 7000 });
-      let j = r.status === 200 ? (() => { try { return JSON.parse(r.body.toString('utf8')); } catch { return null; } })() : null;
-      if (!j?.data?.streams?.length) {
-        const r2 = await mbRequest(`https://movieboxhd.net${qPath}`, { headers: { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, timeoutMs: 7000 }).catch(() => null);
-        if (r2 && r2.status === 200) {
+      const primaryDp = d.detailPath || hit.detailPath;
+      const altDp = sidDetailMap.get(String(sid));
+      const dpCandidates = [primaryDp, ...(altDp && altDp !== primaryDp ? [altDp] : [])];
+      let foundStreams = [];
+      for (const dp of dpCandidates) {
+        const qPath = `/wefeed-h5api-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
+        const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
+        const tryFetchStreams = async (baseUrl, customHdr) => {
+          const r = await mbRequest(`${baseUrl}${qPath}`, { headers: customHdr, timeoutMs: 6500 }).catch(() => null);
+          if (!r || r.status !== 200) return [];
           try {
-            const j2 = JSON.parse(r2.body.toString('utf8'));
-            if (j2?.data?.streams?.length) j = j2;
-          } catch {}
+            const j = JSON.parse(r.body.toString('utf8'));
+            return Array.isArray(j?.data?.streams) ? j.data.streams : [];
+          } catch {
+            return [];
+          }
+        };
+        foundStreams = await tryFetchStreams(H5, hdr);
+        if (!foundStreams.length) {
+          foundStreams = await tryFetchStreams(H5_API, hdr);
         }
+        if (!foundStreams.length) {
+          foundStreams = await tryFetchStreams('https://movieboxhd.net', { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` });
+        }
+        if (foundStreams.length) break;
       }
-      return { dub: d, streams: j?.data?.streams || [] };
+      return { dub: d, streams: foundStreams };
     }),
   );
 
@@ -1260,7 +1279,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
               const rawMParam = signedUrl.replace(/^\/api\/media\?m=/, '');
               audioTracks.forEach((tr, idx) => {
                 const compAudioUrl = idx > 0
-                  ? `/api/audio?m=${rawMParam}&at=${tr.idx}${tr.isAac ? '&acopy=1' : ''}`
+                  ? `/api/audio?m=${rawMParam}&at=${tr.idx}`
                   : undefined;
                 extracted.push({
                   id: `vc-r2-${sidKey(topPost.p.id, `${qual}-a${tr.idx}`)}`,
@@ -1331,7 +1350,7 @@ function ffprobeAudioTracks(mediaUrl, fallbackLabel = '') {
   return new Promise((resolve) => {
     execFile(
       'ffprobe',
-      ['-v', 'error', '-seekable', '0', '-analyzeduration', '300000', '-probesize', '300000', '-select_streams', 'a', '-show_entries', 'stream=codec_name:stream_tags=language', '-of', 'json', mediaUrl],
+      ['-v', 'error', '-seekable', '0', '-analyzeduration', '300000', '-probesize', '300000', '-select_streams', 'a', '-show_entries', 'stream=codec_name,profile,channels:stream_tags=language', '-of', 'json', mediaUrl],
       { timeout: 8000 },
       (err, stdout) => {
         if (err || !stdout) { resolve([]); return; }
@@ -1346,7 +1365,10 @@ function ffprobeAudioTracks(mediaUrl, fallbackLabel = '') {
             const mapped = FFPROBE_LANG_NAMES[rawTag] || hintNames[idx] || `Track ${idx + 1}`;
             const uniq = seen.has(mapped) ? `${mapped} (${idx + 1})` : mapped;
             seen.add(uniq);
-            out.push({ idx, name: uniq, isAac: String(st?.codec_name || '').toLowerCase() === 'aac' });
+            const codec = String(st?.codec_name || '').toLowerCase();
+            const prof = String(st?.profile || '');
+            const ch = Number(st?.channels) || 2;
+            out.push({ idx, name: uniq, channels: ch, isAac: codec === 'aac' && ch <= 2 && !/he-aac/i.test(prof) });
           });
           resolve(out);
         } catch {
@@ -1474,7 +1496,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  /* Audio-Only Companion Stream (/api/audio?m=...&at=N&acopy=0|1&ss=T) -> ADTS AAC with zero video overhead */
+  /* Audio-Only Companion Stream (/api/audio?m=...&at=N&acopy=0|1&ss=T) -> Stereo MP3 (universal HTML5 <audio>) with zero video overhead */
   if (url.pathname === '/api/audio') {
     const rawM = url.searchParams.get('m') || '';
     const target = verifyMediaToken(rawM);
@@ -1502,8 +1524,9 @@ const server = http.createServer(async (req, res) => {
         ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : ['-seekable', '0']),
         '-i', localSrc,
         '-vn', '-map', `0:a:${atIdx}?`,
-        ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '128k']),
-        '-f', 'adts', 'pipe:1',
+        ...(copyAudio
+          ? ['-c:a', 'copy', '-f', 'adts', 'pipe:1']
+          : ['-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '128k', '-f', 'mp3', 'pipe:1']),
       ];
       const ff = spawn('ffmpeg', ffArgs);
       activeFf = ff;
@@ -1519,7 +1542,7 @@ const server = http.createServer(async (req, res) => {
           wroteHead = true;
           clearTimeout(headGuard);
           res.writeHead(200, {
-            'content-type': 'audio/aac',
+            'content-type': copyAudio ? 'audio/aac' : 'audio/mpeg',
             'access-control-allow-origin': '*',
             'cache-control': 'no-store',
             'referrer-policy': 'no-referrer',
