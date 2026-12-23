@@ -832,29 +832,36 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       const primaryDp = d.detailPath || hit.detailPath;
       const altDp = sidDetailMap.get(String(sid));
       const dpCandidates = [primaryDp, ...(altDp && altDp !== primaryDp ? [altDp] : [])];
-      let foundStreams = [];
-      for (const dp of dpCandidates) {
+      const tryFetch = async (url, customHdr, ms = 3800) => {
+        const r = await mbRequest(url, { headers: customHdr, timeoutMs: ms }).catch(() => null);
+        if (!r || r.status !== 200) return [];
+        try {
+          const j = JSON.parse(r.body.toString('utf8'));
+          return Array.isArray(j?.data?.streams) ? j.data.streams : [];
+        } catch {
+          return [];
+        }
+      };
+      const fetchOneDp = async (dp) => {
         const qPath = `/wefeed-h5api-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
         const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
-        const tryFetchStreams = async (baseUrl, customHdr) => {
-          const r = await mbRequest(`${baseUrl}${qPath}`, { headers: customHdr, timeoutMs: 6500 }).catch(() => null);
-          if (!r || r.status !== 200) return [];
-          try {
-            const j = JSON.parse(r.body.toString('utf8'));
-            return Array.isArray(j?.data?.streams) ? j.data.streams : [];
-          } catch {
-            return [];
-          }
-        };
-        foundStreams = await tryFetchStreams(H5, hdr);
-        if (!foundStreams.length) {
-          foundStreams = await tryFetchStreams(H5_API, hdr);
+        let st = await tryFetch(`${H5}${qPath}`, hdr, 3800);
+        if (!st.length) {
+          st = await tryFetch(`https://movieboxhd.net${qPath}`, { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, 3200);
         }
-        if (!foundStreams.length) {
-          foundStreams = await tryFetchStreams('https://movieboxhd.net', { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` });
+        return st;
+      };
+      const workP = (async () => {
+        let streams = await fetchOneDp(dpCandidates[0]);
+        if (!streams.length && dpCandidates[1]) {
+          streams = await fetchOneDp(dpCandidates[1]);
         }
-        if (foundStreams.length) break;
-      }
+        return streams;
+      })();
+      const foundStreams = await Promise.race([
+        workP,
+        new Promise((resolve) => setTimeout(() => resolve([]), 5500)),
+      ]);
       return { dub: d, streams: foundStreams };
     }),
   );

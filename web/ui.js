@@ -3338,7 +3338,7 @@ const Player = {
         waitDirectTimer = setTimeout(() => {
           loadingDirect = false;
           resumeHeldVideo();
-        }, 4200);
+        }, 9500);
       }
       const sep = baseAudioUrl.includes('?') ? '&' : '?';
       compAv.muted = Boolean(this.userMuted);
