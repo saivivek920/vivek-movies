@@ -843,7 +843,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
         }
       };
       const fetchOneDp = async (dp) => {
-        const qPath = `/wefeed-h5api-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
+        const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
         const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
         let st = await tryFetch(`${H5}${qPath}`, hdr, 3800);
         if (!st.length) {
