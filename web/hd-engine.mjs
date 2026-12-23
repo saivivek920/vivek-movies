@@ -1,0 +1,954 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import vm from 'node:vm';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const HDHUB_ORIGIN = 'https://new18.hdhub4u.cl';
+const PLAY4U_ORIGIN = 'https://play4u.org';
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const webcrypto = crypto.webcrypto;
+
+const LANG_NAME_BY_CODE = {
+  en: 'English', eng: 'English',
+  hi: 'Hindi', hin: 'Hindi',
+  te: 'Telugu', tel: 'Telugu',
+  ta: 'Tamil', tam: 'Tamil',
+  ml: 'Malayalam', mal: 'Malayalam',
+  kn: 'Kannada', kan: 'Kannada',
+  bn: 'Bengali', ben: 'Bengali',
+  mr: 'Marathi', mar: 'Marathi',
+  pa: 'Punjabi', pan: 'Punjabi',
+  gu: 'Gujarati', guj: 'Gujarati',
+  ur: 'Urdu', urd: 'Urdu',
+  ja: 'Japanese', jpn: 'Japanese',
+  ko: 'Korean', kor: 'Korean',
+  es: 'Spanish', fr: 'French', de: 'German',
+  it: 'Italian', pt: 'Portuguese', zh: 'Chinese',
+};
+
+function normLangCode(raw = '') {
+  const s = String(raw || '').toLowerCase().replace(/\([^)]*\)/g, '').trim();
+  const map = {
+    english: 'en', eng: 'en', en: 'en',
+    hindi: 'hi', hin: 'hi', hi: 'hi',
+    telugu: 'te', tel: 'te', te: 'te',
+    tamil: 'ta', tam: 'ta', ta: 'ta',
+    malayalam: 'ml', mal: 'ml', ml: 'ml',
+    kannada: 'kn', kan: 'kn', kn: 'kn',
+    bengali: 'bn', ben: 'bn', bn: 'bn',
+    marathi: 'mr', mar: 'mr', mr: 'mr',
+    punjabi: 'pa', pan: 'pa', pa: 'pa',
+    gujarati: 'gu', guj: 'gu', gu: 'gu',
+    japanese: 'ja', jpn: 'ja', ja: 'ja',
+    korean: 'ko', kor: 'ko', ko: 'ko',
+  };
+  return map[s] || s.slice(0, 2);
+}
+
+function normTitleTokens(str = '') {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanHdIndexTitle(raw = '') {
+  return String(raw || '')
+    .replace(/&#\d+;|&amp;/g, ' ')
+    .replace(/\((?:19|20)\d{2}[^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\|.*$/, ' ')
+    .split(/\b(?:ds4k|4k|2160p|1080p|720p|480p|360p|web-?dl|webrip|bluray|blu-ray|hdrip|hdtc|imax|reloaded|uncut|dual\s*audio|multi[\s-]*audio|hindi|english|telugu|tamil|malayalam|kannada|punjabi|marathi|season\s*\d+|all\s*episodes|full\s*movie|x264|x265|hevc|10bit|dd5\.1|ddp5\.1|dd2\.0|org)\b/i)[0]
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/* Load compact 13,071-title index into memory once */
+let hdCatalogRows = [];
+let hdExactMap = new Map();
+let hd4kExactMap = new Map();
+let hd4kShelfCache = null;
+
+function loadCatalogIndex() {
+  if (hdCatalogRows.length) return;
+  try {
+    const gzPath = path.join(ROOT, 'hd-index.json.gz');
+    if (!fs.existsSync(gzPath)) return;
+    const raw = JSON.parse(zlib.gunzipSync(fs.readFileSync(gzPath)).toString('utf8'));
+    if (!Array.isArray(raw)) return;
+    hdCatalogRows = raw.map((row) => {
+      const slug = String(row[0] || '');
+      const fullTitle = String(row[1] || '');
+      const year = Number(row[2]) || 0;
+      const has4k = Number(row[3]) === 1;
+      const base = normTitleTokens(cleanHdIndexTitle(fullTitle));
+      const isTv = /\b(?:season|episode|series|s0?\d+)\b/i.test(fullTitle);
+      const seasonM = fullTitle.match(/\bseason\s*[-_. ]?(\d+)/i);
+      const season = seasonM ? Number(seasonM[1]) : 0;
+      const entry = { slug, fullTitle, year, has4k, base, isTv, season, tokens: base ? base.split(' ') : [] };
+      if (base) {
+        const list = hdExactMap.get(base) || [];
+        list.push(entry);
+        hdExactMap.set(base, list);
+        if (has4k) {
+          const l4 = hd4kExactMap.get(base) || [];
+          l4.push(entry);
+          hd4kExactMap.set(base, l4);
+        }
+      }
+      return entry;
+    });
+  } catch {
+    hdCatalogRows = [];
+  }
+}
+
+loadCatalogIndex();
+
+export function get4kShelfItems() {
+  if (hd4kShelfCache) return hd4kShelfCache;
+  try {
+    const p = path.join(ROOT, 'hd-4k-shelf.json.gz');
+    if (!fs.existsSync(p)) return [];
+    const data = JSON.parse(zlib.gunzipSync(fs.readFileSync(p)).toString('utf8'));
+    hd4kShelfCache = Array.isArray(data) ? data : [];
+    return hd4kShelfCache;
+  } catch {
+    return [];
+  }
+}
+
+export function lookupHdCatalog({ title = '', altTitle = '', year = 0, type = 'movie', season = 1 }) {
+  loadCatalogIndex();
+  const isTv = type === 'tv';
+  const reqYear = Number(String(year || '').slice(0, 4)) || 0;
+  const reqSeason = Number(season) || 1;
+  const targets = [normTitleTokens(title), normTitleTokens(altTitle)].filter((x) => x.length >= 2);
+  if (!targets.length) return [];
+
+  const candidates = [];
+  const seen = new Set();
+  for (const t of targets) {
+    for (const item of hdExactMap.get(t) || []) {
+      if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push({ item, baseScore: 100 }); }
+    }
+    if (isTv) {
+      for (const item of hdExactMap.get(`${t} season ${reqSeason}`) || []) {
+        if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push({ item, baseScore: 120 }); }
+      }
+    }
+  }
+
+  /* Prefix / token subset search if exact clean title didn't hit (e.g. "Pushpa 2" -> "pushpa 2 the rule") */
+  if (!candidates.length) {
+    const words = targets[0].split(' ').filter((w) => w.length >= 2 || /^\d+$/.test(w));
+    if (words.length) {
+      for (const item of hdCatalogRows) {
+        if (seen.has(item.slug) || !item.base) continue;
+        const startsPref = item.base === targets[0] || item.base.startsWith(targets[0] + ' ');
+        const subsetOk = words.length >= 2 && words.every((w) => item.tokens.includes(w)) && Math.abs(item.tokens.length - words.length) <= 4;
+        if (startsPref || subsetOk) {
+          seen.add(item.slug);
+          candidates.push({ item, baseScore: startsPref ? 85 : 68 - Math.abs(item.tokens.length - words.length) * 6 });
+        }
+      }
+    }
+  }
+
+  const scored = candidates
+    .map(({ item, baseScore }) => {
+      let sc = baseScore;
+      if (isTv !== item.isTv && !(isTv && item.season > 0)) sc -= 45;
+      if (isTv && item.season > 0) {
+        if (item.season === reqSeason) sc += 30;
+        else sc -= 60;
+      }
+      if (reqYear >= 1900 && item.year >= 1900) {
+        const diff = Math.abs(reqYear - item.year);
+        if (diff === 0) sc += 35;
+        else if (diff === 1 && /\bencore\b/i.test(item.fullTitle) === false) sc += 15;
+        else if (diff > 1 && !/\bencore\b/i.test(item.fullTitle)) sc -= 75;
+      }
+      if (item.has4k) sc += 8;
+      if (/\bhdtc|pre-?hd|cam|hdts\b/i.test(item.fullTitle)) sc -= 12;
+      return { item, sc };
+    })
+    .filter((x) => x.sc >= 40)
+    .sort((a, b) => b.sc - a.sc);
+
+  return scored.map((x) => x.item);
+}
+
+export function checkHas4kForTitles(items = []) {
+  loadCatalogIndex();
+  const out = {};
+  for (const it of items) {
+    if (!it || !it.id) continue;
+    const targets = [normTitleTokens(it.title || ''), normTitleTokens(it.originalTitle || '')].filter((x) => x.length >= 2);
+    const y = Number(String(it.year || '').slice(0, 4)) || 0;
+    const isTv = it.type === 'tv';
+    let matched = false;
+    for (const t of targets) {
+      let list = hd4kExactMap.get(t);
+      if ((!list || !list.length) && y >= 1900) {
+        list = [];
+        for (const [k, entries] of hd4kExactMap.entries()) {
+          if (k.startsWith(t + ' ')) list.push(...entries);
+        }
+      }
+      if (!list || !list.length) continue;
+      for (const entry of list) {
+        if (isTv && !entry.isTv && !entry.season) continue;
+        if (!isTv && entry.isTv) continue;
+        if (y >= 1900 && entry.year >= 1900 && Math.abs(y - entry.year) > 1) {
+          if (!/\bencore|re-?release|imax\b/i.test(entry.fullTitle)) continue;
+        }
+        matched = true;
+        break;
+      }
+      if (matched) break;
+    }
+    if (matched) out[String(it.id)] = '4K';
+  }
+  return out;
+}
+
+async function fetchText(url, { headers = {}, timeoutMs = 8000 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      redirect: 'follow',
+      headers: {
+        'User-Agent': CHROME_UA,
+        'Accept': '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        ...headers,
+      },
+    });
+    const text = await res.text();
+    return { status: res.status, url: res.url, headers: res.headers, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeMediaRange(url, referer = '') {
+  if (!url || !/^https:\/\//i.test(url)) return { ok: false };
+  if (/googleusercontent\.com\/pw\/|favicon\.|\.(?:png|jpe?g|webp|gif|svg|css|js)(?:\?|$)/i.test(url)) {
+    return { ok: false };
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4500);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: ctrl.signal,
+      redirect: 'follow',
+      headers: {
+        'User-Agent': CHROME_UA,
+        'Range': 'bytes=0-1023',
+        ...(referer ? { Referer: referer } : {}),
+      },
+    });
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    const cr = String(res.headers.get('content-range') || '');
+    const cl = Number(res.headers.get('content-length') || 0);
+    let totalSize = 0;
+    const m = cr.match(/\/(\d+)$/);
+    if (m) totalSize = Number(m[1]) || 0;
+    else if (res.status === 200 && cl > 100000) totalSize = cl;
+    try { await res.body?.cancel(); } catch {}
+    if ((res.status === 206 || res.status === 200) && !ct.includes('text/html') && !ct.includes('image/')) {
+      return { ok: true, status: res.status, url: res.url || url, size: totalSize, ct };
+    }
+    return { ok: false, status: res.status };
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* --------------------- Greenmotors & HubCloud Resolver --------------------- */
+
+function b64DecodeStr(s) {
+  let str = String(s || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+  str += '='.repeat((4 - (str.length % 4)) % 4);
+  return Buffer.from(str, 'base64').toString('utf8');
+}
+
+function rot13(s) {
+  return String(s || '').replace(/[a-zA-Z]/g, (c) => {
+    const base = c <= 'Z' ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - base + 13) % 26) + base);
+  });
+}
+
+function decodeGreenmotorsFromHtml(html) {
+  const m = String(html || '').match(/s\(\s*['"]o['"]\s*,\s*['"]([A-Za-z0-9+/=_-]+)['"]/);
+  if (!m) return '';
+  try {
+    const d1 = b64DecodeStr(m[1]);
+    const d2 = b64DecodeStr(d1);
+    const r = rot13(d2);
+    const parsed = JSON.parse(b64DecodeStr(r));
+    if (parsed && parsed.o) return b64DecodeStr(parsed.o);
+  } catch {}
+  return '';
+}
+
+function parseHdhubDetailHtml(page, slug) {
+  const titleMatch = page.match(/<span class="material-text">\s*([\s\S]*?)\s*<\/span>/) ||
+    page.match(/property="og:title"\s+content="([^"]+)"/i);
+  const title = (titleMatch ? titleMatch[1] : slug).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const downs = [];
+  const seen = new Set();
+  for (const m of page.matchAll(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const href = m[1].replace(/&amp;/g, '&').trim();
+    const lab = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!href || !href.startsWith('http') || !lab) continue;
+    if (!/\d{3,4}p|4k|2160p/i.test(lab)) continue;
+    if (/\.zip\b|sample|trailer|watch\s*online/i.test(lab)) continue;
+    const key = `${href}|${lab}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const szMatch = lab.match(/\[([^\]]*?(?:mb|gb)[^\]]*)\]/i);
+    const qMatch = lab.match(/(2160p|4k|1080p|720p|480p)/i);
+    downs.push({
+      label: lab,
+      url: href,
+      sizeText: szMatch ? szMatch[1].trim() : '',
+      q: qMatch ? qMatch[1].toLowerCase() : 'hd',
+      isHevc: /\b(?:hevc|x265|10bit)\b/i.test(lab),
+      isX264: /\b(?:x264|h\.?264|avc)\b/i.test(lab),
+      isMultiAudioHint: /dual|multi|hindi|telugu|tamil/i.test(lab),
+    });
+  }
+  const eps = [];
+  for (const m of page.matchAll(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const href = m[1].replace(/&amp;/g, '&').trim();
+    const lab = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!href.startsWith('http') || !lab) continue;
+    const epM = lab.match(/^(?:episode|ep)\s*\.?\s*(\d+)/i);
+    if (epM) eps.push({ n: Number(epM[1]), label: lab, url: href });
+  }
+  return { slug, title, downloads: downs.slice(0, 28), episodes: eps.slice(0, 120) };
+}
+
+async function resolveGamerxytOrHubcloud(hubUrl) {
+  let cur = hubUrl;
+  let lastHtml = '';
+  for (let step = 0; step < 4; step += 1) {
+    if (!cur || !/^https:\/\//i.test(cur)) break;
+    let r;
+    try {
+      r = await fetchText(cur, { headers: { Referer: HDHUB_ORIGIN + '/' }, timeoutMs: 7000 });
+    } catch { break; }
+    if (r.status >= 400) break;
+    cur = r.url || cur;
+    lastHtml = r.text || '';
+    if (/r2\.cloudflarestorage\.com/i.test(cur)) return [cur];
+    const dlIdM = lastHtml.match(/id="download"[^>]*href="([^"]+)"/i) ||
+      lastHtml.match(/href="([^"]+)"[^>]*id="download"/i);
+    let nextUrl = dlIdM ? dlIdM[1] : '';
+    if (!nextUrl) {
+      const gxM = lastHtml.match(/https?:\/\/gamerxyt\.com\/hubcloud\.php[^"'\s<>]+/i);
+      if (gxM) nextUrl = gxM[0];
+    }
+    if (!nextUrl) {
+      for (const m of lastHtml.matchAll(/https?:\/\/(?:hubcloud|hubdrive)\.[a-z0-9-]+\/(?:drive|file)\/[^"'\s<>]+/gi)) {
+        const u = m[0];
+        if (!/\/drive\/admin/i.test(u) && u.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) {
+          nextUrl = u;
+          break;
+        }
+      }
+    }
+    if (nextUrl) {
+      cur = nextUrl.replace(/&amp;/g, '&');
+      if (cur.includes('gamerxyt.com')) {
+        try {
+          const gr = await fetchText(cur, { headers: { Referer: 'https://hubcloud.mov/' }, timeoutMs: 7000 });
+          lastHtml = gr.text || '';
+          break;
+        } catch { break; }
+      }
+      continue;
+    }
+    break;
+  }
+
+  /* Collect prioritized candidate mirrors from gamerxyt/hubcloud page (R2 FSLv2 first, never blog logo) */
+  const cands = [];
+  const seen = new Set();
+  const pushCand = (u, priority) => {
+    const clean = String(u || '').replace(/&amp;/g, '&').trim();
+    if (!clean || !clean.startsWith('https://') || seen.has(clean)) return;
+    if (/googleusercontent\.com\/pw\/|hubcloud\.mov\/drive\/admin|hubcloud\.mov\/tg\/|t\.me\/|tinyurl|snvhost|one\.one\.one\.one/i.test(clean)) return;
+    seen.add(clean);
+    cands.push({ url: clean, priority });
+  };
+  for (const m of lastHtml.matchAll(/href="(https:\/\/[^"]+)"/gi)) {
+    const u = m[1];
+    if (/r2\.cloudflarestorage\.com/i.test(u)) pushCand(u, 100);
+    else if (/pixeldrain\.com\/(?:u|api\/file)\//i.test(u)) pushCand(u, 85);
+    else if (/\.mkv|\.mp4/i.test(u) && !/workers\.dev/i.test(u)) pushCand(u, 80);
+    else if (/workers\.dev/i.test(u)) pushCand(u, 40);
+  }
+  cands.sort((a, b) => b.priority - a.priority);
+  return cands.map((c) => c.url);
+}
+
+async function resolveDownloadEntry(dlUrl) {
+  let targetUrl = dlUrl;
+  if (/greenmotors\./i.test(targetUrl)) {
+    const gr = await fetchText(targetUrl, { headers: { Referer: HDHUB_ORIGIN + '/' }, timeoutMs: 6500 }).catch(() => null);
+    const decoded = gr ? decodeGreenmotorsFromHtml(gr.text) : '';
+    if (!decoded) return [];
+    targetUrl = decoded;
+  }
+  if (/hblinks\.lol/i.test(targetUrl)) {
+    const hr = await fetchText(targetUrl, { headers: { Referer: 'https://greenmotors.cc/' }, timeoutMs: 6500 }).catch(() => null);
+    if (!hr) return [];
+    const links = [...hr.text.matchAll(/href="(https:\/\/[^"]+)"/gi)]
+      .map((m) => m[1])
+      .filter((u) => /hubcloud\.|hubdrive\.|gdflix\./i.test(u) && !/\/drive\/admin/i.test(u));
+    const hub = links.find((u) => /hubcloud\./i.test(u)) || links[0];
+    if (!hub) return [];
+    targetUrl = hub;
+  }
+  if (/4khdhub\./i.test(targetUrl)) {
+    const r4 = await fetchText(targetUrl, { headers: { Referer: HDHUB_ORIGIN + '/' }, timeoutMs: 6500 }).catch(() => null);
+    if (!r4) return [];
+    const gms = [...r4.text.matchAll(/href="(https:\/\/greenmotors\.[^"]+)"/gi)].map((m) => m[1]);
+    if (gms.length) {
+      return resolveDownloadEntry(gms[0]);
+    }
+    return [];
+  }
+  if (/hubcloud\.|hubdrive\./i.test(targetUrl)) {
+    return resolveGamerxytOrHubcloud(targetUrl);
+  }
+  return [];
+}
+
+function inferLanguagesFromTitle(label = '', pageTitle = '') {
+  const joined = `${label} ${pageTitle}`;
+  const found = [];
+  const checks = [
+    ['Telugu', /\btelugu|\btel\b/i],
+    ['Hindi', /\bhindi|\bhin\b/i],
+    ['Tamil', /\btamil|\btam\b/i],
+    ['Malayalam', /\bmalayalam|\bmal\b/i],
+    ['Kannada', /\bkannada|\bkan\b/i],
+    ['English', /\benglish|\beng\b/i],
+  ];
+  for (const [name, rx] of checks) {
+    if (rx.test(joined)) found.push(name);
+  }
+  return found.length ? found : ['Original'];
+}
+
+function inferAudioSafety(label = '', url = '') {
+  const s = `${label} ${url}`;
+  const hasEac3 = /\b(?:ddp?5\.1|dd5\.1|e-?ac-?3|ac3|atmos|truehd|dts)\b/i.test(s);
+  const hasAac = /\baac\b/i.test(s);
+  if (hasEac3 && !hasAac) return { audioCodec: 'eac3', inAppAudioOk: false };
+  return { audioCodec: 'aac', inAppAudioOk: true };
+}
+
+export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, forDownloads = false } = {}) {
+  const kind = ctx.type === 'tv' ? 'tv' : 'movie';
+  let candidates = lookupHdCatalog({
+    title: ctx.title,
+    altTitle: ctx.originalTitle,
+    year: ctx.year,
+    type: kind,
+    season: ctx.season || 1,
+  });
+
+  if (!candidates.length && ctx.title) {
+    try {
+      const sr = await fetchText(`${HDHUB_ORIGIN}/?s=${encodeURIComponent(ctx.title)}`, { timeoutMs: 6500 });
+      if (sr.status === 200) {
+        const liveMatches = [];
+        for (const m of sr.text.matchAll(/<a[^>]+href="https?:\/\/[^/]+\/([a-z0-9-]+)\/"[^>]*>([\s\S]*?)<\/a>/gi)) {
+          const sl = m[1];
+          const t = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          if (t.length > 8 && !sl.startsWith('category') && !sl.startsWith('page')) {
+            liveMatches.push({ slug: sl, fullTitle: t, year: 0, has4k: /4k|2160p/i.test(t) });
+          }
+        }
+        if (liveMatches.length) candidates = liveMatches.slice(0, 2);
+      }
+    } catch {}
+  }
+
+  if (!candidates.length) return { sources: [], downloads: [], has4k: false };
+  const picked = candidates[0];
+  let detail = null;
+  for (const cand of candidates.slice(0, 2)) {
+    const dr = await fetchText(`${HDHUB_ORIGIN}/${encodeURIComponent(cand.slug)}/`, { timeoutMs: 7000 }).catch(() => null);
+    if (dr && dr.status === 200 && /material-text|og:title/i.test(dr.text)) {
+      detail = parseHdhubDetailHtml(dr.text, cand.slug);
+      if (detail.downloads.length || detail.episodes.length) break;
+    }
+  }
+  if (!detail) return { sources: [], downloads: [], has4k: Boolean(picked.has4k) };
+
+  let dlPool = [];
+  if (kind === 'tv' && detail.episodes.length) {
+    const epNum = Math.max(1, Number(ctx.episode) || 1);
+    const epRow = detail.episodes.find((e) => e.n === epNum);
+    if (epRow) dlPool.push({ label: epRow.label, url: epRow.url, q: '1080p', isHevc: false, isX264: true });
+  }
+  if (!dlPool.length) {
+    /* Pick best coverage across 4K, 1080p x264 (guaranteed AVC+AAC!), 1080p HEVC, 720p, 480p */
+    const byBucket = [];
+    const pickFirst = (pred) => {
+      const hit = detail.downloads.find((d) => pred(d) && !byBucket.includes(d));
+      if (hit) byBucket.push(hit);
+    };
+    pickFirst((d) => d.q === '4k' || d.q === '2160p');
+    pickFirst((d) => d.q === '1080p' && d.isX264);
+    pickFirst((d) => d.q === '1080p' && !d.isX264);
+    pickFirst((d) => d.q === '720p' && (d.isHevc || d.isX264));
+    pickFirst((d) => d.q === '480p');
+    for (const d of detail.downloads) {
+      if (byBucket.length >= (forDownloads ? 8 : maxItems)) break;
+      if (!byBucket.includes(d)) byBucket.push(d);
+    }
+    dlPool = byBucket.slice(0, forDownloads ? 8 : maxItems);
+  }
+
+  const resolvedGroups = await Promise.all(
+    dlPool.map(async (entry) => {
+      const cands = await resolveDownloadEntry(entry.url).catch(() => []);
+      for (const cUrl of cands.slice(0, 3)) {
+        const probe = await probeMediaRange(cUrl, 'https://gamerxyt.com/');
+        if (probe.ok) {
+          const fname = decodeURIComponent(probe.url.split('/').pop()?.split('?')[0] || '');
+          const safety = inferAudioSafety(`${entry.label} ${fname}`, probe.url);
+          const langs = inferLanguagesFromTitle(fname || entry.label, detail.title);
+          const qNum = entry.q === '4k' || entry.q === '2160p' || /\b(?:2160p?|4k)\b/i.test(fname)
+            ? 2160
+            : entry.q === '1080p' || /\b1080p?\b/i.test(fname)
+              ? 1080
+              : entry.q === '720p' || /\b720p?\b/i.test(fname)
+                ? 720
+                : 480;
+          return {
+            url: probe.url,
+            signedUrl: signMediaUrl ? signMediaUrl(probe.url) : probe.url,
+            quality: qNum >= 2160 ? '4K' : `${qNum}p`,
+            height: qNum,
+            size: probe.size || 0,
+            sizeText: entry.sizeText,
+            labelText: entry.label,
+            fileName: fname,
+            langs,
+            audioCodec: safety.audioCodec,
+            inAppAudioOk: safety.inAppAudioOk,
+            isHevc: entry.isHevc || /x265|hevc|10bit/i.test(fname),
+          };
+        }
+      }
+      return null;
+    }),
+  );
+
+  const valid = resolvedGroups.filter(Boolean);
+  const sources = [];
+  for (const v of valid) {
+    /* Only expose 4K MKV in-app if it doesn't require E-AC3 surround, OR expose cleanly tagged so auto-pick never defaults to silent DDP5.1! */
+    const primaryLang = v.langs[0] || 'Original';
+    sources.push({
+      url: v.signedUrl,
+      type: 'mp4',
+      quality: v.quality,
+      label: `Cloud - ${primaryLang}`,
+      size: v.size,
+      scraperName: v.inAppAudioOk ? 'VIVEK Cloud' : 'VIVEK UHD (VLC/5.1)',
+      audioCodec: v.audioCodec,
+      audioWarn: !v.inAppAudioOk,
+      tracks: [],
+    });
+  }
+
+  return {
+    sources,
+    downloads: valid,
+    has4k: Boolean(picked.has4k || valid.some((v) => v.height >= 2160)),
+  };
+}
+
+/* --------------------- Play4u Multi-Audio HLS Engine ---------------------- */
+
+function decryptPlay4uHtml(html, watchUrl) {
+  const mPlay = html.match(/window\.__PA_PLAY__\s*=\s*(\{[\s\S]*?\});/);
+  if (!mPlay) return null;
+  let playObj;
+  try {
+    playObj = JSON.parse(mPlay[1]);
+  } catch {
+    return null;
+  }
+  const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+  const big = scripts.find((s) => s.includes('pa!~'));
+  if (!big) return null;
+  const sep = big.indexOf('function _0x');
+  if (sep < 0) return null;
+  const nl = big.lastIndexOf('\n', sep);
+  const decryptCode = big.slice(nl + 1);
+  const noop = () => {};
+  const makeEl = () => ({
+    style: {},
+    classList: { add: noop, remove: noop, toggle: noop },
+    addEventListener: noop,
+    setAttribute: noop,
+    removeAttribute: noop,
+    getAttribute: () => '',
+    querySelector: makeEl,
+    querySelectorAll: () => [],
+    appendChild: noop,
+    innerHTML: '',
+  });
+  let parsedUrl;
+  try { parsedUrl = new URL(watchUrl); } catch { parsedUrl = new URL(PLAY4U_ORIGIN); }
+  const sealMatch = html.match(/__PA_SEAL_KEY__\s*=\s*"([^"]+)"/);
+  const sandbox = {
+    window: null,
+    self: null,
+    document: {
+      currentScript: null,
+      readyState: 'complete',
+      addEventListener: noop,
+      querySelector: makeEl,
+      querySelectorAll: () => [],
+      getElementById: makeEl,
+      createElement: makeEl,
+      body: makeEl(),
+      head: makeEl(),
+    },
+    navigator: { userAgent: CHROME_UA, language: 'en-US' },
+    location: {
+      href: parsedUrl.href,
+      origin: parsedUrl.origin,
+      hostname: parsedUrl.hostname,
+      pathname: parsedUrl.pathname,
+      search: parsedUrl.search,
+    },
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setTimeout,
+    clearTimeout,
+    setInterval: noop,
+    clearInterval: noop,
+    console: { log: noop, warn: noop, error: noop },
+    Object, Array, String, Number, Math, Date, JSON, Promise, RegExp, Error, URL, URLSearchParams,
+    encodeURIComponent, decodeURIComponent, parseInt, parseFloat, isNaN, isFinite,
+    __PA_PLAY__: playObj,
+    __PA_SEAL_KEY__: sealMatch ? sealMatch[1] : 'pa4u-stream-seal-v1',
+    __PA_SITE__: 'Play4u',
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  try {
+    vm.runInNewContext(decryptCode, sandbox, { timeout: 900 });
+  } catch {
+    return null;
+  }
+  return sandbox.__PA_PLAY__;
+}
+
+function parseMasterM3u8Meta(masterTxt, masterUrl) {
+  const audios = [];
+  const subs = [];
+  const variants = [];
+  const lines = String(masterTxt || '').split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i].trim();
+    if (!ln) continue;
+    if (ln.startsWith('#EXT-X-MEDIA:TYPE=AUDIO')) {
+      const nameM = ln.match(/NAME="([^"]+)"/);
+      const langM = ln.match(/LANGUAGE="([^"]+)"/);
+      const chM = ln.match(/CHANNELS="(\d+)"/);
+      const defM = ln.match(/DEFAULT=(YES|NO)/);
+      const name = nameM ? nameM[1] : 'Audio';
+      const code = normLangCode(langM ? langM[1] : name);
+      const channels = chM ? Number(chM[1]) : 2;
+      const dispName = LANG_NAME_BY_CODE[code] || name.replace(/\s*\(5\.1\)/i, '').trim() || 'Original';
+      audios.push({ name, dispName, code, channels, isDefault: defM ? defM[1] === 'YES' : false });
+    } else if (ln.startsWith('#EXT-X-MEDIA:TYPE=SUBTITLES')) {
+      const nameM = ln.match(/NAME="([^"]+)"/);
+      const langM = ln.match(/LANGUAGE="([^"]+)"/);
+      const uriM = ln.match(/URI="([^"]+)"/);
+      if (uriM) {
+        subs.push({
+          label: nameM ? nameM[1] : 'Subtitle',
+          lang: normLangCode(langM ? langM[1] : 'en'),
+          rawUrl: new URL(uriM[1], masterUrl).toString(),
+        });
+      }
+    } else if (ln.startsWith('#EXT-X-STREAM-INF:')) {
+      const resM = ln.match(/RESOLUTION=(\d+)x(\d+)/);
+      const codM = ln.match(/CODECS="([^"]+)"/);
+      const bwM = ln.match(/(?:^|,)BANDWIDTH=(\d+)/);
+      const idM = ln.match(/STABLE-VARIANT-ID="([^"]+)"/);
+      const nextUri = (lines[i + 1] || '').trim();
+      if (nextUri && !nextUri.startsWith('#')) {
+        const width = resM ? Number(resM[1]) : 0;
+        const height = resM ? Number(resM[2]) : 720;
+        const labelH = width >= 3600 || height >= 2000
+          ? 2160
+          : width >= 1800 || height >= 1000
+            ? 1080
+            : width >= 1100 || height >= 680
+              ? 720
+              : 480;
+        const codecs = codM ? codM[1] : 'avc1';
+        variants.push({
+          width,
+          height,
+          labelH,
+          quality: labelH >= 2160 ? '4K' : `${labelH}p`,
+          codecs,
+          isAvc: /^avc1/i.test(codecs),
+          bandwidth: bwM ? Number(bwM[1]) : 0,
+          variantId: idM ? idM[1] : '',
+          uri: new URL(nextUri, masterUrl).toString(),
+        });
+      }
+    }
+  }
+  return { audios, subs, variants };
+}
+
+export async function resolvePlay4uStreams(ctx, { imdbId = '', tmdbKey = '', signHlsUrl, signHlsSubUrl } = {}) {
+  const kind = ctx.type === 'tv' ? 'tv' : 'movie';
+  let resolvedImdb = String(imdbId || '').trim();
+
+  if (!/^tt\d{5,12}$/.test(resolvedImdb) && /^\d+$/.test(String(ctx.tmdbId || '')) && tmdbKey) {
+    try {
+      const er = await fetchText(`https://api.themoviedb.org/3/${kind}/${ctx.tmdbId}/external_ids?api_key=${tmdbKey}`, { timeoutMs: 4500 });
+      if (er.status === 200) {
+        const ej = JSON.parse(er.text);
+        if (ej && /^tt\d{5,12}$/.test(String(ej.imdb_id || ''))) resolvedImdb = ej.imdb_id;
+      }
+    } catch {}
+  }
+
+  let watchUrl = '';
+  if (/^tt\d{5,12}$/.test(resolvedImdb)) {
+    watchUrl = kind === 'tv'
+      ? `${PLAY4U_ORIGIN}/series/${resolvedImdb}?s=${Math.max(1, Number(ctx.season) || 1)}&ep=${Math.max(1, Number(ctx.episode) || 1)}`
+      : `${PLAY4U_ORIGIN}/watch/${resolvedImdb}`;
+  } else if (ctx.title) {
+    try {
+      const sr = await fetchText(`${PLAY4U_ORIGIN}/api/search.php?q=${encodeURIComponent(ctx.title)}`, {
+        headers: { Referer: PLAY4U_ORIGIN + '/' },
+        timeoutMs: 5000,
+      });
+      if (sr.status === 200) {
+        const sj = JSON.parse(sr.text);
+        const items = Array.isArray(sj?.items) ? sj.items : [];
+        const match = items.find((it) => ctx.tmdbId && String(it.tmdb_id) === String(ctx.tmdbId)) ||
+          items.find((it) => it.title && normTitleTokens(it.title) === normTitleTokens(ctx.title));
+        if (match?.watch) {
+          watchUrl = PLAY4U_ORIGIN + match.watch + (kind === 'tv' ? `?s=${Math.max(1, Number(ctx.season) || 1)}&ep=${Math.max(1, Number(ctx.episode) || 1)}` : '');
+        }
+      }
+    } catch {}
+  }
+
+  if (!watchUrl) return null;
+  const pageRes = await fetchText(watchUrl, { headers: { Referer: PLAY4U_ORIGIN + '/' }, timeoutMs: 6500 }).catch(() => null);
+  if (!pageRes || pageRes.status !== 200 || !pageRes.text.includes('__PA_PLAY__')) return null;
+
+  const playState = decryptPlay4uHtml(pageRes.text, watchUrl);
+  if (!playState) return null;
+  for (let tick = 0; tick < 26; tick += 1) {
+    if (playState?.item?.video_url || (playState?.streams || []).some((s) => s?.m3u8_url)) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+
+  const masterUrls = [];
+  const primaryM3u8 = playState?.item?.video_url;
+  if (primaryM3u8 && /^https?:\/\//i.test(primaryM3u8)) masterUrls.push(primaryM3u8);
+  for (const s of playState?.streams || []) {
+    if (s?.m3u8_url && /^https?:\/\//i.test(s.m3u8_url) && !masterUrls.includes(s.m3u8_url)) {
+      masterUrls.push(s.m3u8_url);
+    }
+  }
+  if (!masterUrls.length) return null;
+
+  const masterUrl = masterUrls[0];
+  const mRes = await fetchText(masterUrl, { headers: { Referer: watchUrl }, timeoutMs: 6500 }).catch(() => null);
+  if (!mRes || mRes.status !== 200 || !mRes.text.includes('#EXTM3U')) return null;
+
+  const meta = parseMasterM3u8Meta(mRes.text, masterUrl);
+  if (!meta.variants.length) return null;
+
+  /* Deduplicate unique video qualities (prefer avc1 H.264 over hvc1 at identical height for 100% browser compat) */
+  const qMap = new Map();
+  for (const v of meta.variants) {
+    const prev = qMap.get(v.labelH);
+    if (!prev || (!prev.isAvc && v.isAvc) || (prev.isAvc === v.isAvc && v.bandwidth > prev.bandwidth)) {
+      qMap.set(v.labelH, v);
+    }
+  }
+  const uniqueVariants = [...qMap.values()].sort((a, b) => b.labelH - a.labelH);
+
+  /* Deduplicate unique audio languages (always preferring crisp 2ch stereo AAC internally!) */
+  const langMap = new Map();
+  for (const a of meta.audios) {
+    const k = a.code || normLangCode(a.dispName);
+    if (!k) continue;
+    const prev = langMap.get(k);
+    if (!prev || (prev.channels !== 2 && a.channels === 2)) {
+      langMap.set(k, { code: k, name: a.dispName });
+    }
+  }
+  const langs = [...langMap.values()];
+  if (!langs.length) langs.push({ code: '', name: 'Original' });
+
+  const tracks = meta.subs.slice(0, 12).map((st) => ({
+    lang: st.lang || 'en',
+    label: st.label,
+    url: signHlsSubUrl ? signHlsSubUrl(st.rawUrl, watchUrl) : st.rawUrl,
+  }));
+
+  const sources = [];
+  for (const lg of langs) {
+    for (const v of uniqueVariants) {
+      sources.push({
+        url: signHlsUrl(masterUrl, watchUrl, lg.code, v.labelH),
+        type: 'hls',
+        quality: v.quality,
+        label: `Fast HLS - ${lg.name}`,
+        audioCodec: 'aac',
+        scraperName: 'VIVEK Fast',
+        tracks,
+      });
+    }
+  }
+
+  return {
+    sources,
+    has4k: uniqueVariants.some((v) => v.labelH >= 2160),
+    masterUrl,
+    watchUrl,
+  };
+}
+
+/* Rewrites master or media playlist so chosen language's 2ch stereo AAC is DEFAULT=YES & chosen height is pinned */
+export function rewriteHlsPlaylist(body, baseUrl, referer, { lang = '', targetH = 0, signHlsSegment }) {
+  const lines = String(body || '').split(/\r?\n/);
+  const isMaster = lines.some((l) => l.startsWith('#EXT-X-STREAM-INF:'));
+
+  if (!isMaster) {
+    const out = [];
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s) continue;
+      if (s.startsWith('#')) {
+        out.push(line.replace(/URI="([^"]+)"/g, (_, u) => `URI="${signHlsSegment(new URL(u, baseUrl).toString(), referer)}"`));
+      } else {
+        out.push(signHlsSegment(new URL(s, baseUrl).toString(), referer));
+      }
+    }
+    return out.join('\n') + '\n';
+  }
+
+  /* Master playlist rewrite: enforce DEFAULT=YES on requested language's CHANNELS="2" stereo AAC! */
+  const hasStereoForLang = lang
+    ? lines.some((l) => {
+        if (!l.startsWith('#EXT-X-MEDIA:TYPE=AUDIO')) return false;
+        const lm = l.match(/LANGUAGE="([^"]+)"/);
+        const ch = l.match(/CHANNELS="(\d+)"/);
+        return lm && normLangCode(lm[1]) === lang && (!ch || Number(ch[1]) === 2);
+      })
+    : false;
+
+  /* Collect matching variant indices if targetH > 0 */
+  const candVariants = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i].trim();
+    if (!ln.startsWith('#EXT-X-STREAM-INF:')) continue;
+    const resM = ln.match(/RESOLUTION=(\d+)x(\d+)/);
+    const w = resM ? Number(resM[1]) : 0;
+    const h = resM ? Number(resM[2]) : 720;
+    const lh = w >= 3600 || h >= 2000 ? 2160 : w >= 1800 || h >= 1000 ? 1080 : w >= 1100 || h >= 680 ? 720 : 480;
+    const isAvc = /CODECS="avc1/i.test(ln);
+    candVariants.push({ lineIdx: i, lh, isAvc });
+  }
+  let allowedVariantIdx = null;
+  if (targetH > 0 && candVariants.length) {
+    const matching = candVariants.filter((v) => v.lh === targetH);
+    const pool = matching.length ? matching : [candVariants.sort((a, b) => Math.abs(a.lh - targetH) - Math.abs(b.lh - targetH))[0]];
+    const avc = pool.filter((v) => v.isAvc);
+    const chosen = (avc.length ? avc : pool)[0];
+    allowedVariantIdx = new Set([chosen.lineIdx]);
+  }
+
+  const out = [];
+  let chosenAssigned = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const s = lines[i].trim();
+    if (!s) continue;
+    if (s.startsWith('#EXT-X-MEDIA:TYPE=AUDIO')) {
+      let rewritten = s.replace(/URI="([^"]+)"/, (_, u) => `URI="${signHlsSegment(new URL(u, baseUrl).toString(), referer, true)}"`);
+      if (lang) {
+        const lm = s.match(/LANGUAGE="([^"]+)"/);
+        const ch = s.match(/CHANNELS="(\d+)"/);
+        const isLang = Boolean(lm && normLangCode(lm[1]) === lang);
+        const isChOk = !hasStereoForLang || !ch || Number(ch[1]) === 2;
+        if (isLang && isChOk && !chosenAssigned) {
+          chosenAssigned = true;
+          rewritten = rewritten.replace(/DEFAULT=(YES|NO)/g, 'DEFAULT=YES').replace(/AUTOSELECT=(YES|NO)/g, 'AUTOSELECT=YES');
+        } else {
+          rewritten = rewritten.replace(/DEFAULT=(YES|NO)/g, 'DEFAULT=NO');
+        }
+      }
+      out.push(rewritten);
+      continue;
+    }
+    if (s.startsWith('#EXT-X-MEDIA:TYPE=SUBTITLES')) {
+      const rewritten = s.replace(/URI="([^"]+)"/, (_, u) => `URI="${signHlsSegment(new URL(u, baseUrl).toString(), referer, true)}"`);
+      out.push(rewritten);
+      continue;
+    }
+    if (s.startsWith('#EXT-X-STREAM-INF:')) {
+      const nextUri = (lines[i + 1] || '').trim();
+      if (!allowedVariantIdx || allowedVariantIdx.has(i)) {
+        out.push(s);
+        if (nextUri && !nextUri.startsWith('#')) {
+          out.push(signHlsSegment(new URL(nextUri, baseUrl).toString(), referer, true));
+          i += 1;
+        }
+      } else if (nextUri && !nextUri.startsWith('#')) {
+        i += 1;
+      }
+      continue;
+    }
+    if (s.startsWith('#')) {
+      out.push(s.replace(/URI="([^"]+)"/g, (_, u) => `URI="${signHlsSegment(new URL(u, baseUrl).toString(), referer)}"`));
+    } else {
+      out.push(signHlsSegment(new URL(s, baseUrl).toString(), referer));
+    }
+  }
+  return out.join('\n') + '\n';
+}

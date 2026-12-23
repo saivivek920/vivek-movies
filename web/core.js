@@ -960,11 +960,13 @@ function parseSourcePayload(text, acc) {
       : [];
     acc.push({
       url: cleanUrl,
-      type: /\.m3u8(\?|$)/i.test(cleanUrl) || s.type === 'hls' ? 'hls' : 'mp4',
+      type: /\.m3u8(\?|$)/i.test(cleanUrl) || /\/api\/hls\?/i.test(cleanUrl) || s.type === 'hls' ? 'hls' : 'mp4',
       label: s.label || s.scraperName || 'Original',
       quality,
       height,
       size: Number(s.size) || 0,
+      audioCodec: s.audioCodec || 'aac',
+      audioWarn: Boolean(s.audioWarn),
       tracks,
       provider: (s.scraperName || s.scraperId || 'Server') + (isMirror ? ' (Mirror)' : ''),
       isMirror,
@@ -1393,11 +1395,84 @@ function buildDownloadUrl(streamUrl, fileName) {
     .replace(/\s+/g, '.')
     .replace(/^\.+|\.+$/g, '')
     .slice(0, 84) || 'vivek-cinema';
-  const finalName = /\.mp4$/i.test(safeName) ? safeName : `${safeName}.mp4`;
+  const finalName = /\.(mp4|mkv|ts)$/i.test(safeName) ? safeName : `${safeName}.mp4`;
   if (streamUrl.includes('/api/media?')) {
     return `${streamUrl}&dl=${encodeURIComponent(finalName)}`;
   }
+  if (streamUrl.includes('/api/hls?')) {
+    const tsName = finalName.replace(/\.(mp4|mkv)$/i, '') + '.ts';
+    return streamUrl.replace('/api/hls?', '/api/hls-dl?') + `&dl=${encodeURIComponent(tsName)}`;
+  }
   return streamUrl;
+}
+
+async function fetchDownloadSources(ctx, signal = null) {
+  if (!ctx || !ctx.id) return [];
+  const q = new URLSearchParams({
+    type: ctx.type === 'tv' ? 'tv' : 'movie',
+    tmdb_id: String(ctx.id),
+    title: ctx.title || '',
+    originalTitle: ctx.originalTitle || '',
+    year: String(ctx.year || ''),
+    season: String(ctx.season || 1),
+    episode: String(ctx.episode || 1),
+  });
+  try {
+    const res = await apiFetch(`${SERVER_ORIGIN}/api/download-sources?${q.toString()}`, {
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const acc = [];
+    parseSourcePayload(JSON.stringify(data), acc);
+    return acc;
+  } catch {
+    return [];
+  }
+}
+
+let cached4kShelfPromise = null;
+async function fetch4kShelf(signal = null) {
+  if (!cached4kShelfPromise) {
+    cached4kShelfPromise = (async () => {
+      try {
+        const res = await apiFetch(`${SERVER_ORIGIN}/api/4k-shelf`, { headers: { Accept: 'application/json' } });
+        if (!res.ok) return { results: [] };
+        return await res.json();
+      } catch {
+        cached4kShelfPromise = null;
+        return { results: [] };
+      }
+    })();
+  }
+  return raceCallerSignal(cached4kShelfPromise, signal);
+}
+
+async function sync4kBadges(items = [], signal = null) {
+  const pending = (items || [])
+    .filter((it) => it && it.id && it.title && Quality.get(it.id) !== '4K')
+    .slice(0, 50);
+  if (!pending.length) return {};
+  const packed = pending
+    .map((it) => `${it.id}|${it.type === 'tv' ? 'tv' : 'movie'}|${String(it.year || '').slice(0, 4)}|${String(it.title || '').replace(/[;|]/g, ' ')}|${String(it.originalTitle || '').replace(/[;|]/g, ' ')}`)
+    .join(';');
+  try {
+    const res = await apiFetch(`${SERVER_ORIGIN}/api/hd-badges?items=${encodeURIComponent(packed)}`, {
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+    if (!res.ok) return {};
+    const map = await res.json();
+    if (map && typeof map === 'object') {
+      Object.entries(map).forEach(([id, tag]) => {
+        if (tag === '4K') Quality.set(id, '4K');
+      });
+    }
+    return map || {};
+  } catch {
+    return {};
+  }
 }
 
 const cinemetaCache = new Map();

@@ -17,15 +17,23 @@ const RECO_PREF_FALLBACK_AUDIO = [
 ];
 
 async function annotateOttBadges(root, items, sig) {
-  if (!root || !items || !items.length || typeof fetchWatchProviders !== 'function') return;
-  const provMap = await fetchWatchProviders(items.slice(0, 24), sig).catch(() => ({}));
+  if (!root || !items || !items.length) return;
+  const [provMap, badgeMap] = await Promise.all([
+    typeof fetchWatchProviders === 'function' ? fetchWatchProviders(items.slice(0, 24), sig).catch(() => ({})) : Promise.resolve({}),
+    typeof sync4kBadges === 'function' ? sync4kBadges(items.slice(0, 40), sig).catch(() => ({})) : Promise.resolve({}),
+  ]);
   if (sig && sig.aborted) return;
   $$('.card[data-go]', root).forEach((card) => {
-    const key = String(card.dataset.go || '').replace('/', ':');
-    const hits = provMap[key];
-    if (!hits || !hits.length) return;
+    const rawGo = String(card.dataset.go || '');
+    const id = rawGo.split('/')[1];
+    const key = rawGo.replace('/', ':');
     const box = $('.card__badges', card);
-    if (!box || box.querySelector('.chip--ott')) return;
+    if (!box) return;
+    if (id && badgeMap[id] === '4K' && !box.querySelector('.chip--4k')) {
+      box.innerHTML = `<span class="chip chip--4k">4K</span>` + box.innerHTML.replace(/<span class="chip chip--hd">[^<]*<\/span>/g, '');
+    }
+    const hits = provMap[key];
+    if (!hits || !hits.length || box.querySelector('.chip--ott')) return;
     const top = hits[0];
     const badge = document.createElement('span');
     badge.className = 'chip chip--ott';
@@ -121,7 +129,10 @@ function wideCard(item, opts = {}) {
     ? '<span class="chip chip--soon">Soon</span>'
     : qualityChip(item) || (opts.badge ? `<span class="chip chip--hd">${esc(opts.badge)}</span>` : '');
   const subParts = [];
-  if (pct) subParts.push(`${Math.round(pct)}% watched`);
+  if (pct) {
+    subParts.push(`${Math.round(pct)}% watched`);
+    if (prog?.audioKey) subParts.push(prog.audioKey.split(':')[0].replace(/^\w/, (c) => c.toUpperCase()));
+  }
   else {
     if (item.rating) subParts.push(`★ ${item.rating}`);
     if (item.year) subParts.push(item.year);
@@ -132,7 +143,7 @@ function wideCard(item, opts = {}) {
       <div class="card__frame">
         ${poster ? `<img src="${poster}" alt="${esc(item.title)}" loading="lazy" decoding="async" referrerpolicy="origin" />` : `<div class="card__fallback">${esc(item.title)}</div>`}
         <div class="card__badges">${badge}</div>
-        ${released ? `<button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" ${prog?.season ? `data-season="${prog.season}"` : ''} ${prog?.episode ? `data-episode="${prog.episode}"` : ''} aria-label="Play ${esc(item.title)}">${icon('play')}</button>` : ''}
+        ${released ? `<button class="card__play" type="button" data-play="${esc(item.type)}/${item.id}" ${prog?.season ? `data-season="${prog.season}"` : ''} ${prog?.episode ? `data-episode="${prog.episode}"` : ''} ${prog?.audioKey ? `data-audio="${esc(prog.audioKey)}"` : ''} aria-label="Play ${esc(item.title)}">${icon('play')}</button>` : ''}
         <div class="card__overlay">
           <h3>${esc(item.title)}</h3>
           <p>${subParts.map((p) => `<span>${esc(p)}</span>`).join('<i class="dot"></i>')}</p>
@@ -277,7 +288,7 @@ function heroContentHTML(item, eyebrowOverride) {
     <div class="hero__actions">
       ${
         released
-          ? `<button type="button" class="btn btn--primary" data-play="${esc(item.type)}/${item.id}">
+          ? `<button type="button" class="btn btn--primary" data-play="${esc(item.type)}/${item.id}" ${prog?.audioKey ? `data-audio="${esc(prog.audioKey)}"` : ''}>
               ${icon('play')} ${prog && prog.t > 15 ? 'RESUME' : 'PLAY NOW'}
             </button>`
           : `<button type="button" class="btn btn--glass" disabled aria-disabled="true">
@@ -437,6 +448,7 @@ async function viewHome(sig) {
   const quickCats = `
     <div class="quick-cats" aria-label="Quick Categories">
       <a class="chipbtn is-active" href="#/">All</a>
+      <a class="chipbtn chipbtn--4k" href="#/4k">4K UHD</a>
       <a class="chipbtn chipbtn--live" href="#/live"><span class="live-dot" aria-hidden="true"></span>Live TV</a>
       <a class="chipbtn" href="#/movies">Movies</a>
       <a class="chipbtn" href="#/series">Series</a>
@@ -497,6 +509,7 @@ async function viewHome(sig) {
       if (!moreWrap) return;
 
       Promise.all([
+        safe(typeof fetch4kShelf === 'function' ? fetch4kShelf(sig) : Promise.resolve({})),
         safe(LISTS.movies(sig)),
         safe(LISTS.moviesNew(sig)),
         safe(LISTS.series(sig)),
@@ -507,8 +520,10 @@ async function viewHome(sig) {
         safe(LISTS.moviesTop(sig)),
         historySeed ? safe(tmdb(`/${historySeed.type}/${historySeed.id}/recommendations`, {}, sig)) : Promise.resolve({}),
         safe(loadLiveChannels(sig)),
-      ]).then(([movies, newReleases, series, anime, telugu, hindi, tamil, topMovies, recs, liveList]) => {
+      ]).then(([shelf4k, movies, newReleases, series, anime, telugu, hindi, tamil, topMovies, recs, liveList]) => {
         if (sig.aborted || !document.body.contains(moreWrap)) return;
+        const items4k = releasedList(shelf4k);
+        items4k.forEach((x) => Quality.set(x.id, '4K'));
         const recItems = releasedList(recs);
         const madeForYou = recItems.length
           ? rowHTML(`Recommended · Because You Watched ${historySeed.title || 'Recently'}`, recItems.slice(0, 14), { icon: 'sparkles' })
@@ -543,6 +558,7 @@ async function viewHome(sig) {
           </section>`;
 
         moreWrap.innerHTML = [
+          items4k.length ? rowHTML('4K Ultra HD · Cinema Picks', items4k.slice(0, 18), { wide: true, badge: '4K', icon: 'sparkles', more: '#/4k' }) : '',
           liveHtml,
           madeForYou,
           langStripHtml,
@@ -563,10 +579,66 @@ async function viewHome(sig) {
         bindRows(moreWrap);
         if (channels.length) bindHomeLiveShelf(moreWrap, channels);
         hydrateImages(moreWrap);
+        const batchBadgeItems = [
+          ...releasedList(movies).slice(0, 14),
+          ...releasedList(newReleases).slice(0, 14),
+          ...releasedList(series).slice(0, 14),
+          ...releasedList(telugu).slice(0, 14),
+          ...releasedList(hindi).slice(0, 14),
+        ];
+        if (typeof sync4kBadges === 'function') {
+          sync4kBadges(batchBadgeItems, sig).then((bMap) => {
+            if (sig.aborted || !document.body.contains(moreWrap)) return;
+            $$('.card[data-go]', moreWrap).forEach((card) => {
+              const id = String(card.dataset.go || '').split('/')[1];
+              if (bMap[id] === '4K') {
+                const box = $('.card__badges', card);
+                if (box && !box.querySelector('.chip--4k')) {
+                  box.innerHTML = `<span class="chip chip--4k">4K</span>` + box.innerHTML.replace(/<span class="chip chip--hd">[^<]*<\/span>/g, '');
+                }
+              }
+            });
+          });
+        }
       });
     },
     unmount() {
       if (cleanupHero) cleanupHero();
+    },
+  };
+}
+
+async function view4k(params, sig) {
+  const data = await safe(typeof fetch4kShelf === 'function' ? fetch4kShelf(sig) : Promise.resolve({}));
+  const all = releasedList(data);
+  all.forEach((x) => Quality.set(x.id, '4K'));
+  const filter = (params.get('type') || '').toLowerCase();
+  const filtered = filter === 'tv'
+    ? all.filter((x) => x.type === 'tv')
+    : filter === 'movie'
+      ? all.filter((x) => x.type === 'movie')
+      : all;
+  document.title = '4K Ultra HD Collection — VIVEK CINEMA';
+  const html = `
+    <div class="page">
+      <div class="page__head">
+        <div>
+          <h1 class="page__title">4K Ultra HD Collection</h1>
+          <p class="page__sub">${filtered.length} verified 4K &amp; 2160p cinema titles</p>
+        </div>
+      </div>
+      <div class="chips" style="margin-bottom:14px">
+        <a class="chipbtn ${!filter ? 'is-active' : ''}" href="#/4k">All (${all.length})</a>
+        <a class="chipbtn ${filter === 'movie' ? 'is-active' : ''}" href="#/4k?type=movie">Movies</a>
+        <a class="chipbtn ${filter === 'tv' ? 'is-active' : ''}" href="#/4k?type=tv">Series</a>
+      </div>
+      ${filtered.length ? gridHTML(filtered, { badge: '4K' }) : emptyHTML('No 4K titles loaded', 'Try reloading in a moment.', '<a class="btn btn--primary btn--sm" href="#/">Back Home</a>', 'film')}
+    </div>`;
+  return {
+    html,
+    mount(root) {
+      bindRows(root);
+      hydrateImages(root);
     },
   };
 }
@@ -1154,7 +1226,7 @@ async function viewTitle(type, id, sig) {
         <div class="detail__actions">
           ${
             released
-              ? `<button type="button" class="btn btn--primary" data-play="${esc(type)}/${data.id}">
+              ? `<button type="button" class="btn btn--primary" data-play="${esc(type)}/${data.id}" ${resume?.audioKey ? `data-audio="${esc(resume.audioKey)}"` : ''}>
                   ${icon('play')} ${resume && resume.t > 15 ? `Resume · ${fmtClock(resume.t)}` : type === 'tv' ? 'Watch S1 E1' : 'Watch Now'}
                 </button>
                 <button type="button" class="btn btn--glass" id="detailDownloadBtn" aria-label="Download options">
@@ -1651,11 +1723,19 @@ async function openDownloadModal(ctx, preloadedStreams = null) {
   document.body.appendChild(ov);
 
   try {
-    let streams = Array.isArray(preloadedStreams) && preloadedStreams.length ? preloadedStreams : null;
-    if (!streams) {
-      const res = await resolveStreams(ctx, { signal: ctrl.signal });
-      if (ctrl.signal.aborted) return;
-      streams = res?.streams || [];
+    const [dlExtra, streamRes] = await Promise.all([
+      typeof fetchDownloadSources === 'function' ? fetchDownloadSources(ctx, ctrl.signal).catch(() => []) : Promise.resolve([]),
+      Array.isArray(preloadedStreams) && preloadedStreams.length
+        ? Promise.resolve({ streams: preloadedStreams })
+        : resolveStreams(ctx, { signal: ctrl.signal }).catch(() => ({ streams: [] })),
+    ]);
+    if (ctrl.signal.aborted) return;
+    const seenUrls = new Set();
+    const streams = [];
+    for (const s of [...(dlExtra || []), ...(streamRes?.streams || [])]) {
+      if (!s || !s.url || seenUrls.has(s.url)) continue;
+      seenUrls.add(s.url);
+      streams.push(s);
     }
     const groups = groupByAudio(streams, ctx);
     const tabsEl = $('#dlTabs', ov);
@@ -1681,24 +1761,32 @@ async function openDownloadModal(ctx, preloadedStreams = null) {
         });
       }
       const grp = groups.find((g) => g.key === activeKey) || groups[0];
-      const list = [...(grp?.streams || [])].sort((a, b) => (b.height || 0) - (a.height || 0));
+      const list = [...(grp?.streams || [])].sort((a, b) => {
+        const aDirect = a.type !== 'hls' ? 1 : 0;
+        const bDirect = b.type !== 'hls' ? 1 : 0;
+        if (bDirect !== aDirect) return bDirect - aDirect;
+        return (b.height || 0) - (a.height || 0) || (b.size || 0) - (a.size || 0);
+      });
       bodyEl.innerHTML = list
         .map((s) => {
-          const q = s.quality || (s.height ? `${s.height}p` : 'HD');
+          const is4k = (s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''));
+          const q = is4k ? '4K' : s.quality || (s.height ? `${s.height}p` : 'HD');
           const sz = fmtBytes(s.size);
           const fName = `${fullLabel}-${grp?.lang || 'Original'}-${q}`;
           const dlHref = buildDownloadUrl(s.url, fName);
           const absPlay = s.url.startsWith('/') ? `${location.origin}${s.url}` : s.url;
           const vlcHref = `vlc://${absPlay}`;
+          const soundMeta = s.audioWarn ? 'DDP5.1 Surround (Best in VLC)' : 'AAC Crisp Audio';
+          const ext = s.type === 'hls' ? '.ts' : /\.mkv(\?|$)/i.test(s.url) ? '.mkv' : '.mp4';
           return `<div class="dl-row">
             <div class="dl-row__info">
-              <div class="dl-row__name">${esc(q)} · ${esc(grp?.lang || s.label || 'Original')}</div>
-              <div class="dl-row__meta">${s.type === 'hls' ? 'HLS Stream' : 'MP4 Direct'}${sz ? ` · ${esc(sz)}` : ''}</div>
+              <div class="dl-row__name">${is4k ? '<span class="chip chip--4k" style="margin-right:6px">4K</span>' : ''}${esc(q)} · ${esc(grp?.lang || s.label || 'Original')}</div>
+              <div class="dl-row__meta">${s.type === 'hls' ? 'HLS (.ts)' : 'Direct File'} · ${esc(soundMeta)}${sz ? ` · ${esc(sz)}` : ''}</div>
             </div>
             <div class="dl-row__acts">
               <button type="button" class="btn btn--glass btn--sm" data-copy-url="${esc(dlHref.startsWith('/') ? `${location.origin}${dlHref}` : dlHref)}" title="Copy link">${icon('copy')}</button>
               <a class="btn btn--glass btn--sm" href="${esc(vlcHref)}" title="Open in VLC">${icon('external')}</a>
-              <a class="btn btn--primary btn--sm" href="${esc(dlHref)}" target="_blank" rel="noopener noreferrer" download="${esc(fName)}.mp4">${icon('download')} Save</a>
+              <a class="btn btn--primary btn--sm" href="${esc(dlHref)}" target="_blank" rel="noopener noreferrer" download="${esc(fName)}${ext}">${icon('download')} Save</a>
             </div>
           </div>`;
         })
@@ -1934,7 +2022,7 @@ async function viewList() {
                    const pic = p.backdrop || p.poster;
                    const epMeta = p.type === 'tv' ? `S${p.season || 1}·E${p.episode || 1} · ` : '';
                    return `<div class="hist-item">
-                     <div class="hist-item__thumb" data-play="${esc(p.type)}/${p.id}" data-s="${p.season || 1}" data-e="${p.episode || 1}">
+                     <div class="hist-item__thumb" data-play="${esc(p.type)}/${p.id}" data-season="${p.season || 1}" data-episode="${p.episode || 1}" data-audio="${esc(p.audioKey || '')}">
                        ${pic ? `<img src="${img(pic, 'w342')}" alt="${esc(p.title || '')}" referrerpolicy="origin" />` : ''}
                      </div>
                      <div class="hist-item__meta" data-go="${esc(p.type)}/${p.id}">
@@ -2759,17 +2847,18 @@ const Player = {
     const capAt1080 = saveData || /^(slow-2g|2g|3g)$/.test(eff) || (dl > 0 && dl < 5);
     const capAt720 = saveData || /^(slow-2g|2g)$/.test(eff) || (dl > 0 && dl < 1.8);
 
-    /* Auto-select genuine 4K (2160p) where available, and 1080p by default for all other titles */
+    /* Auto-select genuine crisp audio first (AAC/HLS before surround E-AC3 MKV) + highest safe resolution up to 4K/1080p */
     const scoreStream = (s) => {
       const h = Number(s.height) || 0;
       const is4k = h >= 2000 || /(^|\b)(4k|uhd|2160p?)(\b|$)/i.test(String(s.quality || ''));
       let sc = s.isMirror ? -500 : 0;
+      sc += s.audioWarn ? -6000 : 5000;
       if (is4k) sc += capAt1080 ? 1500 : 4000;
       else if (h >= 1080) sc += capAt720 ? 1400 : 3000;
       else if (h >= 720) sc += 2000;
       else if (h >= 480) sc += 1000;
       else sc += h;
-      if (s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url || '')) sc += 15;
+      if (s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url || '') || /\/api\/hls\?/i.test(s.url || '')) sc += 120;
       return sc;
     };
     return [...pool].sort((a, b) => scoreStream(b) - scoreStream(a))[0] || this.streams[0];
@@ -2781,7 +2870,12 @@ const Player = {
     const seqAtStart = this.loadSeq;
     const keep = opts.keep || null;
     this.current = stream;
-    this.audioKey = audioInfo(stream, this.ctx).key;
+    const detectedAudioKey = audioInfo(stream, this.ctx).key;
+    if (detectedAudioKey && detectedAudioKey !== 'original') {
+      this.audioKey = detectedAudioKey;
+    } else if (!this.audioKey) {
+      this.audioKey = detectedAudioKey;
+    }
     this.hlsNetRetries = 0;
     this.hlsMediaRetries = 0;
     this.mp4NetRetries = 0;
@@ -2846,7 +2940,7 @@ const Player = {
     };
     video.addEventListener('loadedmetadata', onReady, { once: true });
 
-    const isHls = stream.type === 'hls' || /\.m3u8(\?|$)/i.test(stream.url);
+    const isHls = stream.type === 'hls' || /\.m3u8(\?|$)/i.test(stream.url) || /\/api\/hls\?/i.test(stream.url);
     const HlsCtor = isHls ? await ensureHls() : null;
     if (seqAtStart !== this.loadSeq || !this.video || this.current !== stream) return;
 
@@ -2872,6 +2966,23 @@ const Player = {
         if (this.activeSub === 'off') {
           try { hls.subtitleTrack = -1; hls.subtitleDisplay = false; } catch {}
         }
+        const wantLang = String(this.audioKey || this.ctx?.preferredAudioKey || '').split(':')[0].trim().toLowerCase();
+        if (wantLang && Array.isArray(hls.audioTracks) && hls.audioTracks.length > 1) {
+          const codeHint = typeof LANG_CODES === 'object' && LANG_CODES[wantLang] ? LANG_CODES[wantLang].toLowerCase() : '';
+          const matchTrack = (with51) => hls.audioTracks.findIndex((tr) => {
+            const tn = String(tr.name || '').toLowerCase();
+            const tl = String(tr.lang || '').toLowerCase();
+            const is51 = /\(5\.1\)|\b5\.1\b/i.test(tn);
+            if (!with51 && is51) return false;
+            return tn === wantLang || tn.startsWith(wantLang + ' ') || (codeHint && tl === codeHint);
+          });
+          let tIdx = matchTrack(false);
+          if (tIdx < 0) tIdx = matchTrack(true);
+          if (tIdx >= 0 && hls.audioTrack !== tIdx) {
+            try { hls.audioTrack = tIdx; } catch {}
+          }
+        }
+        this.updateAudioLabel();
         if (!keep) Promise.resolve(video.play()).catch(() => this.showControls());
       });
       hls.on(HlsCtor.Events.ERROR, (_e, d) => {
@@ -2928,6 +3039,7 @@ const Player = {
   switchStream(stream, note, sub) {
     const video = this.video;
     if (!video || !stream || stream.url === this.current?.url) return;
+    this.audioKey = audioInfo(stream, this.ctx).key;
     const keep = {
       time: video.currentTime || 0,
       playing: !video.paused && !video.ended,
@@ -2935,6 +3047,7 @@ const Player = {
       muted: video.muted,
     };
     this.playStream(stream, { keep });
+    this.saveProgress(true);
     this.brandFlash(note || 'Stream Switched', sub || stream.quality || '');
   },
 
@@ -3330,6 +3443,7 @@ const Player = {
       rating: ctx.rating || 0,
       season: ctx.season || 1,
       episode: ctx.episode || 1,
+      audioKey: this.audioKey || ctx.preferredAudioKey || '',
       t,
       d,
     });
@@ -4181,9 +4295,11 @@ const Player = {
         sub: `${[...new Set(g.streams.map((s) => s.quality).filter(Boolean))].join(', ') || 'Stream'}${best.height ? ` · up to ${best.height}p` : ''}`,
         active: Boolean(current && g.key === current.key),
         run: () => {
-          const target = closestQuality(g, this.current?.height || 720);
+          const target = closestQuality(g, this.current?.height || 1080);
           if (!target) return;
+          this.audioKey = g.key;
           this.switchStream(target, `Audio: ${g.lang}`, target.quality || '');
+          this.saveProgress(true);
         },
       };
     });
@@ -4197,6 +4313,10 @@ const Player = {
           active: this.hls.audioTrack === i,
           run: () => {
             this.hls.audioTrack = i;
+            const tName = String(t.name || t.lang || '').replace(/\([^)]*\)/g, '').trim();
+            if (tName) this.audioKey = tName.toLowerCase();
+            this.updateAudioLabel();
+            this.saveProgress(true);
             this.brandFlash(`Audio: ${t.name || t.lang}`, 'HLS Audio Track');
           },
         });
@@ -4445,6 +4565,7 @@ async function renderRoute() {
   let view;
   try {
     if (isHome) view = await viewHome(sig);
+    else if (parts[0] === '4k') view = await view4k(params, sig);
     else if (parts[0] === 'movies') view = await viewBrowse('movies', params, sig);
     else if (parts[0] === 'series') view = await viewBrowse('series', params, sig);
     else if (parts[0] === 'anime') view = await viewBrowse('anime', params, sig);
@@ -4502,9 +4623,10 @@ function bindClicks(root) {
       ev.preventDefault();
       ev.stopPropagation();
       const [type, id] = playBtn.dataset.play.split('/');
-      const season = Number(playBtn.dataset.season || 1);
-      const episode = Number(playBtn.dataset.episode || 1);
-      startPlayback(type, Number(id), season, episode, '', playBtn);
+      const season = Number(playBtn.dataset.season || playBtn.dataset.s || 1);
+      const episode = Number(playBtn.dataset.episode || playBtn.dataset.e || 1);
+      const prefAudio = playBtn.dataset.audio || '';
+      startPlayback(type, Number(id), season, episode, prefAudio, playBtn);
       return;
     }
 
@@ -4592,13 +4714,15 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     document.querySelector('.detail__title')?.textContent ||
     'Loading...';
 
+  const savedProg = Progress.get({ type, id, season, episode });
+  const resolvedAudioKey = preferredAudioKey || triggerEl?.dataset?.audio || savedProg?.audioKey || '';
   const effDate = effectiveReleaseDate(cachedDetail) || effectiveReleaseDate(listSeed) || cachedDetail?.release_date || cachedDetail?.first_air_date || listSeed?.releaseDate || '';
   const ctx = {
     type,
     id,
     season,
     episode,
-    preferredAudioKey,
+    preferredAudioKey: resolvedAudioKey,
     title: domTitle,
     originalTitle: cachedDetail?.original_title || cachedDetail?.original_name || listSeed?.originalTitle || '',
     originalLanguage: cachedDetail?.original_language || listSeed?.lang || '',

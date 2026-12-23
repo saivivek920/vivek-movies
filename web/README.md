@@ -12,7 +12,11 @@ web/
 ├── favicon.svg           # VIVEK CINEMA V-shield SVG emblem
 ├── manifest.webmanifest  # Standalone PWA manifest
 ├── .api-proxy            # Proxy endpoints for Zaka / reverse-proxy hosts
-└── dev-server.mjs        # Local Node preview server & CORS-safe proxy
+├── hd-engine.mjs         # Unified multi-audio HLS, 4K R2/mirror resolver & 13k catalog index
+├── hd-index.json.gz      # Compact gzipped 13k-title & 4K badge lookup index
+├── hd-4k-shelf.json.gz   # Verified released 4K UHD showcase index
+├── live.json             # Protected Live TV channel directory
+└── dev-server.mjs        # Production/dev server, HMAC media/HLS proxies & chunked download relay
 ```
 
 ## Run Locally
@@ -21,10 +25,11 @@ web/
 node dev-server.mjs
 ```
 
-Opens at `http://127.0.0.1:8099` with static serving + reverse proxies for `/api/provide/vod/`, `/api2/`, `/api3/`, and `/api/subs/vtt`.
+Opens at `http://127.0.0.1:8099` with static serving + protected `/api2/`, `/api3/`, `/api/hls`, `/api/hls-dl`, `/api/media`, `/api/download-sources`, `/api/4k-shelf`, `/api/hd-badges`, and `/api/subs/vtt` endpoints.
 
 ## Highlights
 
-- **Bespoke Studio Themes:** Distinct experiences for Netflix, Prime Video, JioHotstar, ZEE5, SonyLIV, Apple TV+, HBO Max, and Crunchyroll with per-studio spotlight rows, language chips, filtering, and pagination.
-- **Hardened Multi-Mirror Playback:** Extracts primary and backup CDN mirrors, recovers recoverable HLS errors, enforces a 14s startup watchdog fallback, splits `$$$` multi-group VOD streams properly (preferring direct `.m3u8` over `/share/` links), and converts SRT cues to CORS-safe WebVTT Blobs.
-- **Unified Playback Settings:** Audio track selector, subtitle selector, clean resolution menu (`2160p`/`1080p`/`720p`/`480p`/`360p`), speed, Contain/Cover/Original screen fit, 1x–2x zoom, and brightness control.
+- **4K UHD Catalog & Smart Badges:** Curated 4K Ultra HD collection (`#/4k`) and dynamic 4K badge detection across 1,750+ 4K titles.
+- **Audio-Safe Multi-Language Playback:** Prioritizes crisp AAC stereo tracks (`Hindi`, `Telugu`, `Tamil`, `English`, etc.), warns on surround DDP5.1 MKVs for VLC/TV playback, and persists selected audio language across Continue Watching & Resume.
+- **Resilient Direct Downloads:** Resolved 4K/1080p/720p/480p direct cloud files with automatic mid-stream Range resume and HLS-to-TS download support.
+- **Unified Playback Settings:** Audio track selector, subtitle selector, resolution menu (`4K`/`1080p`/`720p`/`480p`), server switcher, skip intro, speed, screen fit, zoom, and brightness control.

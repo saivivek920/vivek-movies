@@ -473,6 +473,13 @@ h1, h2, h3, h4, p { margin: 0; }
   color: #1f1300;
 }
 
+.chipbtn--4k {
+  background: linear-gradient(135deg, rgba(255, 216, 111, 0.22), rgba(245, 158, 11, 0.14));
+  border-color: rgba(255, 216, 111, 0.55);
+  color: #ffd86f;
+  font-weight: 700;
+}
+
 .chip--hd {
   background: rgba(18, 22, 34, 0.88);
   border-color: var(--glass-border-hi);
