@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   resolvePlay4uStreams,
@@ -1215,7 +1216,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
       for (const mUrl of mirrorUrls.slice(0, 2)) {
         const r2Hits = await resolveVcloudDirectUrl(mUrl, entry.url, { episode: reqEp });
         for (const hit of r2Hits.slice(0, 2)) {
-          /* Quick 206 verification so broken links never leak */
+          /* Quick 206 verification so broken links or .zip archives never leak */
           const probe = await fetch(hit.url, {
             method: 'GET',
             headers: { Range: 'bytes=0-511', 'User-Agent': UPSTREAM_UAS[0] },
@@ -1223,8 +1224,11 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
           }).catch(() => null);
           if (!probe || (probe.status !== 206 && probe.status !== 200)) continue;
           const pct = String(probe.headers.get('content-type') || '').toLowerCase();
-          try { await probe.body?.cancel(); } catch {}
-          if (pct.includes('text/html') || pct.includes('application/json')) continue;
+          const pcd = String(probe.headers.get('content-disposition') || '').toLowerCase();
+          const rawBuf = Buffer.from(await probe.arrayBuffer().catch(() => new ArrayBuffer(0)));
+          if (pct.includes('text/html') || pct.includes('application/json') || /\.zip(?:["\s;]|$)/i.test(pcd)) continue;
+          if (rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && (rawBuf[2] === 0x03 || rawBuf[2] === 0x05)) continue;
+          if (rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString('ascii') === 'Rar!') continue;
 
           const isHevc = entry.isHevc || /\b(x265|hevc|10bit|ddp)\b/i.test(hit.url);
           const hMatch = hit.url.match(/\b(2160p|1080p|720p|480p)\b/i);
@@ -1386,8 +1390,10 @@ const server = http.createServer(async (req, res) => {
     let targetHost = '';
     try { targetHost = new URL(target).hostname; } catch {}
     const rawDl = String(url.searchParams.get('dl') || '').replace(/[^a-zA-Z0-9._\- ]+/g, '').trim().slice(0, 96);
-    const dlExt = /\.mkv(\?|$)/i.test(target) ? '.mkv' : '.mp4';
+    const decodedTarget = (() => { try { return decodeURIComponent(target); } catch { return target; } })();
+    const dlExt = /\.mkv(?:["\s?&#]|$)/i.test(decodedTarget) ? '.mkv' : '.mp4';
     const dlName = rawDl ? (/\.(mp4|mkv|webm)$/i.test(rawDl) ? rawDl : `${rawDl}${dlExt}`) : '';
+    const wantRemuxMp4 = url.searchParams.get('mp4') === '1' && !dlName && req.method !== 'HEAD';
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
     const refPool = ['https://movieboxhd.net/', 'https://123movienow.cc/', 'https://gamerxyt.com/'];
     const retryableBlock = new Set([403, 426, 429, 451]);
@@ -1396,6 +1402,50 @@ const server = http.createServer(async (req, res) => {
     let sentBytes = 0;
     let expectedTotal = 0;
     let dlResumeRetries = 0;
+
+    if (wantRemuxMp4) {
+      const ssSec = Math.max(0, Number(url.searchParams.get('ss') || 0));
+      const ffArgs = [
+        '-nostdin', '-hide_banner', '-loglevel', 'error',
+        ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : []),
+        '-user_agent', UPSTREAM_UAS[0],
+        ...(/r2\.cloudflarestorage\.com/i.test(target) ? [] : ['-headers', 'Referer: https://gamerxyt.com/\r\n']),
+        '-analyzeduration', '1500000', '-probesize', '1500000',
+        '-i', target,
+        '-map', '0:v:0', '-map', '0:a:0?',
+        '-c:v', 'copy',
+        '-c:a', 'aac', '-ac', '2', '-b:a', '128k',
+        '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        '-f', 'mp4', 'pipe:1',
+      ];
+      const ff = spawn('ffmpeg', ffArgs);
+      let wroteHead = false;
+      req.once('close', () => { try { ff.kill('SIGKILL'); } catch {} });
+      ff.stdout.on('data', (chunk) => {
+        if (!wroteHead) {
+          wroteHead = true;
+          res.writeHead(200, {
+            'content-type': 'video/mp4',
+            'access-control-allow-origin': '*',
+            'cache-control': 'no-store',
+            'referrer-policy': 'no-referrer',
+          });
+        }
+        if (!res.writableEnded && !res.write(chunk)) {
+          ff.stdout.pause();
+          res.once('drain', () => ff.stdout.resume());
+        }
+      });
+      ff.on('error', () => {
+        if (!res.headersSent) sendJsonError(req, res, 502, 'remux_unavailable');
+        else res.end();
+      });
+      ff.on('close', () => {
+        if (!res.headersSent) sendJsonError(req, res, 502, 'remux_failed');
+        else if (!res.writableEnded) res.end();
+      });
+      return;
+    }
 
     const pipeFrom = (uStr, refIdx, redirLeft, resumeOffset = 0) => {
       let u;
@@ -1456,8 +1506,11 @@ const server = http.createServer(async (req, res) => {
           }
           if (resumeOffset === 0) {
             let outCt = upRes.headers['content-type'] || 'video/mp4';
+            const upCd = String(upRes.headers['content-disposition'] || '');
+            let decodedUrlStr = uStr;
+            try { decodedUrlStr = decodeURIComponent(uStr); } catch {}
             if (/octet-stream/i.test(outCt)) {
-              outCt = /\.mkv(\?|$)/i.test(uStr) ? 'video/x-matroska' : 'video/mp4';
+              outCt = (/\.mkv(?:["\s?&#]|$)/i.test(decodedUrlStr) || /\.mkv(?:["\s;]|$)/i.test(upCd)) ? 'video/x-matroska' : 'video/mp4';
             }
             const outHdrs = {
               'content-type': outCt,
@@ -2322,7 +2375,10 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
               ? fetchUpstream(`${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`, 6500).catch(() => null)
               : Promise.resolve(null);
 
-            const has4kTitle = Boolean(extractCtx.title && Object.keys(checkHas4kForTitles([{
+            const shelf4kHit = extractCtx.tmdbId
+              ? get4kShelfItems().some((x) => String(x?.id || '') === String(extractCtx.tmdbId))
+              : false;
+            const has4kTitle = shelf4kHit || Boolean(extractCtx.title && Object.keys(checkHas4kForTitles([{
               id: 1,
               type: extractCtx.type === 'tv' ? 'tv' : 'movie',
               year: Number(String(extractCtx.year || '').slice(0, 4)) || 0,

@@ -3130,6 +3130,15 @@ const Player = {
     };
 
     const group = this.activeGroup();
+    if (/^\/api\/media\?/i.test(failedStream.url || '') && !/[?&]mp4=1\b/.test(failedStream.url || '')) {
+      const remuxUrl = `${failedStream.url}&mp4=1${time > 2 ? `&ss=${Math.floor(time)}` : ''}`;
+      if (!this.badUrls.has(remuxUrl)) {
+        const compatStream = { ...failedStream, url: remuxUrl, audioWarn: false, audioCodec: 'aac' };
+        toast(`Optimizing audio/video (${compatStream.quality || 'HD'})...`);
+        this.playStream(compatStream, { keep: keep ? { ...keep, time: 0 } : null });
+        return;
+      }
+    }
     let next = pickCandidate((group && group.streams) || []) || pickCandidate(this.streams || []);
 
     /* Mint fresh signed URLs once if cached links timed out / expired */
@@ -3970,7 +3979,10 @@ const Player = {
     const audioName = group ? (group.region ? `${group.lang} (${group.region})` : group.lang) : 'Original';
     const subCount = (this.current?.tracks || []).length;
     const subLabel = this.activeSub === 'off' ? 'Off' : this.current?.tracks?.[this.activeSub]?.label || (subCount ? 'On' : 'Unavailable');
-    const qualLabel = this.current?.quality || 'Auto';
+    const curQual = this.current?.quality || 'Auto';
+    const has4kOpt = (this.streams || []).some((s) => s && !s.isMirror && ((s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''))));
+    const on4k = (this.current?.height || 0) >= 2000 || /4k|2160/i.test(curQual);
+    const qualLabel = !on4k && has4kOpt ? `${curQual} (4K Ready)` : curQual;
     const fitNames = ['Contain (Fit)', 'Cover (Fill)', 'Original'];
     const rate = this.video?.playbackRate || 1;
 
@@ -4068,15 +4080,49 @@ const Player = {
 
   qualitySheet() {
     const group = this.activeGroup();
-    const streams = (group ? group.streams : [...this.streams]).filter((s) => !s.isMirror).sort((a, b) => b.height - a.height);
-    const list = streams.length ? streams : this.streams;
-    const items = list.map((s) => {
-      const label = s.quality || (s.height ? `${s.height}p` : 'HD');
+    const activeLangWord = String(group?.lang || '').split(/[\s(/]/)[0].toLowerCase();
+    const byQuality = new Map();
+    const pushQ = (s, fromOtherGroup = false) => {
+      if (!s || !s.url) return;
+      const h = Number(s.height) || 0;
+      const is4k = h >= 2000 || /4k|2160/i.test(String(s.quality || ''));
+      const qKey = is4k ? '4K' : (h ? `${h}p` : String(s.quality || 'HD'));
+      const langMatches = Boolean(activeLangWord && String(s.label || '').toLowerCase().includes(activeLangWord));
+      const prev = byQuality.get(qKey);
+      if (!prev) {
+        byQuality.set(qKey, { stream: s, qKey, is4k, h: is4k ? 2160 : h, fromOtherGroup, langMatches });
+      } else if ((!prev.langMatches && langMatches) || (prev.stream.audioWarn && !s.audioWarn)) {
+        byQuality.set(qKey, { stream: s, qKey, is4k, h: is4k ? 2160 : h, fromOtherGroup, langMatches });
+      }
+    };
+    const groupList = (group ? group.streams : [...this.streams]).filter((s) => s && !s.isMirror);
+    groupList.sort((a, b) => (b.height || 0) - (a.height || 0)).forEach((s) => pushQ(s, false));
+
+    /* Always show 4K Ultra HD in Video Quality menu when ANY track resolved 4K */
+    const all4k = (this.streams || [])
+      .filter((s) => s && !s.isMirror && ((s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''))))
+      .sort((a, b) => (a.audioWarn ? 1 : 0) - (b.audioWarn ? 1 : 0));
+    if (all4k.length && !byQuality.has('4K')) {
+      const lang4k = all4k.find((s) => activeLangWord && String(s.label || '').toLowerCase().includes(activeLangWord)) || all4k[0];
+      pushQ(lang4k, true);
+    }
+
+    const list = [...byQuality.values()].sort((a, b) => b.h - a.h);
+    const items = list.map(({ stream: s, qKey, is4k, fromOtherGroup }) => {
+      const label = is4k ? '4K (2160p UHD)' : (s.quality || qKey);
+      const sub = fromOtherGroup
+        ? `Ultra HD · ${s.label || 'Cloud'}${s.audioWarn ? ' · Compat Audio' : ''}`
+        : `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${group?.lang ? ` · ${group.lang}` : ''}`;
       return {
         label,
-        sub: `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${group?.lang ? ` · ${group.lang}` : ''}`,
-        active: Boolean(this.current && this.current.url === s.url),
-        run: () => this.switchStream(s, `Quality: ${label}`, group ? group.lang : ''),
+        sub,
+        active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
+        run: () => {
+          const target = s.audioWarn && /^\/api\/media\?/i.test(s.url) && !/[?&]mp4=1\b/.test(s.url)
+            ? { ...s, url: `${s.url}&mp4=1`, audioWarn: false, audioCodec: 'aac' }
+            : s;
+          this.switchStream(target, `Quality: ${label}`, '');
+        },
       };
     });
     if (!items.length) items.push({ label: 'Standard Stream', active: true, run: () => {} });

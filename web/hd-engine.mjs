@@ -288,16 +288,25 @@ export function checkHas4kForTitles(items = []) {
   const out = {};
   for (const it of items) {
     if (!it || !it.id) continue;
-    const targets = [normTitleTokens(it.title || ''), normTitleTokens(it.originalTitle || '')].filter((x) => x.length >= 2);
+    const rawT = String(it.title || '');
+    const mainSub = rawT.includes(':') ? rawT.split(':')[0].trim() : '';
+    const targets = [
+      normTitleTokens(rawT),
+      normTitleTokens(it.originalTitle || ''),
+      normTitleTokens(mainSub),
+    ].filter((x, i, a) => x.length >= 2 && a.indexOf(x) === i);
     const y = Number(String(it.year || '').slice(0, 4)) || 0;
     const isTv = it.type === 'tv';
     let matched = false;
     for (const t of targets) {
       let list = hd4kExactMap.get(t);
-      if ((!list || !list.length) && y >= 1900) {
+      if ((!list || !list.length) && t.split(' ').length >= 2) {
+        const words = t.split(' ').filter((w) => w.length >= 2 || /^\d+$/.test(w));
         list = [];
         for (const [k, entries] of hd4kExactMap.entries()) {
-          if (k.startsWith(t + ' ')) list.push(...entries);
+          if (k.startsWith(t + ' ') || (words.length >= 2 && words.every((w) => k.split(' ').includes(w)))) {
+            list.push(...entries);
+          }
         }
       }
       if (!list || !list.length) continue;
@@ -340,7 +349,7 @@ async function fetchText(url, { headers = {}, timeoutMs = 8000 } = {}) {
 
 async function probeMediaRange(url, referer = '') {
   if (!url || !/^https:\/\//i.test(url)) return { ok: false };
-  if (/googleusercontent\.com\/pw\/|favicon\.|\.(?:png|jpe?g|webp|gif|svg|css|js)(?:\?|$)/i.test(url)) {
+  if (/googleusercontent\.com\/pw\/|favicon\.|\.(?:png|jpe?g|webp|gif|svg|css|js|zip|rar|7z)(?:\?|$)/i.test(url)) {
     return { ok: false };
   }
   const ctrl = new AbortController();
@@ -357,18 +366,24 @@ async function probeMediaRange(url, referer = '') {
       },
     });
     const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    const cd = String(res.headers.get('content-disposition') || '').toLowerCase();
     const cr = String(res.headers.get('content-range') || '');
     const cl = Number(res.headers.get('content-length') || 0);
     let totalSize = 0;
     const m = cr.match(/\/(\d+)$/);
     if (m) totalSize = Number(m[1]) || 0;
     else if (res.status === 200 && cl > 100000) totalSize = cl;
-    let firstTxt = '';
-    if (ct.includes('json') || ct.includes('text') || totalSize < 500000) {
-      try { firstTxt = await res.text(); } catch {}
-    } else {
+    if (/\.(?:zip|rar|7z|tar)(?:["\s;]|$)/i.test(cd) || /\.(?:zip|rar|7z|tar)(?:\?|$)/i.test(res.url || '')) {
       try { await res.body?.cancel(); } catch {}
+      return { ok: false, status: 415 };
     }
+    const rawBuf = Buffer.from(await res.arrayBuffer());
+    const isZipMagic = rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && (rawBuf[2] === 0x03 || rawBuf[2] === 0x05);
+    const isRarMagic = rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString('ascii') === 'Rar!';
+    if (isZipMagic || isRarMagic) {
+      return { ok: false, status: 415 };
+    }
+    const firstTxt = rawBuf.toString('utf8', 0, Math.min(rawBuf.length, 512));
     if (/quota|"error":|access denied|file is deleted/i.test(firstTxt)) {
       return { ok: false, status: 403 };
     }
@@ -419,9 +434,15 @@ function parseHdhubDetailHtml(page, slug) {
   const seen = new Set();
   for (const m of page.matchAll(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
     const href = m[1].replace(/&amp;/g, '&').trim();
-    const lab = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    let lab = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     if (!href || !href.startsWith('http') || !lab) continue;
-    if (!/\d{3,4}p|4k|2160p/i.test(lab)) continue;
+    const isPack = /hubdrive\.[^/]+\/packs\//i.test(href);
+    if (!/\d{3,4}p|4k|2160p/i.test(lab)) {
+      if (!isPack) continue;
+      const ctxBefore = page.slice(Math.max(0, m.index - 180), m.index).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!/\d{3,4}p|4k|2160p/i.test(ctxBefore)) continue;
+      lab = `${ctxBefore.slice(-60)} ${lab}`.trim();
+    }
     if (/\.zip\b|sample|trailer|watch\s*online/i.test(lab)) continue;
     const key = `${href}|${lab}`;
     if (seen.has(key)) continue;
@@ -554,11 +575,13 @@ async function resolveDownloadEntry(dlUrl, opts = {}) {
     targetUrl = hub;
   }
   if (/4khdhub\./i.test(targetUrl)) {
+    targetUrl = targetUrl.replace(/^https?:\/\/4khdhub\.[a-z0-9-]+/i, 'https://4khdhub.lol');
     const r4 = await fetchText(targetUrl, { headers: { Referer: HDHUB_ORIGIN + '/' }, timeoutMs: 6500 }).catch(() => null);
     if (!r4) return [];
     const gms = [...r4.text.matchAll(/href="(https:\/\/greenmotors\.[^"]+)"/gi)].map((m) => m[1]);
-    if (gms.length) {
-      return resolveDownloadEntry(gms[0], opts);
+    for (const gm of gms.slice(0, 3)) {
+      const hits = await resolveDownloadEntry(gm, opts).catch(() => []);
+      if (hits.length) return hits;
     }
     return [];
   }
