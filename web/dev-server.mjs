@@ -1594,7 +1594,11 @@ const server = http.createServer(async (req, res) => {
           }
           if (resumeOffset === 0 && !isEdgeHop && (st === 429 || st === 403) && refIdx + 1 < refPool.length) {
             upRes.resume();
-            pipeFrom(uStr, refIdx + 1, redirLeft, 0);
+            if (st === 429) {
+              setTimeout(() => { if (!finished) pipeFrom(uStr, refIdx + 1, redirLeft, 0); }, 350);
+            } else {
+              pipeFrom(uStr, refIdx + 1, redirLeft, 0);
+            }
             return;
           }
           if (resumeOffset === 0 && !isEdgeHop && !EDGE_MODE && EDGE_URL && (retryableBlock.has(st) || st >= 500)) {
@@ -2594,11 +2598,14 @@ function parseSourcesFromResp(resp) {
 
 function buildMergedResp(resps) {
   const seenUrls = new Set();
+  const seenIds = new Set();
   const merged = [];
   for (const r of resps) {
     for (const s of parseSourcesFromResp(r)) {
       if (!s?.url || seenUrls.has(s.url)) continue;
+      if (s.id && seenIds.has(s.id)) continue;
       seenUrls.add(s.url);
+      if (s.id) seenIds.add(s.id);
       merged.push(s);
     }
   }
