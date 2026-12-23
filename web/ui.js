@@ -496,13 +496,29 @@ async function viewHome(sig) {
       hydrateImages(root);
       annotateOttBadges(root, [...trendingItems.slice(0, 14), ...dayItems.slice(0, 10)], sig);
 
-      if (heroItems[0] && isTitleReleased(heroItems[0])) {
-        setTimeout(() => {
-          if (!sig.aborted && heroItems[0]) {
-            resolveStreams({ type: heroItems[0].type, id: heroItems[0].id, season: 1, episode: 1, title: heroItems[0].title, year: heroItems[0].year, releaseDate: heroItems[0].releaseDate }, { signal: sig }).catch(() => {});
-          }
-        }, 250);
+      const warmHomeSeeds = [];
+      const seenWarm = new Set();
+      heroItems.slice(0, 2).forEach((it) => {
+        if (!it || !isTitleReleased(it)) return;
+        const k = `${it.type}:${it.id}`;
+        if (seenWarm.has(k)) return;
+        seenWarm.add(k);
+        warmHomeSeeds.push({ type: it.type, id: it.id, season: 1, episode: 1, title: it.title, year: it.year, releaseDate: it.releaseDate });
+      });
+      if (typeof Progress?.list === 'function') {
+        Progress.list().slice(0, 2).forEach((cw) => {
+          if (!cw || !cw.id || !cw.type) return;
+          const k = `${cw.type}:${cw.id}`;
+          if (seenWarm.has(k)) return;
+          seenWarm.add(k);
+          warmHomeSeeds.push({ type: cw.type, id: cw.id, season: cw.season || 1, episode: cw.episode || 1, title: cw.title || '', year: cw.year || '' });
+        });
       }
+      warmHomeSeeds.forEach((seed, idx) => {
+        setTimeout(() => {
+          if (!sig.aborted) resolveStreams(seed, { signal: sig }).catch(() => {});
+        }, 180 + idx * 240);
+      });
 
       /* Stream remaining shelves asynchronously without blocking Hero interactions */
       const moreWrap = $('#homeMoreRows', root);
@@ -1717,6 +1733,23 @@ function openPhotoLightbox(photoUrl) {
   document.body.appendChild(ov);
 }
 
+function buildVlcHref(rawUrl) {
+  const abs = String(rawUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${rawUrl}` : String(rawUrl || '');
+  if (!abs) return '';
+  if (/Android/i.test(navigator.userAgent) || NATIVE) {
+    const scheme = abs.startsWith('http://') ? 'http' : 'https';
+    return `intent://${abs.replace(/^https?:\/\//i, '')}#Intent;scheme=${scheme};package=org.videolan.vlc;type=video/*;end`;
+  }
+  return `vlc://${abs}`;
+}
+
+function openExternalVlc(rawUrl) {
+  const href = buildVlcHref(rawUrl);
+  if (!href) return;
+  if (/Android/i.test(navigator.userAgent) || NATIVE) window.location.href = href;
+  else window.open(href, '_blank', 'noopener');
+}
+
 async function openDownloadModal(ctx, preloadedStreams = null) {
   if (!ctx) return;
   document.getElementById('vcDownloadModal')?.remove();
@@ -1798,8 +1831,7 @@ async function openDownloadModal(ctx, preloadedStreams = null) {
           const sz = fmtBytes(s.size);
           const fName = `${fullLabel}-${grp?.lang || 'Original'}-${q}`;
           const dlHref = buildDownloadUrl(s.url, fName);
-          const absPlay = s.url.startsWith('/') ? `${location.origin}${s.url}` : s.url;
-          const vlcHref = `vlc://${absPlay}`;
+          const vlcHref = buildVlcHref(s.url);
           const soundMeta = s.audioWarn ? 'DDP5.1 Surround (Best in VLC)' : 'AAC Crisp Audio';
           const ext = s.type === 'hls' ? '.ts' : /\.mkv(\?|$)/i.test(s.url) ? '.mkv' : '.mp4';
           return `<div class="dl-row">
@@ -3076,8 +3108,10 @@ const Player = {
     if (!video || !stream || stream.url === this.current?.url) return;
     this.audioKey = audioInfo(stream, this.ctx).key;
     let targetStream = stream;
+    const is4k = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
     const curSec = Math.floor(video.currentTime || 0);
     if (
+      !is4k &&
       (stream.audioWarn || stream.audioCodec === 'eac3') &&
       /\/api\/media\?/i.test(stream.url || '') &&
       !/[?&]mp4=1\b/.test(stream.url || '')
@@ -3099,6 +3133,9 @@ const Player = {
     this.playStream(targetStream, { keep });
     this.saveProgress(true);
     this.brandFlash(note || 'Stream Switched', sub || targetStream.quality || '');
+    if (is4k && targetStream.audioWarn) {
+      toast('4K UHD MKV loaded · Tap Quality → VLC 5.1 for Dolby audio or 1080p for in-app sound', 4500);
+    }
   },
 
   brandFlash(title, sub) {
@@ -3164,7 +3201,7 @@ const Player = {
     };
 
     const group = this.activeGroup();
-    if (/\/api\/media\?/i.test(failedStream.url || '') && !/[?&]mp4=1\b/.test(failedStream.url || '')) {
+    if (failedH < 2000 && /\/api\/media\?/i.test(failedStream.url || '') && !/[?&]mp4=1\b/.test(failedStream.url || '')) {
       const remuxUrl = `${failedStream.url}&mp4=1${time > 2 ? `&ss=${Math.floor(time)}` : ''}`;
       if (!this.badUrls.has(remuxUrl)) {
         const compatStream = { ...failedStream, url: remuxUrl, audioWarn: false, audioCodec: 'aac' };
@@ -4037,10 +4074,7 @@ const Player = {
           ? [{
               label: 'Open in VLC Player',
               right: 'External ›',
-              run: () => {
-                const abs = this.current.url.startsWith('/') ? `${location.origin}${this.current.url}` : this.current.url;
-                window.open(`vlc://${abs}`, '_blank', 'noopener');
-              },
+              run: () => openExternalVlc(this.current.url),
             }]
           : []),
       ],
@@ -4142,17 +4176,26 @@ const Player = {
     }
 
     const list = [...byQuality.values()].sort((a, b) => b.h - a.h);
-    const items = list.map(({ stream: s, qKey, is4k, fromOtherGroup }) => {
+    const items = [];
+    list.forEach(({ stream: s, qKey, is4k, fromOtherGroup }) => {
       const label = is4k ? '4K (2160p UHD)' : (s.quality || qKey);
       const sub = fromOtherGroup
-        ? `Ultra HD · ${s.label || 'Cloud'}${s.audioWarn ? ' · Compat Audio' : ''}`
+        ? `Ultra HD · ${s.label || 'Cloud'}${s.audioWarn ? ' · In-App Video' : ''}`
         : `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${group?.lang ? ` · ${group.lang}` : ''}`;
-      return {
+      items.push({
         label,
         sub,
         active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
         run: () => this.switchStream(s, `Quality: ${label}`, ''),
-      };
+      });
+      if (is4k && s.audioWarn) {
+        items.push({
+          label: '4K (2160p · Open in VLC 5.1)',
+          sub: 'Full Dolby 5.1 audio + smooth HDR in VLC Player',
+          active: false,
+          run: () => openExternalVlc(s.url),
+        });
+      }
     });
     if (!items.length) items.push({ label: 'Standard Stream', active: true, run: () => {} });
     this.openSheet('Video Quality', items);
@@ -4506,6 +4549,27 @@ async function renderRoute() {
 }
 
 function bindClicks(root) {
+  let lastPrefKey = '';
+  const warmPointerTarget = (target) => {
+    const playEl = target?.closest?.('[data-play]');
+    const cardEl = !playEl ? target?.closest?.('[data-go]') : null;
+    const rawSpec = playEl?.dataset?.play || cardEl?.dataset?.go || '';
+    if (!rawSpec || !rawSpec.includes('/')) return;
+    const [type, rawId] = rawSpec.split('/');
+    const id = Number(rawId);
+    if (!type || !id || (type !== 'movie' && type !== 'tv')) return;
+    const season = Number(playEl?.dataset?.season || playEl?.dataset?.s || 1);
+    const episode = Number(playEl?.dataset?.episode || playEl?.dataset?.e || 1);
+    const k = `${type}:${id}:${season}:${episode}`;
+    if (k === lastPrefKey) return;
+    lastPrefKey = k;
+    const seed = itemMetaCache.get(`${type}:${id}`);
+    if (seed && !isTitleReleased(seed)) return;
+    const title = seed?.title || cardEl?.querySelector('.card__title, .card__overlay h3')?.textContent || document.querySelector('.detail__title, .hero__title')?.textContent || '';
+    resolveStreams({ type, id, season, episode, title, year: seed?.year || '', releaseDate: seed?.releaseDate || '' }).catch(() => {});
+  };
+  root.onpointerdown = (ev) => warmPointerTarget(ev.target);
+
   root.onclick = (ev) => {
     const reload = ev.target.closest('[data-reload]');
     if (reload) {

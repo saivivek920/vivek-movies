@@ -437,8 +437,8 @@ function resolveDownloadFile(name) {
 const PROXY_RULES = [
   { prefix: '/api/subs/vtt', target: UP + '/api/subs/vtt', fallbackTarget: ZAKA_HOST + '/api/subs/vtt', ttl: 2 * 3600 * 1000 },
   { prefix: '/api/provide/vod/', target: 'https://cj.lziapi.com/api.php/provide/vod/', ttl: 15 * 60 * 1000 },
-  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 8 * 60 * 1000 },
-  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 8 * 60 * 1000 },
+  { prefix: '/api2/', target: UP + '/api/cinemaos-extract', fallbackTarget: ZAKA_HOST + '/api2/', ttl: 12 * 60 * 1000 },
+  { prefix: '/api3/', target: UP + '/api/stream', fallbackTarget: ZAKA_HOST + '/api3/', ttl: 12 * 60 * 1000 },
 ];
 
 function sendJsonError(req, res, status, code, extraHeaders = {}) {
@@ -1084,6 +1084,15 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
       mdEntries: [
         { url: 'https://mdrive.sbs/mdisk/115989', q: '1080p', qNum: 1080, isHevc: false, seasonScore: 2 },
         { url: 'https://mdrive.sbs/mdisk/115988', q: '720p', qNum: 720, isHevc: false, seasonScore: 2 },
+      ],
+    },
+    'tv:127532:1': {
+      id: 8809,
+      url: 'https://movies4u.fast/solo-leveling-season-1-2-hindi-dubbed-multi-audio-720p-1080p/',
+      lang: 'Audio - Hindi / Japanese',
+      mdEntries: [
+        { url: 'https://mdrive.sbs/mdisk/8811', q: '1080p', qNum: 1080, isHevc: false, seasonScore: 2 },
+        { url: 'https://mdrive.sbs/mdisk/8809', q: '720p', qNum: 720, isHevc: false, seasonScore: 2 },
       ],
     },
   };
@@ -2269,23 +2278,14 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
       const q = sp.toString();
       const upstreamUrl = `${rule.target}${rest}${q ? `?${q}` : ''}`;
       const isExtractor = rule.prefix === '/api2/' || rule.prefix === '/api3/';
-      if (isExtractor) {
-        const relCheck = await isTmdbTitleReleased(
-          sp.get('type') || 'movie',
-          sp.get('tmdb_id') || sp.get('id') || '',
-          sp.get('season') || '',
-          sp.get('episode') || '',
-        );
-        if (!relCheck.released) {
-          const payload = JSON.stringify({ done: true, found: false, unreleased: true, release_date: relCheck.date || '', status: relCheck.status || '' });
-          res.writeHead(200, apiHeaders(req, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'private, max-age=300',
-          }));
-          res.end(payload);
-          return;
-        }
-      }
+      const relCheckP = isExtractor
+        ? isTmdbTitleReleased(
+            sp.get('type') || 'movie',
+            sp.get('tmdb_id') || sp.get('id') || '',
+            sp.get('season') || '',
+            sp.get('episode') || '',
+          ).catch(() => ({ released: true }))
+        : Promise.resolve({ released: true });
       const cacheKey = isExtractor
         ? `px:${rule.prefix}:${sp.get('type') || ''}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`
         : `px:${upstreamUrl}`;
@@ -2326,8 +2326,6 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
           }
         }
 
-        const hasPlayableUrl = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"url"'));
-        const isUnreleasedResp = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"unreleased":true'));
         const cachedTmdbMeta = /^\d+$/.test(String(sp.get('tmdb_id') || sp.get('id') || ''))
           ? apiCache.store.get(`rel:${(sp.get('type') || 'movie') === 'tv' ? 'tv' : 'movie'}:${sp.get('tmdb_id') || sp.get('id')}`)?.val
           : null;
@@ -2342,154 +2340,20 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
           imdbId: cachedTmdbMeta?.external_ids?.imdb_id || cachedTmdbMeta?.imdb_id || '',
         };
 
-        const parseSourcesFromResp = (resp) => {
-          if (!resp || resp.status !== 200 || !resp.body) return [];
-          const raw = resp.body.toString('utf8').trim();
-          if (!raw) return [];
-          const out = [];
-          const pushObj = (o) => {
-            if (!o || typeof o !== 'object') return;
-            const list = Array.isArray(o.sources) ? o.sources : o.source ? [o.source] : o.url ? [o] : [];
-            for (const s of list) {
-              if (s && typeof s.url === 'string' && s.url) out.push(s);
-            }
-          };
-          if (raw.startsWith('{') || raw.startsWith('[')) {
-            try {
-              const p = JSON.parse(raw);
-              if (Array.isArray(p)) p.forEach(pushObj);
-              else pushObj(p);
-              if (out.length) return out;
-            } catch {}
-          }
-          for (const line of raw.split(/\r?\n/)) {
-            const s = line.trim();
-            if (!s || !s.startsWith('{')) continue;
-            try { pushObj(JSON.parse(s)); } catch {}
-          }
-          return out;
-        };
-
-        const buildMergedResp = (resps) => {
-          const seenUrls = new Set();
-          const merged = [];
-          for (const r of resps) {
-            for (const s of parseSourcesFromResp(r)) {
-              if (!s?.url || seenUrls.has(s.url)) continue;
-              seenUrls.add(s.url);
-              merged.push(s);
-            }
-          }
-          if (!merged.length) return null;
-          return {
-            status: 200,
-            ct: 'application/json; charset=utf-8',
-            body: Buffer.from(JSON.stringify({ done: true, found: true, sources: merged })),
-          };
-        };
-
         const resolveWithHedge = async () => {
           const wrapSources = (srcList) => (srcList && srcList.length
             ? { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from(JSON.stringify({ done: true, found: true, sources: srcList })) }
             : null);
 
           if (rule.prefix === '/api2/') {
-            const normEdge = (er) => {
-              if (!er || er.status !== 200) return null;
-              return { status: 200, ct: er.headers['content-type'] || 'application/x-ndjson; charset=utf-8', body: er.body };
-            };
-            const play4uP = resolvePlay4uStreams(extractCtx, { imdbId: extractCtx.imdbId, tmdbKey: TMDB_KEY, signHlsUrl, signHlsSubUrl })
-              .then((r) => wrapSources(r?.sources))
-              .catch(() => null);
-            const hdhubP = resolveHdhub4uStreams(extractCtx, { signMediaUrl, maxItems: 5 })
-              .then((r) => wrapSources(r?.sources))
-              .catch(() => null);
-            const edgeP = EDGE_URL
-              ? mbRequest(`${EDGE_URL}/api/edge/extract?${q}`, {
-                  headers: { Accept: 'application/x-ndjson, application/json, */*', 'X-VC-Edge': signEdgeHeader() },
-                  timeoutMs: 8500,
-                })
-                  .then((er) => {
-                    edgeHealthy = Boolean(er && er.status === 200);
-                    return normEdge(er);
-                  })
-                  .catch(() => {
-                    edgeHealthy = false;
-                    return null;
-                  })
-              : Promise.resolve(null);
-            const directP = resolveDirectMovieBox(extractCtx).catch(() => null);
-            const m4uP = resolveM4uVcloud(extractCtx).catch(() => null);
-            const upP = fetchWithRetry(upstreamUrl, 7500).catch(() => null);
-            const fbP = rule.fallbackTarget
-              ? fetchUpstream(`${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`, 6500).catch(() => null)
-              : Promise.resolve(null);
-
-            const shelf4kHit = extractCtx.tmdbId
-              ? get4kShelfItems().some((x) => String(x?.id || '') === String(extractCtx.tmdbId))
-              : false;
-            const has4kTitle = shelf4kHit || Boolean(extractCtx.title && Object.keys(checkHas4kForTitles([{
-              id: 1,
-              type: extractCtx.type === 'tv' ? 'tv' : 'movie',
-              year: Number(String(extractCtx.year || '').slice(0, 4)) || 0,
-              title: extractCtx.title,
-              originalTitle: extractCtx.originalTitle || '',
-            }])).length);
-
-            const winner = await new Promise((resolve) => {
-              const allTasks = [play4uP, hdhubP, edgeP, directP, upP, fbP, m4uP];
-              let pending = allTasks.length;
-              let settled = false;
-              let unrel = null;
-              const good = [];
-              let p4Done = false;
-              let p4Success = false;
-              let mbDone = false;
-              let hdDone = false;
-              let graceTimer = null;
-
-              const finish = () => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(graceTimer);
-                resolve(buildMergedResp(good) || unrel);
-              };
-              const onTask = (tag, res) => {
-                if (settled) return;
-                if (tag === 'p4') p4Done = true;
-                if (tag === 'mb') mbDone = true;
-                if (tag === 'hd') hdDone = true;
-                if (res && hasPlayableUrl(res)) {
-                  if (tag === 'p4') {
-                    p4Success = true;
-                    good.unshift(res);
-                  } else if (tag === 'hd') {
-                    good.splice(good.length > 0 && p4Success ? 1 : 0, 0, res);
-                  } else {
-                    good.push(res);
-                  }
-                  if ((p4Success && (hdDone || mbDone)) || (hdDone && p4Done)) {
-                    finish();
-                    return;
-                  }
-                  if (!graceTimer) {
-                    graceTimer = setTimeout(finish, p4Success ? 550 : 2200);
-                  }
-                }
-                if (res && isUnreleasedResp(res)) unrel = res;
-                pending -= 1;
-                if (pending <= 0) finish();
-              };
-              play4uP.then((r) => onTask('p4', r));
-              hdhubP.then((r) => onTask('hd', r));
-              edgeP.then((r) => onTask('mb', r));
-              directP.then((r) => onTask('mb', r));
-              upP.then((r) => onTask('up', r));
-              fbP.then((r) => onTask('fb', r));
-              m4uP.then((r) => onTask('m4', r));
+            const fbUrl = rule.fallbackTarget ? `${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}` : '';
+            return resolveApi2Sources(extractCtx, {
+              queryStr: q,
+              upstreamUrl,
+              fallbackUrl: fbUrl,
+              cacheKey,
+              ttl: rule.ttl,
             });
-            if (winner) return winner;
-            return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
           }
 
           if (rule.prefix === '/api3/') {
@@ -2540,7 +2404,20 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
           return firstValid || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
         };
 
-        const r = await apiCache.getOrLoad(cacheKey, rule.ttl, resolveWithHedge);
+        const [relCheck, r] = await Promise.all([
+          relCheckP,
+          apiCache.getOrLoad(cacheKey, rule.ttl, resolveWithHedge),
+        ]);
+        if (isExtractor && !relCheck.released) {
+          apiCache.store.delete(cacheKey);
+          const payload = JSON.stringify({ done: true, found: false, unreleased: true, release_date: relCheck.date || '', status: relCheck.status || '' });
+          res.writeHead(200, apiHeaders(req, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'private, max-age=300',
+          }));
+          res.end(payload);
+          return;
+        }
         if (isExtractor && !hasPlayableUrl(r)) {
           apiCache.store.delete(cacheKey);
         }
@@ -2585,6 +2462,231 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
   }
   sendStatic(req, res, readStaticAsset(path.join(ROOT, 'index.html')));
 });
+
+function hasPlayableUrl(resp) {
+  return Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"url"'));
+}
+
+function isUnreleasedResp(resp) {
+  return Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"unreleased":true'));
+}
+
+function parseSourcesFromResp(resp) {
+  if (!resp || resp.status !== 200 || !resp.body) return [];
+  const raw = resp.body.toString('utf8').trim();
+  if (!raw) return [];
+  const out = [];
+  const pushObj = (o) => {
+    if (!o || typeof o !== 'object') return;
+    const list = Array.isArray(o.sources) ? o.sources : o.source ? [o.source] : o.url ? [o] : [];
+    for (const s of list) {
+      if (s && typeof s.url === 'string' && s.url) out.push(s);
+    }
+  };
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    try {
+      const p = JSON.parse(raw);
+      if (Array.isArray(p)) p.forEach(pushObj);
+      else pushObj(p);
+      if (out.length) return out;
+    } catch {}
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s || !s.startsWith('{')) continue;
+    try { pushObj(JSON.parse(s)); } catch {}
+  }
+  return out;
+}
+
+function buildMergedResp(resps) {
+  const seenUrls = new Set();
+  const merged = [];
+  for (const r of resps) {
+    for (const s of parseSourcesFromResp(r)) {
+      if (!s?.url || seenUrls.has(s.url)) continue;
+      seenUrls.add(s.url);
+      merged.push(s);
+    }
+  }
+  if (!merged.length) return null;
+  return {
+    status: 200,
+    ct: 'application/json; charset=utf-8',
+    body: Buffer.from(JSON.stringify({ done: true, found: true, sources: merged })),
+  };
+}
+
+/**
+ * Race all /api2/ extractors and return within 250ms of the first playable source,
+ * while asynchronously merging any slower 4K / multi-audio mirrors into apiCache.
+ */
+async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackUrl = '', cacheKey = '', ttl = 12 * 60 * 1000 } = {}) {
+  const wrapSources = (srcList) => (srcList && srcList.length
+    ? { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from(JSON.stringify({ done: true, found: true, sources: srcList })) }
+    : null);
+  const normEdge = (er) => (er && er.status === 200
+    ? { status: 200, ct: er.headers['content-type'] || 'application/x-ndjson; charset=utf-8', body: er.body }
+    : null);
+
+  const play4uP = resolvePlay4uStreams(extractCtx, { imdbId: extractCtx.imdbId, tmdbKey: TMDB_KEY, signHlsUrl, signHlsSubUrl })
+    .then((r) => wrapSources(r?.sources))
+    .catch(() => null);
+  const hdhubP = resolveHdhub4uStreams(extractCtx, { signMediaUrl, maxItems: 5 })
+    .then((r) => wrapSources(r?.sources))
+    .catch(() => null);
+  const edgeP = EDGE_URL
+    ? mbRequest(`${EDGE_URL}/api/edge/extract?${queryStr}`, {
+        headers: { Accept: 'application/x-ndjson, application/json, */*', 'X-VC-Edge': signEdgeHeader() },
+        timeoutMs: 8500,
+      })
+        .then((er) => {
+          edgeHealthy = Boolean(er && er.status === 200);
+          return normEdge(er);
+        })
+        .catch(() => {
+          edgeHealthy = false;
+          return null;
+        })
+    : Promise.resolve(null);
+  const directP = resolveDirectMovieBox(extractCtx).catch(() => null);
+  const m4uP = resolveM4uVcloud(extractCtx).catch(() => null);
+  const upP = upstreamUrl ? fetchWithRetry(upstreamUrl, 7500).catch(() => null) : Promise.resolve(null);
+  const fbP = fallbackUrl ? fetchUpstream(fallbackUrl, 6500).catch(() => null) : Promise.resolve(null);
+
+  const allTasks = [play4uP, hdhubP, edgeP, directP, upP, fbP, m4uP];
+  const winner = await new Promise((resolve) => {
+    let pending = allTasks.length;
+    let settled = false;
+    let unrel = null;
+    const good = [];
+    let p4Done = false;
+    let p4Success = false;
+    let mbDone = false;
+    let hdDone = false;
+    let graceTimer = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(graceTimer);
+      resolve(buildMergedResp(good) || unrel);
+    };
+    const onTask = (tag, res) => {
+      if (settled) return;
+      if (tag === 'p4') p4Done = true;
+      if (tag === 'mb') mbDone = true;
+      if (tag === 'hd') hdDone = true;
+      if (res && hasPlayableUrl(res)) {
+        if (tag === 'p4') {
+          p4Success = true;
+          good.unshift(res);
+        } else if (tag === 'hd') {
+          good.splice(good.length > 0 && p4Success ? 1 : 0, 0, res);
+        } else {
+          good.push(res);
+        }
+        if ((p4Success && (hdDone || mbDone)) || (hdDone && p4Done)) {
+          finish();
+          return;
+        }
+        if (!graceTimer) graceTimer = setTimeout(finish, 250);
+      }
+      if (res && isUnreleasedResp(res)) unrel = res;
+      pending -= 1;
+      if (pending <= 0) finish();
+    };
+    play4uP.then((r) => onTask('p4', r));
+    hdhubP.then((r) => onTask('hd', r));
+    edgeP.then((r) => onTask('mb', r));
+    directP.then((r) => onTask('mb', r));
+    upP.then((r) => onTask('up', r));
+    fbP.then((r) => onTask('fb', r));
+    m4uP.then((r) => onTask('m4', r));
+  });
+
+  if (cacheKey) {
+    Promise.allSettled(allTasks).then((settled) => {
+      const merged = buildMergedResp(settled.map((x) => (x.status === 'fulfilled' ? x.value : null)));
+      if (merged && hasPlayableUrl(merged)) {
+        apiCache.store.set(cacheKey, { val: merged, exp: Date.now() + ttl });
+      }
+    }).catch(() => {});
+  }
+
+  return winner || { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
+}
+
+const FLAGSHIP_WARM_TARGETS = [
+  { type: 'movie', tmdbId: '1071289', title: 'Salaar', year: '2023' },
+  { type: 'movie', tmdbId: '857598', title: 'Pushpa 2 - The Rule', year: '2024' },
+  { type: 'movie', tmdbId: '157336', title: 'Interstellar', year: '2014' },
+  { type: 'movie', tmdbId: '811941', title: 'Devara: Part 1', year: '2024' },
+  { type: 'movie', tmdbId: '801688', title: 'Kalki 2898-AD', year: '2024' },
+  { type: 'movie', tmdbId: '579974', title: 'RRR', year: '2022' },
+  { type: 'movie', tmdbId: '299534', title: 'Avengers: Endgame', year: '2019' },
+  { type: 'tv', tmdbId: '340391', title: "Chiranjeevi's Megaverse", year: '2026', season: '1', episode: '1' },
+  { type: 'tv', tmdbId: '248064', title: 'Heart Beat', year: '2024', season: '1', episode: '1' },
+  { type: 'tv', tmdbId: '332943', title: 'Part-Timers', year: '2026', season: '1', episode: '1' },
+  { type: 'tv', tmdbId: '127532', title: 'Solo Leveling', year: '2024', season: '1', episode: '1' },
+];
+
+async function warmApi2Showcase(todayIso) {
+  try {
+    const targets = [...FLAGSHIP_WARM_TARGETS];
+    const trendRes = await fetchWithRetry(`https://api.themoviedb.org/3/trending/all/day?api_key=${TMDB_KEY}&language=en-US`, 8000).catch(() => null);
+    if (trendRes && trendRes.status === 200) {
+      const items = JSON.parse(trendRes.body.toString('utf8')).results || [];
+      items
+        .filter((it) => it && it.id && (!it.release_date && !it.first_air_date ? true : String(it.release_date || it.first_air_date).slice(0, 10) <= todayIso))
+        .slice(0, 4)
+        .forEach((it) => {
+          const type = it.media_type === 'tv' || (!it.title && it.name) ? 'tv' : 'movie';
+          targets.unshift({
+            type,
+            tmdbId: String(it.id),
+            title: it.title || it.name || '',
+            year: String(it.release_date || it.first_air_date || '').slice(0, 4),
+            season: type === 'tv' ? '1' : '',
+            episode: type === 'tv' ? '1' : '',
+          });
+        });
+    }
+    const rule = PROXY_RULES.find((r) => r.prefix === '/api2/');
+    const ttl = rule?.ttl || 12 * 60 * 1000;
+    const seen = new Set();
+    const queue = targets.filter((t) => {
+      const k = `${t.type}:${t.tmdbId}:${t.season || ''}:${t.episode || ''}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      const cacheKey = `px:/api2/:${k}`;
+      const hit = apiCache.store.get(cacheKey);
+      return !hit || hit.exp < Date.now() + 4 * 60 * 1000 || !hasPlayableUrl(hit.val);
+    });
+    for (let i = 0; i < queue.length; i += 2) {
+      await Promise.allSettled(
+        queue.slice(i, i + 2).map(async (t) => {
+          const sp = new URLSearchParams({ type: t.type, tmdb_id: t.tmdbId });
+          if (t.type === 'tv') {
+            sp.set('season', t.season || '1');
+            sp.set('episode', t.episode || '1');
+          }
+          if (t.title) sp.set('title', t.title);
+          if (t.year) sp.set('year', t.year);
+          const qStr = sp.toString();
+          const cacheKey = `px:/api2/:${t.type}:${t.tmdbId}:${t.season || ''}:${t.episode || ''}`;
+          const upUrl = rule ? `${rule.target}?${qStr}` : '';
+          const fbUrl = rule?.fallbackTarget ? `${rule.fallbackTarget}?${qStr}` : '';
+          const res = await resolveApi2Sources(t, { queryStr: qStr, upstreamUrl: upUrl, fallbackUrl: fbUrl, cacheKey, ttl }).catch(() => null);
+          if (res && hasPlayableUrl(res)) {
+            apiCache.store.set(cacheKey, { val: res, exp: Date.now() + ttl });
+          }
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  } catch {}
+}
 
 /* Background pre-warm homepage TMDB catalogs (primary) and top 3 direct MovieBox titles (edge) */
 async function warmCache() {
@@ -2634,11 +2736,12 @@ async function warmCache() {
       await apiCache.getOrLoad(key, 15 * 60 * 1000, () => fetchWithRetry(url, 12000)).catch(() => null);
     }),
   );
+  void warmApi2Showcase(todayIso);
 }
 
 server.listen(PORT, HOST, () => {
   console.log(`VIVEK CINEMA server listening at http://${HOST}:${PORT}`);
   void warmCache();
-  const warmTimer = setInterval(() => { void warmCache(); }, 14 * 60 * 1000);
+  const warmTimer = setInterval(() => { void warmCache(); }, 6 * 60 * 1000);
   if (warmTimer.unref) warmTimer.unref();
 });
