@@ -2340,6 +2340,15 @@ const Player = {
         });
       }
       this.streams = res.streams || [];
+      if (!this.streams.length && !res.unreleased) {
+        const retryRes = await resolveStreams(ctx, { force: true, signal: this.loadCtrl.signal }).catch(() => null);
+        if (seq !== this.loadSeq || !this.el) return;
+        if (retryRes?.unreleased) {
+          this.fail('Not Yet Released', `${ctx.title} isn't available to stream yet.`, '', { allowRetry: false });
+          return;
+        }
+        this.streams = retryRes?.streams || [];
+      }
       if (!this.streams.length) {
         this.streams = await resolveFromCatalogue(ctx, this.loadCtrl.signal);
       }

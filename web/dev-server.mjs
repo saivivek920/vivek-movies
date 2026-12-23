@@ -18,12 +18,20 @@ const EDGE_URL = String(process.env.EDGE_URL || '').replace(/\/+$/, '');
 const EDGE_MODE = process.env.EDGE_MODE === '1';
 
 let lastEdgeWake = 0;
+let edgeHealthy = false;
 function wakeEdge() {
-  if (!EDGE_URL) return;
+  if (!EDGE_URL || EDGE_MODE) return;
   const now = Date.now();
-  if (now - lastEdgeWake < 45000) return;
+  const minInterval = edgeHealthy ? 45000 : 5000;
+  if (now - lastEdgeWake < minInterval) return;
   lastEdgeWake = now;
-  fetchUpstream(`${EDGE_URL}/api/health`, 6000).catch(() => {});
+  fetchUpstream(`${EDGE_URL}/api/health`, 4500)
+    .then((r) => {
+      edgeHealthy = Boolean(r && r.status === 200);
+    })
+    .catch(() => {
+      edgeHealthy = false;
+    });
 }
 
 function signEdgeHeader() {
@@ -835,7 +843,7 @@ const server = http.createServer(async (req, res) => {
         season: sp.get('season') || '',
         episode: sp.get('episode') || '',
       }).catch(() => null);
-      const p2 = fetchUpstream(`${UP}/api/cinemaos-extract?${sp.toString()}`, 7500).catch(() => null);
+      const p2 = fetchWithRetry(`${UP}/api/cinemaos-extract?${sp.toString()}`, 6500).catch(() => null);
       const first = await new Promise((resolve) => {
         let done = 0;
         let settled = false;
@@ -1119,6 +1127,7 @@ const server = http.createServer(async (req, res) => {
   /* Server-cached TMDB proxy (/api/tmdb/*) */
   if (url.pathname.startsWith('/api/tmdb/')) {
     if (!requireApiGuard(req, res, 'tmdb', 360)) return;
+    wakeEdge();
     const tmdbPath = url.pathname.slice('/api/tmdb'.length);
     if (!/^\/[a-zA-Z0-9/_-]+$/.test(tmdbPath) || tmdbPath.includes('..')) {
       sendJsonError(req, res, 400, 'invalid_path');
@@ -1346,27 +1355,36 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
         const isUnreleasedResp = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"unreleased":true'));
         const resolveWithHedge = async () => {
           if (rule.prefix === '/api2/') {
-            if (EDGE_URL) {
-              const edgeRes = await mbRequest(`${EDGE_URL}/api/edge/extract?${q}`, {
-                headers: { Accept: 'application/x-ndjson, application/json, */*', 'X-VC-Edge': signEdgeHeader() },
-                timeoutMs: 12000,
-              }).catch(() => null);
-              if (edgeRes && edgeRes.status === 200) {
-                if (hasPlayableUrl({ status: 200, body: edgeRes.body }) || isUnreleasedResp({ status: 200, body: edgeRes.body })) {
-                  return {
-                    status: 200,
-                    ct: edgeRes.headers['content-type'] || 'application/x-ndjson; charset=utf-8',
-                    body: edgeRes.body,
-                  };
-                }
-                if (rule.fallbackTarget) {
-                  const fbOnly = await fetchUpstream(`${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`, 6000).catch(() => null);
-                  if (hasPlayableUrl(fbOnly)) return fbOnly;
-                }
-                return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
+            const normEdge = (er) => {
+              if (!er || er.status !== 200) return null;
+              return { status: 200, ct: er.headers['content-type'] || 'application/x-ndjson; charset=utf-8', body: er.body };
+            };
+            const edgeP = EDGE_URL
+              ? mbRequest(`${EDGE_URL}/api/edge/extract?${q}`, {
+                  headers: { Accept: 'application/x-ndjson, application/json, */*', 'X-VC-Edge': signEdgeHeader() },
+                  timeoutMs: 8500,
+                })
+                  .then((er) => {
+                    edgeHealthy = Boolean(er && er.status === 200);
+                    return normEdge(er);
+                  })
+                  .catch(() => {
+                    edgeHealthy = false;
+                    return null;
+                  })
+              : Promise.resolve(null);
+
+            if (EDGE_URL && edgeHealthy) {
+              const fastEdge = await Promise.race([
+                edgeP,
+                new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 1900)),
+              ]);
+              if (fastEdge !== 'HEDGE' && fastEdge && (hasPlayableUrl(fastEdge) || isUnreleasedResp(fastEdge))) {
+                return fastEdge;
               }
             }
-            const direct = await resolveDirectMovieBox({
+
+            const directP = resolveDirectMovieBox({
               type: sp.get('type') || 'movie',
               tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
               title: sp.get('title') || '',
@@ -1374,22 +1392,49 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
               season: sp.get('season') || '',
               episode: sp.get('episode') || '',
             }).catch(() => null);
-            if (isUnreleasedResp(direct) || hasPlayableUrl(direct)) return direct;
+            const upP = fetchWithRetry(upstreamUrl, 7500).catch(() => null);
+            const fbP = rule.fallbackTarget
+              ? fetchUpstream(`${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`, 6500).catch(() => null)
+              : Promise.resolve(null);
+
+            const winner = await new Promise((resolve) => {
+              const tasks = [edgeP, upP, directP, fbP];
+              let pending = tasks.length;
+              let settled = false;
+              let unrel = null;
+              const check = (res) => {
+                if (settled) return;
+                if (res && hasPlayableUrl(res)) {
+                  settled = true;
+                  resolve(res);
+                  return;
+                }
+                if (res && isUnreleasedResp(res)) unrel = res;
+                pending -= 1;
+                if (pending <= 0) {
+                  settled = true;
+                  resolve(unrel);
+                }
+              };
+              tasks.forEach((p) => p.then(check));
+            });
+            if (winner) return winner;
+            return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
           }
 
-          const primaryP = fetchUpstream(upstreamUrl, isExtractor ? 8500 : 12000).catch(() => null);
+          const primaryP = fetchWithRetry(upstreamUrl, isExtractor ? 8500 : 12000).catch(() => null);
           if (!rule.fallbackTarget) return (await primaryP) || { status: 502, ct: 'application/json; charset=utf-8', body: Buffer.from('{"error":"upstream"}') };
           const fbUrl = `${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`;
           const earlyPrimary = await Promise.race([
             primaryP,
-            new Promise((resolve) => setTimeout(() => resolve('HEDGED'), isExtractor ? 1800 : 3800)),
+            new Promise((resolve) => setTimeout(() => resolve('HEDGED'), isExtractor ? 1500 : 3800)),
           ]);
           if (earlyPrimary !== 'HEDGED') {
             if (!isExtractor ? earlyPrimary && earlyPrimary.status === 200 : hasPlayableUrl(earlyPrimary)) {
               return earlyPrimary;
             }
           }
-          const fbP = fetchUpstream(fbUrl, isExtractor ? 9000 : 12000).catch(() => null);
+          const fbP = fetchUpstream(fbUrl, isExtractor ? 8000 : 12000).catch(() => null);
           const firstValid = await new Promise((resolve) => {
             let pending = 2;
             let best = null;
