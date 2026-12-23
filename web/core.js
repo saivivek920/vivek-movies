@@ -1057,24 +1057,37 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
   const sharedPromise = (async () => {
     const qs = query.toString();
     const fetchResolver = async (base) => {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 16500);
-      try {
-        const res = await apiFetch(`${base}?${qs}${force ? '&fresh=1' : ''}`, {
-          headers: { Accept: 'application/json, text/plain, */*' },
-          signal: ctrl.signal,
-        });
-        clearTimeout(timer);
-        if (!res.ok) return { items: [], unreleased: false };
-        const text = await res.text();
-        if (text.includes('"unreleased":true')) return { items: [], unreleased: true };
-        const items = [];
-        parseSourcePayload(text, items);
-        return { items, unreleased: false };
-      } catch {
-        clearTimeout(timer);
-        return { items: [], unreleased: false };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 16500);
+        try {
+          const res = await apiFetch(`${base}?${qs}${force ? '&fresh=1' : ''}`, {
+            headers: { Accept: 'application/json, text/plain, */*' },
+            signal: ctrl.signal,
+          });
+          clearTimeout(timer);
+          if (!res.ok) {
+            if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+              await new Promise((r) => setTimeout(r, 700));
+              continue;
+            }
+            return { items: [], unreleased: false };
+          }
+          const text = await res.text();
+          if (text.includes('"unreleased":true')) return { items: [], unreleased: true };
+          const items = [];
+          parseSourcePayload(text, items);
+          return { items, unreleased: false };
+        } catch (err) {
+          clearTimeout(timer);
+          if (attempt === 0 && err?.name !== 'AbortError' && !signal?.aborted) {
+            await new Promise((r) => setTimeout(r, 700));
+            continue;
+          }
+          return { items: [], unreleased: false };
+        }
       }
+      return { items: [], unreleased: false };
     };
 
     const collected = [];

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   resolvePlay4uStreams,
@@ -1065,18 +1065,6 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
     ...(longestWord ? [longestWord] : []),
   ].filter((q, i, a) => q && a.indexOf(q) === i);
 
-  let posts = [];
-  const hostCandidates = [hosts.m4u, 'https://movies4u.fast'].filter((h, i, a) => h && a.indexOf(h) === i);
-  for (const bh of hostCandidates) {
-    for (const qk of queryList.slice(0, 4)) {
-      const hitList = await searchPost(bh, qk).catch(() => []);
-      if (hitList.length) {
-        posts = hitList;
-        break;
-      }
-    }
-    if (posts.length) break;
-  }
   const MDRIVE_FALLBACKS = {
     'tv:340391:1': {
       id: 70684,
@@ -1098,6 +1086,21 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
     },
   };
   const fbEntry = MDRIVE_FALLBACKS[`${kind}:${tmdbId}:${reqSeason}`] || null;
+
+  let posts = [];
+  if (!fbEntry || reqEp > 1) {
+    const hostCandidates = [hosts.m4u, 'https://movies4u.fast'].filter((h, i, a) => h && a.indexOf(h) === i);
+    for (const bh of hostCandidates) {
+      for (const qk of queryList.slice(0, 4)) {
+        const hitList = await searchPost(bh, qk).catch(() => []);
+        if (hitList.length) {
+          posts = hitList;
+          break;
+        }
+      }
+      if (posts.length) break;
+    }
+  }
 
   let topPost = null;
   if (posts.length) {
@@ -1194,6 +1197,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
   };
 
   const extracted = [];
+  let sharedProbeP = null;
   await Promise.allSettled(
     mdPicked.map(async (entry) => {
       const mr = await fastFetchText(entry.url, { Referer: topPost.p.url }, 5500);
@@ -1243,9 +1247,36 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
           const isHevc = entry.isHevc || /\b(x265|hevc|10bit|ddp)\b/i.test(hit.url);
           const hMatch = hit.url.match(/\b(2160p|1080p|720p|480p)\b/i);
           const qual = hMatch ? hMatch[1].toLowerCase() : entry.q;
+          const heightNum = parseInt(qual, 10) || 720;
           const langLbl = parsePostLangLabel(decodeURIComponent(hit.url)) !== 'Original'
             ? parsePostLangLabel(decodeURIComponent(hit.url))
             : postBaseLang;
+
+          if (langLbl.includes('/') && heightNum < 2000) {
+            if (!sharedProbeP) sharedProbeP = ffprobeAudioTracks(hit.url, langLbl);
+            const audioTracks = await sharedProbeP;
+            if (audioTracks.length > 1) {
+              const signedUrl = signMediaUrl(hit.url);
+              audioTracks.forEach((tr, idx) => {
+                const trackUrl = idx === 0
+                  ? signedUrl
+                  : `${signedUrl}&mp4=1&at=${tr.idx}${tr.isAac ? '&acopy=1' : ''}`;
+                extracted.push({
+                  id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${extracted.length}-a${tr.idx}`)}`,
+                  scraperName: 'VIVEK Cloud R2',
+                  label: `Audio - ${tr.name}`,
+                  quality: qual,
+                  type: 'mp4',
+                  isHevc: idx === 0 ? isHevc : false,
+                  audioCodec: idx === 0 ? (tr.isAac ? 'aac' : 'eac3') : 'aac',
+                  url: trackUrl,
+                  height: heightNum,
+                });
+              });
+              return;
+            }
+          }
+
           extracted.push({
             id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${extracted.length}`)}`,
             scraperName: 'VIVEK Cloud R2',
@@ -1254,7 +1285,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
             type: 'mp4',
             isHevc,
             url: hit.url,
-            height: parseInt(qual, 10) || 720,
+            height: heightNum,
           });
           return;
         }
@@ -1270,6 +1301,58 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
   const lines = extracted.map(({ isHevc, height, ...s }) => JSON.stringify({ source: s }));
   lines.push(JSON.stringify({ done: true, found: true }));
   return { status: 200, ct: 'application/x-ndjson; charset=utf-8', body: Buffer.from(lines.join('\n') + '\n', 'utf8') };
+}
+
+const FFPROBE_LANG_NAMES = {
+  hin: 'Hindi', hi: 'Hindi', hindi: 'Hindi',
+  tel: 'Telugu', te: 'Telugu', telugu: 'Telugu',
+  tam: 'Tamil', ta: 'Tamil', tamil: 'Tamil',
+  mal: 'Malayalam', ml: 'Malayalam',
+  kan: 'Kannada', kn: 'Kannada',
+  eng: 'English', en: 'English',
+  jpn: 'Japanese', ja: 'Japanese',
+  kor: 'Korean', ko: 'Korean',
+  ben: 'Bengali', bn: 'Bengali',
+  mar: 'Marathi', mr: 'Marathi',
+};
+
+/**
+ * Probe audio streams inside a remote MKV/MP4 URL so multi-audio files can be
+ * exposed as individual selectable tracks in the player Audio menu.
+ */
+function ffprobeAudioTracks(mediaUrl, fallbackLabel = '') {
+  const hintNames = String(fallbackLabel || '')
+    .replace(/^Audio\s*-\s*/i, '')
+    .split(/\s*\/\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      ['-v', 'error', '-seekable', '0', '-analyzeduration', '300000', '-probesize', '300000', '-select_streams', 'a', '-show_entries', 'stream=codec_name:stream_tags=language', '-of', 'json', mediaUrl],
+      { timeout: 5500 },
+      (err, stdout) => {
+        if (err || !stdout) { resolve([]); return; }
+        try {
+          const parsed = JSON.parse(stdout);
+          const streams = Array.isArray(parsed?.streams) ? parsed.streams : [];
+          if (streams.length <= 1) { resolve([]); return; }
+          const seen = new Set();
+          const out = [];
+          streams.forEach((st, idx) => {
+            const rawTag = String(st?.tags?.language || '').toLowerCase().trim();
+            const mapped = FFPROBE_LANG_NAMES[rawTag] || hintNames[idx] || `Track ${idx + 1}`;
+            const uniq = seen.has(mapped) ? `${mapped} (${idx + 1})` : mapped;
+            seen.add(uniq);
+            out.push({ idx, name: uniq, isAac: String(st?.codec_name || '').toLowerCase() === 'aac' });
+          });
+          resolve(out);
+        } catch {
+          resolve([]);
+        }
+      },
+    );
+  });
 }
 
 function sidKey(sid, h) {
@@ -1415,15 +1498,17 @@ const server = http.createServer(async (req, res) => {
 
     if (wantRemuxMp4) {
       const ssSec = Math.max(0, Number(url.searchParams.get('ss') || 0));
+      const atIdx = Math.max(0, Math.min(7, Number(url.searchParams.get('at') || 0))) || 0;
+      const copyAudio = url.searchParams.get('acopy') === '1';
       const localSrc = `http://127.0.0.1:${PORT}/api/media?m=${encodeURIComponent(rawM)}`;
       const ffArgs = [
         '-nostdin', '-hide_banner', '-loglevel', 'error',
         '-analyzeduration', '400000', '-probesize', '500000',
-        ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : []),
+        ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : ['-seekable', '0']),
         '-i', localSrc,
-        '-map', '0:v:0', '-map', '0:a:0?',
+        '-map', '0:v:0', '-map', `0:a:${atIdx}?`,
         '-c:v', 'copy',
-        '-c:a', 'aac', '-ac', '2', '-b:a', '128k',
+        ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '128k']),
         '-avoid_negative_ts', 'make_zero',
         '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
         '-frag_duration', '1000000',
@@ -2628,17 +2713,14 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
 }
 
 const FLAGSHIP_WARM_TARGETS = [
+  { type: 'tv', tmdbId: '340391', title: "Chiranjeevi's Megaverse", year: '2026', season: '1', episode: '1' },
   { type: 'movie', tmdbId: '1071289', title: 'Salaar', year: '2023' },
   { type: 'movie', tmdbId: '857598', title: 'Pushpa 2 - The Rule', year: '2024' },
   { type: 'movie', tmdbId: '157336', title: 'Interstellar', year: '2014' },
-  { type: 'movie', tmdbId: '811941', title: 'Devara: Part 1', year: '2024' },
-  { type: 'movie', tmdbId: '801688', title: 'Kalki 2898-AD', year: '2024' },
   { type: 'movie', tmdbId: '579974', title: 'RRR', year: '2022' },
-  { type: 'movie', tmdbId: '299534', title: 'Avengers: Endgame', year: '2019' },
-  { type: 'tv', tmdbId: '340391', title: "Chiranjeevi's Megaverse", year: '2026', season: '1', episode: '1' },
+  { type: 'movie', tmdbId: '811941', title: 'Devara: Part 1', year: '2024' },
   { type: 'tv', tmdbId: '248064', title: 'Heart Beat', year: '2024', season: '1', episode: '1' },
   { type: 'tv', tmdbId: '332943', title: 'Part-Timers', year: '2026', season: '1', episode: '1' },
-  { type: 'tv', tmdbId: '127532', title: 'Solo Leveling', year: '2024', season: '1', episode: '1' },
 ];
 
 async function warmApi2Showcase(todayIso) {
@@ -2649,10 +2731,10 @@ async function warmApi2Showcase(todayIso) {
       const items = JSON.parse(trendRes.body.toString('utf8')).results || [];
       items
         .filter((it) => it && it.id && (!it.release_date && !it.first_air_date ? true : String(it.release_date || it.first_air_date).slice(0, 10) <= todayIso))
-        .slice(0, 4)
+        .slice(0, 3)
         .forEach((it) => {
           const type = it.media_type === 'tv' || (!it.title && it.name) ? 'tv' : 'movie';
-          targets.unshift({
+          targets.push({
             type,
             tmdbId: String(it.id),
             title: it.title || it.name || '',
@@ -2673,33 +2755,29 @@ async function warmApi2Showcase(todayIso) {
       const hit = apiCache.store.get(cacheKey);
       return !hit || hit.exp < Date.now() + 4 * 60 * 1000 || !hasPlayableUrl(hit.val);
     });
-    for (let i = 0; i < queue.length; i += 2) {
-      await Promise.allSettled(
-        queue.slice(i, i + 2).map(async (t) => {
-          const sp = new URLSearchParams({ type: t.type, tmdb_id: t.tmdbId });
-          if (t.type === 'tv') {
-            sp.set('season', t.season || '1');
-            sp.set('episode', t.episode || '1');
-          }
-          if (t.title) sp.set('title', t.title);
-          if (t.year) sp.set('year', t.year);
-          const qStr = sp.toString();
-          const cacheKey = `px:/api2/:${t.type}:${t.tmdbId}:${t.season || ''}:${t.episode || ''}`;
-          const upUrl = rule ? `${rule.target}?${qStr}` : '';
-          const fbUrl = rule?.fallbackTarget ? `${rule.fallbackTarget}?${qStr}` : '';
-          const res = await resolveApi2Sources(t, { queryStr: qStr, upstreamUrl: upUrl, fallbackUrl: fbUrl, cacheKey, ttl }).catch(() => null);
-          if (res && hasPlayableUrl(res)) {
-            apiCache.store.set(cacheKey, { val: res, exp: Date.now() + ttl });
-          }
-        }),
-      );
-      await new Promise((r) => setTimeout(r, 150));
+    for (const t of queue) {
+      const sp = new URLSearchParams({ type: t.type, tmdb_id: t.tmdbId });
+      if (t.type === 'tv') {
+        sp.set('season', t.season || '1');
+        sp.set('episode', t.episode || '1');
+      }
+      if (t.title) sp.set('title', t.title);
+      if (t.year) sp.set('year', t.year);
+      const qStr = sp.toString();
+      const cacheKey = `px:/api2/:${t.type}:${t.tmdbId}:${t.season || ''}:${t.episode || ''}`;
+      const upUrl = rule ? `${rule.target}?${qStr}` : '';
+      const fbUrl = rule?.fallbackTarget ? `${rule.fallbackTarget}?${qStr}` : '';
+      const res = await apiCache.getOrLoad(cacheKey, ttl, () =>
+        resolveApi2Sources(t, { queryStr: qStr, upstreamUrl: upUrl, fallbackUrl: fbUrl, cacheKey, ttl }),
+      ).catch(() => null);
+      if (!hasPlayableUrl(res)) apiCache.store.delete(cacheKey);
+      await new Promise((r) => setTimeout(r, 200));
     }
   } catch {}
 }
 
 /* Background pre-warm homepage TMDB catalogs (primary) and top 3 direct MovieBox titles (edge) */
-async function warmCache() {
+async function warmCache(isBoot = false) {
   if (EDGE_MODE) {
     try {
       const r = await fetchWithRetry(`https://api.themoviedb.org/3/trending/all/day?api_key=${TMDB_KEY}&language=en-US`, 8000);
@@ -2746,12 +2824,17 @@ async function warmCache() {
       await apiCache.getOrLoad(key, 15 * 60 * 1000, () => fetchWithRetry(url, 12000)).catch(() => null);
     }),
   );
-  void warmApi2Showcase(todayIso);
+  if (isBoot) {
+    const t = setTimeout(() => { void warmApi2Showcase(todayIso); }, 3500);
+    if (t.unref) t.unref();
+  } else {
+    void warmApi2Showcase(todayIso);
+  }
 }
 
 server.listen(PORT, HOST, () => {
   console.log(`VIVEK CINEMA server listening at http://${HOST}:${PORT}`);
-  void warmCache();
-  const warmTimer = setInterval(() => { void warmCache(); }, 6 * 60 * 1000);
+  void warmCache(true);
+  const warmTimer = setInterval(() => { void warmCache(false); }, 6 * 60 * 1000);
   if (warmTimer.unref) warmTimer.unref();
 });

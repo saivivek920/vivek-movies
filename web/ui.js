@@ -2902,8 +2902,10 @@ const Player = {
   pickDefault() {
     const groups = groupByAudio(this.streams || [], this.ctx);
     let pool = this.streams || [];
-    if (this.audioKey) {
-      const exact = groups.find((g) => g.key === this.audioKey);
+    const prefLang = String(Prefs.get()?.audio || '').toLowerCase();
+    const targetKey = this.audioKey || (prefLang && prefLang !== 'auto' ? prefLang : '');
+    if (targetKey) {
+      const exact = groups.find((g) => g.key === targetKey || g.lang.toLowerCase() === targetKey);
       if (exact && exact.streams.length) pool = exact.streams;
       else if (groups[0]?.streams?.length) pool = groups[0].streams;
     } else if (groups[0]?.streams?.length) {
@@ -2977,7 +2979,12 @@ const Player = {
 
     /* Watchdog stays active until real playback advances, catching post-metadata / seek hangs */
     const isRemuxStream = /[?&]mp4=1\b/.test(stream.url || '');
-    const startLimitMs = isRemuxStream ? 10000 : ((stream.height || 0) >= 2000 ? 7500 : 5500);
+    const savedOnOpen = !keep && this.ctx ? Progress.get(this.ctx) : null;
+    if (isRemuxStream && savedOnOpen?.time > 15 && !/[?&]ss=/.test(stream.url || '')) {
+      stream = { ...stream, url: `${stream.url}&ss=${Math.floor(savedOnOpen.time)}` };
+      this.current = stream;
+    }
+    const startLimitMs = isRemuxStream ? 12000 : ((stream.height || 0) >= 2000 ? 7500 : 5500);
     this.watchdogTimer = setTimeout(() => {
       if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 6500)) {
         this.fallback();
@@ -2991,7 +2998,11 @@ const Player = {
       this.hideOverlay();
       if (!this.video) return;
       if (!keep) {
-        this.restore();
+        if (isRemuxStream && /[?&]ss=/.test(stream.url || '')) {
+          Promise.resolve(this.video.play()).catch(() => this.showControls());
+        } else {
+          this.restore();
+        }
         return;
       }
       try {
@@ -3121,6 +3132,11 @@ const Player = {
         url: `${stream.url}&mp4=1${curSec > 15 ? `&ss=${curSec}` : ''}`,
         audioWarn: false,
         audioCodec: 'aac',
+      };
+    } else if (!is4k && /[?&]mp4=1\b/.test(stream.url || '') && curSec > 10 && !/[?&]ss=/.test(stream.url || '')) {
+      targetStream = {
+        ...stream,
+        url: `${stream.url}&ss=${curSec}`,
       };
     }
     const isRemux = /[?&]mp4=1\b/.test(targetStream.url || '');
