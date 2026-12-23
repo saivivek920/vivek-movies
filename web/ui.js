@@ -398,15 +398,17 @@ async function viewHome(sig) {
     safe(LISTS.trendingDay(sig)),
   ]);
 
-  let trendingItems = normList(trending);
-  let dayItems = normList(trendingDay);
+  let trendingItems = releasedList(trending);
+  let dayItems = releasedList(trendingDay);
 
   if (trendingItems.length && dayItems.length) {
     LS.set('vm.homeSnap', { ts: Date.now(), trending, trendingDay });
   } else if (!trendingItems.length && snap && snap.trending) {
-    trendingItems = normList(snap.trending);
-    if (!dayItems.length && snap.trendingDay) dayItems = normList(snap.trendingDay);
+    trendingItems = releasedList(snap.trending);
+    if (!dayItems.length && snap.trendingDay) dayItems = releasedList(snap.trendingDay);
   }
+  if (!trendingItems.length) trendingItems = normList(trending);
+  if (!dayItems.length) dayItems = normList(trendingDay);
 
   const continueList = Progress.list().filter((p) => p.d > 0 && p.t > 10 && p.t / p.d < 0.97);
 
@@ -1076,7 +1078,7 @@ async function viewTitle(type, id, sig) {
   const data = await tmdb(
     `/${type}/${id}`,
     {
-      append_to_response: 'credits,videos,images,similar,recommendations,external_ids',
+      append_to_response: 'credits,videos,images,similar,recommendations,external_ids,release_dates',
       include_video_language: VIDEO_LANG_QUERY,
       include_image_language: 'en,null',
     },
@@ -1111,7 +1113,7 @@ async function viewTitle(type, id, sig) {
   const origLangCode = data.original_language || '';
   const spokenCodes = (data.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
   const released = isTitleReleased(data);
-  const relDateRaw = data.release_date || data.first_air_date || '';
+  const relDateRaw = effectiveReleaseDate(data) || data.release_date || data.first_air_date || '';
   const relDateFmt = relDateRaw ? fmtDate(relDateRaw) : '';
   const fmtMoney = (v) => (Number(v) > 0 ? `$${Number(v).toLocaleString('en-US')}` : '');
   const titleCtx = {
@@ -1830,7 +1832,7 @@ async function viewSearch(params, sig) {
     if (genreFilter) items = items.filter((x) => x.genres.includes(Number(genreFilter)));
   }
 
-  const popularTrends = !q ? normList(await safe(LISTS.trendingDay(sig))).slice(0, 12) : [];
+  const popularTrends = !q ? releasedList(await safe(LISTS.trendingDay(sig))).slice(0, 12) : [];
 
   const updateSearchUrl = (nextQ, nextType, nextLang, nextGenre) => {
     const qs = new URLSearchParams();
@@ -1923,19 +1925,28 @@ async function viewList() {
       </div>
       ${
         cont.length
-          ? `<div style="margin-inline:calc(-1 * var(--gutter))">${rowHTML(
-              'Continue Watching',
-              cont.slice(0, 14).map((p) => ({
-                id: p.id,
-                type: p.type,
-                title: p.title || 'Untitled',
-                poster: p.poster,
-                backdrop: p.backdrop,
-                year: p.year,
-                rating: p.rating,
-              })),
-              { wide: true, icon: 'clock' },
-            )}</div>`
+          ? `<div class="section__head" style="padding-inline:0;margin-top:4px"><h2 class="section__title">${icon('clock')}Continue Watching</h2></div>
+             <div class="hist-list">
+               ${cont
+                 .slice(0, 18)
+                 .map((p) => {
+                   const pct = p.d > 0 ? Math.min(99, Math.max(2, Math.round((p.t / p.d) * 100))) : 0;
+                   const pic = p.backdrop || p.poster;
+                   const epMeta = p.type === 'tv' ? `S${p.season || 1}·E${p.episode || 1} · ` : '';
+                   return `<div class="hist-item">
+                     <div class="hist-item__thumb" data-play="${esc(p.type)}/${p.id}" data-s="${p.season || 1}" data-e="${p.episode || 1}">
+                       ${pic ? `<img src="${img(pic, 'w342')}" alt="${esc(p.title || '')}" referrerpolicy="origin" />` : ''}
+                     </div>
+                     <div class="hist-item__meta" data-go="${esc(p.type)}/${p.id}">
+                       <b>${esc(p.title || 'Untitled')}</b>
+                       <span>${epMeta}${fmtClock(p.t)} / ${fmtClock(p.d)}</span>
+                       <div class="hist-item__bar"><i style="width:${pct}%"></i></div>
+                     </div>
+                     <button type="button" class="hist-item__rm" data-rm-hist="${esc(p.type)}:${p.id}:${p.season || 1}:${p.episode || 1}" aria-label="Remove from history" title="Remove">${icon('x')}</button>
+                   </div>`;
+                 })
+                 .join('')}
+             </div>`
           : ''
       }
       <div style="height:18px"></div>
@@ -1950,6 +1961,15 @@ async function viewList() {
         Progress.clear();
         toast('Watch history cleared');
         renderRoute();
+      });
+      root.querySelectorAll('[data-rm-hist]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const [t, id, s, e] = String(btn.dataset.rmHist || '').split(':');
+          Progress.remove({ type: t, id, season: Number(s) || 1, episode: Number(e) || 1 });
+          toast('Removed from history');
+          renderRoute();
+        });
       });
     },
   };
@@ -2398,6 +2418,10 @@ const Player = {
           <div class="pflash__sub" id="pflashSub"></div>
         </div>
 
+        <button type="button" class="skip-intro-pill" id="pskipIntro" hidden aria-label="Skip Intro">
+          ${icon('forward')}<span>Skip Intro +85s</span>
+        </button>
+
         <button type="button" class="player__unlock" id="punlock" hidden aria-label="Unlock player controls">
           ${icon('unlock')} <span>Tap to Unlock</span>
         </button>
@@ -2409,6 +2433,7 @@ const Player = {
               <b>${esc(ctx.title)}</b>
               <span id="psub">${ctx.type === 'tv' ? `Season ${ctx.season || 1} · Episode ${ctx.episode || 1}` : esc(ctx.year || 'VIVEK CINEMA')}</span>
             </div>
+            <button type="button" class="pcbtn pcbtn--label" id="pserver" aria-label="Switch stream server" title="Switch Server"><span>SVR</span></button>
             <button type="button" class="pcbtn" id="plock" aria-label="Lock screen touches" title="Lock Controls">${icon('lock')}</button>
             ${ctx.type === 'tv' || ctx.type === 'live' ? `<button type="button" class="pcbtn" id="pnext" aria-label="${ctx.type === 'live' ? 'Next channel' : 'Next episode'}" title="${ctx.type === 'live' ? 'Next Channel' : 'Next Episode'}">${icon('forward')}</button>` : ''}
             <button type="button" class="pcbtn" id="psettings" aria-label="Playback settings" title="Settings">${icon('settings')}</button>
@@ -2638,9 +2663,9 @@ const Player = {
         this.fail('Not Yet Released', `${ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
         return;
       }
-      const needMeta = !ctx.status || !ctx.releaseDate || !ctx.originalLanguage;
+      const needMeta = !ctx.status || !ctx.releaseDate || !ctx.originalLanguage || (ctx.type === 'movie' && !ctx.raw?.release_dates);
       const metaPromise = needMeta
-        ? safe(tmdb(`/${ctx.type}/${ctx.id}`, {}, this.loadCtrl.signal))
+        ? safe(tmdb(`/${ctx.type}/${ctx.id}`, ctx.type === 'movie' ? { append_to_response: 'release_dates' } : {}, this.loadCtrl.signal))
         : Promise.resolve(null);
       const applyMeta = (meta) => {
         if (!meta || !meta.id) return false;
@@ -2650,8 +2675,9 @@ const Player = {
         ctx.spokenLanguages = (meta.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
         ctx.poster = meta.poster_path || ctx.poster || '';
         ctx.backdrop = meta.backdrop_path || ctx.backdrop || '';
-        ctx.releaseDate = meta.release_date || meta.first_air_date || ctx.releaseDate || '';
+        ctx.releaseDate = effectiveReleaseDate(meta) || meta.release_date || meta.first_air_date || ctx.releaseDate || '';
         ctx.status = meta.status || ctx.status || '';
+        ctx.raw = meta;
         if (this.el) {
           const bEl = $('.pc__title b', this.el);
           if (bEl) bEl.textContent = ctx.title;
@@ -2666,7 +2692,7 @@ const Player = {
       if (seq !== this.loadSeq || !this.el) return;
       const earlyMeta = await Promise.race([metaPromise, Promise.resolve(null)]);
       if (applyMeta(earlyMeta) || !isTitleReleased(ctx, ctx.airDate) || res.unreleased) {
-        const dt = earlyMeta?.release_date || earlyMeta?.first_air_date || ctx.releaseDate || '';
+        const dt = effectiveReleaseDate(earlyMeta) || earlyMeta?.release_date || earlyMeta?.first_air_date || res.release_date || ctx.releaseDate || '';
         const st = earlyMeta?.status || ctx.status || 'in production';
         const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${st}`;
         this.fail('Not Yet Released', `${ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
@@ -2826,18 +2852,18 @@ const Player = {
 
     if (isHls && HlsCtor && HlsCtor.isSupported()) {
       const hls = new HlsCtor({
-        maxBufferLength: 22,
-        maxMaxBufferLength: 48,
+        maxBufferLength: 28,
+        maxMaxBufferLength: 60,
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 30,
+        backBufferLength: 35,
         startFragPrefetch: true,
-        abrEwmaDefaultEstimate: 2500000,
-        abrBandWidthFactor: 0.75,
-        abrBandWidthUpFactor: 0.55,
-        fragLoadingMaxRetry: 4,
-        fragLoadingRetryDelay: 700,
-        manifestLoadingMaxRetry: 3,
+        abrEwmaDefaultEstimate: 3500000,
+        abrBandWidthFactor: 0.78,
+        abrBandWidthUpFactor: 0.58,
+        fragLoadingMaxRetry: 5,
+        fragLoadingRetryDelay: 600,
+        manifestLoadingMaxRetry: 4,
       });
       this.hls = hls;
       hls.loadSource(stream.url);
@@ -3505,6 +3531,17 @@ const Player = {
     $('#punlock', el)?.addEventListener('click', () => this.setLock(false));
     $('#pfit', el)?.addEventListener('click', () => this.cycleFit());
     $('#pnext', el)?.addEventListener('click', () => this.playNext());
+    $('#pserver', el)?.addEventListener('click', () => this.serverSheet());
+    $('#pskipIntro', el)?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.seekBy(85);
+      this.brandFlash('Skipped Intro', '+85s');
+      const skipBtn = $('#pskipIntro', el);
+      if (skipBtn) {
+        skipBtn.dataset.used = '1';
+        skipBtn.hidden = true;
+      }
+    });
     $('#psettings', el).addEventListener('click', () => this.settingsSheet());
 
     /* Desktop Volume & PiP */
@@ -3720,6 +3757,11 @@ const Player = {
         const clockHtml = `<b>${fmtClock(ct)}</b> / ${fmtClock(d)}`;
         if (timeEl) timeEl.innerHTML = clockHtml;
         if (timeMobEl) timeMobEl.innerHTML = clockHtml;
+        const skipBtn = $('#pskipIntro', el);
+        if (skipBtn && !skipBtn.dataset.used) {
+          const showSkip = Boolean(this.ctx?.type !== 'live' && d > 600 && ct >= 2 && ct < 420 && !this.locked);
+          if (skipBtn.hidden === showSkip) skipBtn.hidden = !showSkip;
+        }
       }
       if (bufEl && d && video.buffered.length) {
         const end = video.buffered.end(video.buffered.length - 1);
@@ -3993,6 +4035,7 @@ const Player = {
     this.openSheet(
       'Playback Settings',
       [
+        { label: 'Server / Source', right: `${this.current?.provider || 'Primary'} ›`, keepOpen: true, run: () => this.serverSheet() },
         { label: 'Audio Track', right: `${audioName} ›`, keepOpen: true, run: () => this.audioSheet() },
         { label: 'Subtitles', right: `${subLabel} ›`, keepOpen: true, run: () => this.subSheet() },
         { label: 'Video Quality', right: `${qualLabel} ›`, keepOpen: true, run: () => this.qualitySheet() },
@@ -4026,6 +4069,59 @@ const Player = {
       if (val) val.textContent = `${this.brightness}%`;
       this.applyVideoTransform();
     });
+  },
+
+  async refreshStreamsFromServer() {
+    if (!this.ctx || this.ctx.type === 'live') return;
+    toast('Fetching fresh backup mirrors...');
+    try {
+      const res = await resolveStreams(this.ctx, { force: true, signal: this.loadCtrl?.signal });
+      if (res?.streams?.length) {
+        this.streams = res.streams;
+        const pick = this.pickInitialStream(res.streams);
+        if (pick) {
+          this.switchStream(pick, 'Fresh Server Ready', pick.quality || 'HD');
+          return;
+        }
+      }
+      toast('No additional mirrors available right now');
+    } catch {
+      toast('Could not refresh streams right now');
+    }
+  },
+
+  serverSheet() {
+    if (this.ctx?.type === 'live') {
+      const liveItems = (this.streams || []).map((s, idx) => ({
+        label: s.quality || `Feed ${idx + 1}`,
+        sub: s.provider || 'Live TV',
+        active: Boolean(this.current && this.current.url === s.url),
+        run: () => this.switchStream(s, `Feed ${idx + 1}`, 'Live'),
+      }));
+      this.openSheet('Live Feeds', liveItems.length ? liveItems : [{ label: 'Primary Live Feed', active: true, run: () => {} }]);
+      return;
+    }
+    const items = [];
+    const seen = new Set();
+    (this.streams || []).forEach((s) => {
+      const prov = s.provider || 'VIVEK Stream';
+      const lbl = `${prov} · ${s.quality || 'HD'}${s.label && s.label !== 'Original' ? ` (${s.label.replace(/^Audio\s*-\s*/i, '')})` : ''}`;
+      if (seen.has(s.url)) return;
+      seen.add(s.url);
+      items.push({
+        label: lbl,
+        sub: s.type === 'hls' ? 'Adaptive HLS' : 'Direct Fast Stream',
+        active: Boolean(this.current && this.current.url === s.url),
+        run: () => this.switchStream(s, `Server: ${prov}`, s.quality || ''),
+      });
+    });
+    items.push({
+      label: 'Refresh / Try Cloud R2 Backup',
+      sub: 'Force fresh multi-source lookup',
+      active: false,
+      run: () => this.refreshStreamsFromServer(),
+    });
+    this.openSheet('Stream Servers & Mirrors', items);
   },
 
   qualitySheet() {
@@ -4469,18 +4565,19 @@ function bindClicks(root) {
 
 function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = '', triggerEl = null) {
   const cachedDetail =
+    peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,images,similar,recommendations,external_ids,release_dates', include_video_language: VIDEO_LANG_QUERY, include_image_language: 'en,null' }) ||
     peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations', include_video_language: VIDEO_LANG_QUERY }) ||
     peekTmdb(`/${type}/${id}`, { append_to_response: 'credits,videos,similar,recommendations' }) ||
-    peekTmdb(`/${type}/${id}`, {});
+    peekTmdb(`/${type}/${id}`, type === 'movie' ? { append_to_response: 'release_dates' } : {});
   const listSeed = itemMetaCache.get(`${type}:${id}`) || null;
   if (cachedDetail && !isTitleReleased(cachedDetail)) {
-    const dt = cachedDetail.release_date || cachedDetail.first_air_date || '';
+    const dt = effectiveReleaseDate(cachedDetail) || cachedDetail.release_date || cachedDetail.first_air_date || '';
     toast(dt ? `Releases ${fmtDate(dt)} — Not available to stream yet` : 'Not yet released');
     location.hash = `#/title/${type}/${id}`;
     return;
   }
   if (!cachedDetail && listSeed && !isTitleReleased(listSeed)) {
-    const dt = listSeed.releaseDate || '';
+    const dt = effectiveReleaseDate(listSeed) || listSeed.releaseDate || '';
     toast(dt ? `Releases ${fmtDate(dt)} — Not available to stream yet` : 'Not yet released');
     location.hash = `#/title/${type}/${id}`;
     return;
@@ -4495,6 +4592,7 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     document.querySelector('.detail__title')?.textContent ||
     'Loading...';
 
+  const effDate = effectiveReleaseDate(cachedDetail) || effectiveReleaseDate(listSeed) || cachedDetail?.release_date || cachedDetail?.first_air_date || listSeed?.releaseDate || '';
   const ctx = {
     type,
     id,
@@ -4507,10 +4605,12 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     spokenLanguages: (cachedDetail?.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean),
     poster: cachedDetail?.poster_path || listSeed?.poster || '',
     backdrop: cachedDetail?.backdrop_path || listSeed?.backdrop || '',
-    releaseDate: cachedDetail?.release_date || cachedDetail?.first_air_date || listSeed?.releaseDate || '',
+    releaseDate: effDate,
     status: cachedDetail?.status || listSeed?.status || '',
-    year: (cachedDetail?.release_date || cachedDetail?.first_air_date || listSeed?.releaseDate || '').slice(0, 4),
+    year: effDate.slice(0, 4),
     rating: cachedDetail?.vote_average ? Math.round(cachedDetail.vote_average * 10) / 10 : listSeed?.rating || 0,
+    votes: cachedDetail?.vote_count ?? listSeed?.votes ?? -1,
+    raw: cachedDetail || listSeed?.raw || null,
   };
 
   /* Open Player IMMEDIATELY on tap (0ms perceived latency) */
@@ -4518,7 +4618,7 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
 
   /* Enrich title/backdrop in background without delaying playback */
   if (!cachedDetail) {
-    tmdb(`/${type}/${id}`)
+    tmdb(`/${type}/${id}`, type === 'movie' ? { append_to_response: 'release_dates' } : {})
       .then((d) => {
         if (!d || !Player.el || !Player.ctx || Player.ctx.id !== id) return;
         Player.ctx.title = d.title || d.name || Player.ctx.title;
@@ -4527,9 +4627,18 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
         Player.ctx.spokenLanguages = (d.spoken_languages || []).map((l) => l.iso_639_1).filter(Boolean);
         Player.ctx.poster = d.poster_path || '';
         Player.ctx.backdrop = d.backdrop_path || '';
-        Player.ctx.releaseDate = d.release_date || d.first_air_date || '';
+        Player.ctx.releaseDate = effectiveReleaseDate(d) || d.release_date || d.first_air_date || '';
         Player.ctx.status = d.status || '';
-        Player.ctx.year = (d.release_date || d.first_air_date || '').slice(0, 4);
+        Player.ctx.year = (Player.ctx.releaseDate || '').slice(0, 4);
+        Player.ctx.votes = d.vote_count ?? -1;
+        Player.ctx.raw = d;
+        if (!isTitleReleased(d)) {
+          try { Player.video?.pause(); } catch {}
+          const dt = Player.ctx.releaseDate;
+          const when = dt ? `releases on ${fmtDate(dt)}` : `is currently ${d.status || 'Upcoming'}`;
+          Player.fail('Not Yet Released', `${Player.ctx.title} ${when} and isn't available to stream yet.`, '', { allowRetry: false });
+          return;
+        }
         const titleEl = $('.pc__title b', Player.el);
         const miniTitleEl = $('.pmini__title', Player.el);
         if (titleEl) titleEl.textContent = Player.ctx.title;

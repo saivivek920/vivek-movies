@@ -198,6 +198,7 @@ function sanitizeExtractorPayload(buf) {
     .replace(/https?:\/\/embed\.reelsdownload\.online\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
     .replace(/https?:\/\/vivekcinema-k7q2\.web\.zaka\.live\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
     .replace(/https:\/\/bcdnxw\.hakunaymatata\.com\/[^"'\s\\]+/gi, (match) => signMediaUrl(match))
+    .replace(/https:\/\/[a-z0-9-]+\.r2\.cloudflarestorage\.com\/[^"'\s\\]+/gi, (match) => signMediaUrl(match))
     .replace(/"scraperName"\s*:\s*"[^"]*"/g, '"scraperName":"VIVEK Stream"')
     .replace(/"scraperId"\s*:\s*"[^"]*",?/g, '');
   return Buffer.from(txt, 'utf8');
@@ -277,7 +278,7 @@ const UPSTREAM_UAS = [
 ];
 let uaIdx = 0;
 
-function fetchUpstream(url, timeoutMs = 15000, accept = 'application/json, text/plain, */*') {
+function fetchUpstream(url, timeoutMs = 15000, accept = 'application/json, text/plain, */*', extraHeaders = {}, redirLeft = 2) {
   const ua = UPSTREAM_UAS[uaIdx % UPSTREAM_UAS.length];
   uaIdx += 1;
   return new Promise((resolve, reject) => {
@@ -294,14 +295,26 @@ function fetchUpstream(url, timeoutMs = 15000, accept = 'application/json, text/
           'Accept-Language': 'en-US,en;q=0.9',
           'Accept-Encoding': 'identity',
           'User-Agent': ua,
+          ...extraHeaders,
         },
       },
       (res) => {
+        const st = res.statusCode || 502;
+        if (redirLeft > 0 && st >= 300 && st < 400 && res.headers.location) {
+          res.resume();
+          try {
+            const nextUrl = new URL(res.headers.location, url).toString();
+            fetchUpstream(nextUrl, timeoutMs, accept, extraHeaders, redirLeft - 1).then(resolve, reject);
+            return;
+          } catch {
+            /* fall through */
+          }
+        }
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
           resolve({
-            status: res.statusCode || 502,
+            status: st,
             ct: res.headers['content-type'] || 'application/json; charset=utf-8',
             body: Buffer.concat(chunks),
           });
@@ -474,11 +487,21 @@ function mbRequest(urlStr, { method = 'GET', headers = {}, body = null, timeoutM
 let mbCookieCache = { val: '', exp: 0 };
 async function getMbCookie() {
   if (mbCookieCache.val && Date.now() < mbCookieCache.exp) return mbCookieCache.val;
+  const extractCk = (res) => {
+    const raw = res?.headers?.['set-cookie'];
+    const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    return arr.map((x) => String(x).split(';')[0]).filter(Boolean).join('; ');
+  };
   try {
     const r = await mbRequest('https://h5.aoneroom.com/wefeed-h5-bff/web/home', { timeoutMs: 4500 });
-    const raw = r.headers['set-cookie'];
-    const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
-    const ck = arr.map((x) => String(x).split(';')[0]).filter(Boolean).join('; ');
+    let ck = extractCk(r);
+    if (!ck) {
+      const r2 = await mbRequest('https://h5.aoneroom.com/wefeed-h5-bff/app/get-latest-app-pkgs?appName=moviebox', {
+        headers: { Origin: 'https://h5.aoneroom.com', Referer: 'https://h5.aoneroom.com/' },
+        timeoutMs: 4500,
+      }).catch(() => null);
+      ck = extractCk(r2);
+    }
     if (ck) {
       mbCookieCache = { val: ck, exp: Date.now() + 3 * 3600 * 1000 };
       return ck;
@@ -487,6 +510,68 @@ async function getMbCookie() {
     /* optional cookie */
   }
   return '';
+}
+
+function buildTitleMatcher(searchTitle, altTitle = '') {
+  const NUM_WORDS = { zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10', ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
+  const STOP_WORDS = new Set(['the', 'a', 'an', 'of', 'part', 'and', 'in', 'on', 'at', 'to', 'for', 'with', 'vol', 'volume', 'chapter', 'movie', 'film']);
+  const cleanStr = (s) => {
+    const collapsed = String(s || '')
+      .toLowerCase()
+      .replace(/['’]/g, '')
+      .replace(/&#0*38;|&amp;/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .replace(/\b([a-z])(?:\s+(?=[a-z]\b))+/g, (m) => m.replace(/\s+/g, ''));
+    return collapsed
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => NUM_WORDS[w] || w)
+      .join(' ');
+  };
+  const extractSignature = (norm) => {
+    const words = norm.split(' ').filter(Boolean);
+    const digits = words.filter((w) => /^\d+$/.test(w));
+    const core = words.filter((w) => !/^\d+$/.test(w) && !STOP_WORDS.has(w) && w.length >= 2);
+    return { norm, words, digits, core: core.length ? core : words.filter((w) => !/^\d+$/.test(w)) };
+  };
+  const checkVariantMatch = (candSig, tgtSig) => {
+    if (!tgtSig.words.length || !candSig.words.length) return -1;
+    for (const d of tgtSig.digits) {
+      if (!candSig.digits.includes(d)) return -1;
+    }
+    if (!tgtSig.digits.length && candSig.digits.some((d) => Number(d) >= 2 && Number(d) <= 9)) {
+      return -1;
+    }
+    const coreNeed = tgtSig.core;
+    if (!coreNeed.length) return candSig.norm === tgtSig.norm ? 140 : -1;
+    let cursor = -1;
+    let matched = 0;
+    let exactOrder = true;
+    for (const w of coreNeed) {
+      const idx = candSig.words.indexOf(w, cursor + 1);
+      if (idx !== -1) {
+        cursor = idx;
+        matched += 1;
+      } else if (candSig.words.includes(w)) {
+        exactOrder = false;
+      }
+    }
+    if (!exactOrder) return -1;
+    const minNeeded = coreNeed.length <= 3 ? coreNeed.length : Math.ceil(coreNeed.length * 0.75);
+    if (matched < minNeeded) return -1;
+    if (coreNeed.length >= 2 && matched < coreNeed.length && !candSig.words.includes(coreNeed[0])) return -1;
+    if (candSig.norm === tgtSig.norm) return 150;
+    if (candSig.words.join('') === tgtSig.words.join('')) return 145;
+    if (matched === coreNeed.length) return 115;
+    return 85;
+  };
+  const targetSigs = [extractSignature(cleanStr(searchTitle))];
+  if (altTitle) {
+    const altSig = extractSignature(cleanStr(altTitle));
+    if (altSig.words.length) targetSigs.push(altSig);
+  }
+  return { cleanStr, extractSignature, checkVariantMatch, targetSigs };
 }
 
 async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', year = '', season = '', episode = '' }) {
@@ -501,7 +586,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   if (/^\d+$/.test(String(tmdbId || ''))) {
     try {
       const meta = await apiCache.getOrLoad(`rel:${kind}:${tmdbId}`, 30 * 60 * 1000, async () => {
-        const r = await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US`, 7000);
+        const r = await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US${kind === 'movie' ? '&append_to_response=release_dates' : ''}`, 7000);
         return r && r.status === 200 ? JSON.parse(r.body.toString('utf8')) : null;
       });
       if (meta) {
@@ -528,73 +613,14 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   }
   if (!searchTitle) return null;
 
-  const NUM_WORDS = { zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10', ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
-  const STOP_WORDS = new Set(['the', 'a', 'an', 'of', 'part', 'and', 'in', 'on', 'at', 'to', 'for', 'with', 'vol', 'volume', 'chapter', 'movie', 'film']);
-  const cleanStr = (s) => {
-    const collapsed = String(s || '')
-      .toLowerCase()
-      .replace(/['’]/g, '')
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim()
-      .replace(/\b([a-z])(?:\s+(?=[a-z]\b))+/g, (m) => m.replace(/\s+/g, ''));
-    return collapsed
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((w) => NUM_WORDS[w] || w)
-      .join(' ');
-  };
-  const extractSignature = (norm) => {
-    const words = norm.split(' ').filter(Boolean);
-    const digits = words.filter((w) => /^\d+$/.test(w));
-    const core = words.filter((w) => !/^\d+$/.test(w) && !STOP_WORDS.has(w) && w.length >= 2);
-    return { norm, words, digits, core: core.length ? core : words.filter((w) => !/^\d+$/.test(w)) };
-  };
-  const checkVariantMatch = (candSig, tgtSig) => {
-    if (!tgtSig.words.length || !candSig.words.length) return -1;
-    // All sequel numbers in target must appear in candidate, and avoid matching sequel N when target is original (or vice versa)
-    for (const d of tgtSig.digits) {
-      if (!candSig.digits.includes(d)) return -1;
-    }
-    if (!tgtSig.digits.length && candSig.digits.some((d) => Number(d) >= 2 && Number(d) <= 9)) {
-      return -1;
-    }
-    // Check ordered relative positions of core non-digit words (blocks reversed knockoffs like "Doomsday Avengers")
-    const coreNeed = tgtSig.core;
-    if (!coreNeed.length) return candSig.norm === tgtSig.norm ? 140 : -1;
-    let cursor = -1;
-    let matched = 0;
-    let exactOrder = true;
-    for (const w of coreNeed) {
-      const idx = candSig.words.indexOf(w, cursor + 1);
-      if (idx !== -1) {
-        cursor = idx;
-        matched += 1;
-      } else if (candSig.words.includes(w)) {
-        exactOrder = false;
-      }
-    }
-    if (!exactOrder) return -1;
-    const minNeeded = coreNeed.length <= 3 ? coreNeed.length : Math.ceil(coreNeed.length * 0.75);
-    if (matched < minNeeded) return -1;
-    if (coreNeed.length >= 2 && matched < coreNeed.length && !candSig.words.includes(coreNeed[0])) return -1;
-    if (candSig.norm === tgtSig.norm) return 150;
-    if (candSig.words.join('') === tgtSig.words.join('')) return 145;
-    if (matched === coreNeed.length) return 115;
-    return 85;
-  };
-
-  const targetSigs = [extractSignature(cleanStr(searchTitle))];
-  if (altTitle) {
-    const altSig = extractSignature(cleanStr(altTitle));
-    if (altSig.words.length) targetSigs.push(altSig);
-  }
-  const baseHeaders = { Origin: H5, Referer: `${H5}/` };
+  const { cleanStr, extractSignature, checkVariantMatch, targetSigs } = buildTitleMatcher(searchTitle, altTitle);
+  const baseHeaders = { Origin: H5, Referer: `${H5}/`, 'x-client-info': '{"timezone":"Asia/Calcutta"}' };
 
   const searchItems = async (kw, stype) => {
     const r = await mbRequest(`${H5_API}/wefeed-h5api-bff/subject/search`, {
       method: 'POST',
       headers: baseHeaders,
-      body: { keyword: kw, page: 1, perPage: 10, subjectType: stype },
+      body: { keyword: kw, page: 1, perPage: 24, subjectType: stype },
       timeoutMs: 6500,
     });
     if (r.status !== 200) return [];
@@ -617,8 +643,9 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const seenHits = new Set();
   let items = [];
   for (const it of [...mainHits, ...comboHits]) {
-    if (!seenHits.has(it.subjectId)) {
-      seenHits.add(it.subjectId);
+    const key = `${it.subjectId}:${it.title || ''}`;
+    if (!seenHits.has(key)) {
+      seenHits.add(key);
       items.push(it);
     }
   }
@@ -627,11 +654,15 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   }
   if (!items.length) return null;
 
+  const reqSeason = Math.max(1, Number(season) || 1);
   const scored = items
     .map((it) => {
       const rawTitle = String(it.title || '');
       if (/\b(trailer|teaser|reaction|review|explained|recap)\b/i.test(rawTitle)) return { it, sc: -999 };
-      const candBase = cleanStr(rawTitle.replace(/\[[^\]]*\]|\(\d{4}\)/g, ''));
+      const cleanedTitle = rawTitle
+        .replace(/\[[^\]]*\]|\(\d{4}\)/g, '')
+        .replace(/\bs\d{1,2}(?:\s*-\s*s\d{1,2})?\b/gi, '');
+      const candBase = cleanStr(cleanedTitle);
       const candFull = cleanStr(rawTitle);
       const candSigs = [extractSignature(candBase), extractSignature(candFull)];
       let bestMatch = -1;
@@ -644,8 +675,9 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       if (bestMatch < 0) return { it, sc: -999 };
 
       const itemYear = Number(String(it.releaseDate || '').slice(0, 4)) || 0;
-      if (targetYear >= 1900 && itemYear >= 1900 && Math.abs(targetYear - itemYear) >= 2) {
-        return { it, sc: -999 };
+      if (targetYear >= 1900 && itemYear >= 1900) {
+        if (kind === 'movie' && Math.abs(targetYear - itemYear) >= 2) return { it, sc: -999 };
+        if (kind === 'tv' && itemYear < targetYear - 2) return { it, sc: -999 };
       }
       const durSec = Number(it.duration) || 0;
       if (kind === 'movie' && targetRuntimeMin >= 60) {
@@ -659,12 +691,14 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
 
       let sc = bestMatch;
       if (/\[.*?(reloaded|cam|hindi|dub|tam|tel).*?\]/i.test(rawTitle)) sc -= 35;
+      if (kind === 'tv' && new RegExp(`\\bS0?${reqSeason}\\b`, 'i').test(rawTitle)) sc += 30;
       if (it.hasResource) sc += 45;
       if (Array.isArray(it.dubs)) sc += Math.min(28, it.dubs.length * 4);
       if ((kind === 'tv' && it.subjectType === 2) || (kind === 'movie' && it.subjectType === 1)) sc += 30;
       if (targetYear && itemYear) {
         if (targetYear === itemYear) sc += 60;
         else if (Math.abs(targetYear - itemYear) === 1) sc += 30;
+        else if (kind === 'tv' && itemYear > targetYear) sc += 20;
       }
       return { it, sc };
     })
@@ -713,7 +747,7 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
     if (/esla|ptbr/.test(n)) return 5;
     return 25;
   };
-  const keepDubs = dubs
+  const allDubs = dubs
     .filter((d) => {
       if (!d || !d.subjectId) return false;
       const n = String(d.lanName || '');
@@ -722,17 +756,18 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       return /\bdub\b/i.test(n) || /hindi|telugu|tamil|malayalam|kannada|english|bengali|marathi|japanese|korean/i.test(n);
     })
     .sort((a, b) => dubRank(b.lanName) - dubRank(a.lanName));
-  const selectedDubs = (keepDubs.length ? keepDubs : dubs).slice(0, 5);
+  const majorDubs = allDubs.filter((d) => dubRank(d.lanName) >= 50);
+  const selectedDubs = (majorDubs.length ? majorDubs : allDubs.length ? allDubs : dubs).slice(0, 5);
 
-  const se = kind === 'tv' ? Math.max(1, Number(season) || 1) : 0;
+  const se = kind === 'tv' ? reqSeason : 0;
   const ep = kind === 'tv' ? Math.max(1, Number(episode) || 1) : 0;
 
   const dubResults = await Promise.allSettled(
     selectedDubs.map(async (d) => {
       const sid = d.subjectId;
       const dp = d.detailPath || hit.detailPath;
-      const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}`;
-      const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
+      const qPath = `/wefeed-h5-bff/web/subject/play?subjectId=${encodeURIComponent(sid)}&se=${se}&ep=${ep}&detail_path=${encodeURIComponent(dp)}`;
+      const hdr = { Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) };
       let r = await mbRequest(`${H5}${qPath}`, { headers: hdr, timeoutMs: 7000 });
       if (r.status !== 200) {
         r = await mbRequest(`https://movieboxhd.net${qPath}`, { headers: { Origin: 'https://movieboxhd.net', Referer: `https://movieboxhd.net/spa/videoPlayPage/movies/${dp}?id=${sid}` }, timeoutMs: 7000 }).catch(() => r);
@@ -807,6 +842,236 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   return { status: 200, ct: 'application/x-ndjson; charset=utf-8', body: Buffer.from(lines.join('\n') + '\n', 'utf8') };
 }
 
+let dynamicHostsCache = {
+  m4u: 'https://movies4u.fast',
+  md: 'https://new7.moviesdrive.cyou',
+  exp: 0,
+};
+async function getDynamicProviderHosts() {
+  if (Date.now() < dynamicHostsCache.exp) return dynamicHostsCache;
+  try {
+    const r = await fetchUpstream('https://cdn.jsdelivr.net/gh/Zenda-Cross/vega-providers@main/urls.json', 4500);
+    if (r && r.status === 200) {
+      const reg = JSON.parse(r.body.toString('utf8'));
+      const clean = (u) => String(u || '').replace(/\/+$/, '');
+      const m4u = clean(reg?.movies4u?.url);
+      const md = clean(reg?.drive?.url);
+      dynamicHostsCache = {
+        m4u: m4u && /^https:\/\//.test(m4u) ? m4u : 'https://movies4u.fast',
+        md: md && /^https:\/\//.test(md) ? md : 'https://new7.moviesdrive.cyou',
+        exp: Date.now() + 6 * 3600 * 1000,
+      };
+    }
+  } catch {
+    dynamicHostsCache.exp = Date.now() + 15 * 60 * 1000;
+  }
+  return dynamicHostsCache;
+}
+
+function parsePostLangLabel(text) {
+  const langs = [];
+  for (const name of ['Hindi', 'English', 'Telugu', 'Tamil', 'Malayalam', 'Kannada', 'Korean', 'Japanese']) {
+    if (new RegExp(`\\b${name}\\b`, 'i').test(text)) langs.push(name);
+  }
+  if (langs.length >= 2) return `Audio - ${langs.slice(0, 3).join(' / ')}`;
+  if (langs.length === 1) return `Audio - ${langs[0]}`;
+  return 'Original';
+}
+
+async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/') {
+  const resUrls = [];
+  try {
+    const r1 = await fetchUpstream(vUrl, 6000, 'text/html,*/*', { Referer: referer });
+    if (r1.status !== 200) return resUrls;
+    const h1 = r1.body.toString('utf8');
+    let nextUrl = '';
+    const b64m = h1.match(/atob\(atob\(['"]([A-Za-z0-9+/=]+)['"]\)\)/);
+    if (b64m) {
+      nextUrl = Buffer.from(Buffer.from(b64m[1], 'base64').toString('utf8'), 'base64').toString('utf8');
+    } else {
+      const vm = h1.match(/var\s+url\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
+      if (vm) nextUrl = vm[1];
+    }
+    if (!nextUrl || !isSafePublicHttpsUrl(nextUrl)) return resUrls;
+    const r2 = await fetchUpstream(nextUrl, 6500, 'text/html,*/*', { Referer: vUrl });
+    if (r2.status !== 200) return resUrls;
+    const h2 = r2.body.toString('utf8');
+    for (const m of h2.matchAll(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]{0,160}?)<\/a>/gi)) {
+      const rawH = m[1].replace(/&amp;/g, '&');
+      const labelTxt = m[2].replace(/<[^>]+>/g, ' ').trim();
+      if (/\.zip(\?|$)/i.test(rawH) || /telegram|t\.me|snvhost/i.test(rawH)) continue;
+      if (/r2\.cloudflarestorage\.com/i.test(rawH)) {
+        resUrls.push({ url: rawH, labelTxt, score: 100 });
+      }
+    }
+  } catch {
+    /* ignore single mirror failure */
+  }
+  return resUrls;
+}
+
+/* Open Multi-Audio Cloud R2 Backup Extractor (Movies4u / MDrive -> VCloud -> Cloudflare R2 206) */
+async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year = '', season = '', episode = '' }) {
+  const kind = type === 'tv' ? 'tv' : 'movie';
+  let searchTitle = String(title || '').trim();
+  let altTitle = '';
+  let targetYear = Number(String(year || '').slice(0, 4)) || 0;
+
+  if (/^\d+$/.test(String(tmdbId || ''))) {
+    try {
+      const meta = await apiCache.getOrLoad(`rel:${kind}:${tmdbId}`, 30 * 60 * 1000, async () => {
+        const r = await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US${kind === 'movie' ? '&append_to_response=release_dates' : ''}`, 7000);
+        return r && r.status === 200 ? JSON.parse(r.body.toString('utf8')) : null;
+      });
+      if (meta) {
+        if (!searchTitle) searchTitle = String(meta.title || meta.name || meta.original_title || '').trim();
+        const origT = String(meta.original_title || meta.original_name || '').trim();
+        if (origT && origT.toLowerCase() !== searchTitle.toLowerCase() && /[a-z0-9]{2,}/i.test(origT)) altTitle = origT;
+        if (!targetYear) targetYear = Number(String(meta.release_date || meta.first_air_date || '').slice(0, 4)) || 0;
+      }
+    } catch {
+      /* optional metadata */
+    }
+  }
+  if (!searchTitle) return null;
+
+  const hosts = await getDynamicProviderHosts();
+  const { extractSignature, checkVariantMatch, targetSigs, cleanStr } = buildTitleMatcher(searchTitle, altTitle);
+  const reqSeason = Math.max(1, Number(season) || 1);
+  const reqEp = Math.max(1, Number(episode) || 1);
+
+  const searchPost = async (baseHost, kw) => {
+    const u = `${baseHost}/wp-json/wp/v2/search?search=${encodeURIComponent(kw)}&per_page=8`;
+    const r = await fetchUpstream(u, 5500);
+    if (r.status !== 200) return [];
+    const arr = JSON.parse(r.body.toString('utf8'));
+    return Array.isArray(arr) ? arr.filter((x) => x && x.url && x.title) : [];
+  };
+
+  const kw = kind === 'tv' ? `${searchTitle} Season ${reqSeason}` : searchTitle;
+  let posts = await searchPost(hosts.m4u, kw).catch(() => []);
+  if (!posts.length && kind === 'tv') posts = await searchPost(hosts.m4u, searchTitle).catch(() => []);
+  if (!posts.length && hosts.m4u !== 'https://movies4u.fast') {
+    posts = await searchPost('https://movies4u.fast', kw).catch(() => []);
+  }
+  if (!posts.length) return null;
+
+  const scored = posts
+    .map((p) => {
+      const rawT = String(p.title || '').replace(/&#0*38;|&amp;/g, '&').replace(/&#\d+;/g, ' ');
+      if (/\b(special\s*look|trailer|teaser|recap|before\s*seeing)\b/i.test(rawT)) return { p, rawT, sc: -999 };
+      if (/\bencore\b/i.test(rawT) && !/\bencore\b/i.test(searchTitle)) return { p, rawT, sc: -999 };
+      const stripped = rawT
+        .replace(/\[[^\]]*\]/g, ' ')
+        .replace(/\((?:19|20)\d{2}(?:\s*[-–]\s*(?:19|20)\d{2})?\)/g, ' ');
+      const head = stripped.split(/\b(?:dual\s*audio|multi[\s-]*audio|v\d+|hq-?hdtc|pre-?hd|hdtc|cam|hdts|480p|720p|1080p|2160p|4k|web-dl|bluray|hdrip|season\s*\d+|hindi|english|tamil|telugu|malayalam|kannada)\b/i)[0] || stripped;
+      const candBase = cleanStr(head);
+      const candSig = extractSignature(candBase);
+      let mSc = -1;
+      for (const ts of targetSigs) {
+        const m = checkVariantMatch(candSig, ts);
+        if (m > mSc) mSc = m;
+      }
+      if (mSc < 0) return { p, rawT, sc: -999 };
+
+      let sc = mSc;
+      const years = [...rawT.matchAll(/\b((?:19|20)\d{2})\b/g)].map((m) => Number(m[1]));
+      if (targetYear >= 1900 && years.length) {
+        if (kind === 'movie' && !years.some((y) => Math.abs(y - targetYear) <= 1)) return { p, rawT, sc: -999 };
+        if (kind === 'movie' && years.includes(targetYear)) sc += 50;
+      }
+      if (kind === 'tv') {
+        if (new RegExp(`\\bseason\\s*0?${reqSeason}\\b`, 'i').test(rawT)) sc += 45;
+        else if (/\bseason\s*\d+\b/i.test(rawT)) sc -= 80;
+      }
+      if (/\b(pre-?hd|hdtc|cam|hdts)\b/i.test(rawT)) sc -= 60;
+      if (/\b(web-dl|bluray)\b/i.test(rawT)) sc += 25;
+      if (/\bx264\b/i.test(rawT)) sc += 15;
+      return { p, rawT, sc };
+    })
+    .filter((x) => x.sc >= 55)
+    .sort((a, b) => b.sc - a.sc);
+
+  const topPost = scored[0];
+  if (!topPost) return null;
+
+  const postRes = await fetchUpstream(topPost.p.url, 6000, 'text/html,*/*');
+  if (postRes.status !== 200) return null;
+  const postHtml = postRes.body.toString('utf8');
+  const postBaseLang = parsePostLangLabel(topPost.rawT);
+
+  const mdEntries = [];
+  const seenMd = new Set();
+  for (const m of postHtml.matchAll(/href="(https?:\/\/mdrive\.[^"]+\/mdisk\/\d+[^"]*)"/gi)) {
+    const u = m[1];
+    if (seenMd.has(u)) continue;
+    seenMd.add(u);
+    const ctxSlice = postHtml.slice(Math.max(0, m.index - 220), m.index + 80).replace(/<[^>]+>/g, ' ');
+    const qMatch = ctxSlice.match(/\b(2160p|1080p|720p|480p)\b/i);
+    const q = qMatch ? qMatch[1].toLowerCase() : '720p';
+    const isHevc = /\b(x265|hevc|10bit|2160p|4k)\b/i.test(ctxSlice);
+    mdEntries.push({ url: u, q, qNum: parseInt(q, 10) || 720, isHevc });
+  }
+  if (!mdEntries.length) return null;
+
+  mdEntries.sort((a, b) => {
+    if (a.isHevc !== b.isHevc) return a.isHevc ? 1 : -1;
+    const prefOrder = { '720p': 4, '480p': 3, '1080p': 2, '2160p': 1 };
+    return (prefOrder[b.q] || 0) - (prefOrder[a.q] || 0);
+  });
+
+  const mdPicked = mdEntries.slice(0, 3);
+  const extracted = [];
+  await Promise.allSettled(
+    mdPicked.map(async (entry) => {
+      const mr = await fetchUpstream(entry.url, 5500, 'text/html,*/*');
+      if (mr.status !== 200) return;
+      const mh = mr.body.toString('utf8');
+      let vcloudUrls = [];
+      if (kind === 'tv') {
+        const epRegex = new RegExp(`(?:-:Episodes?:|Episode|Ep)\\s*0?${reqEp}(?:\\b|:-)`, 'i');
+        const epMatch = epRegex.exec(mh);
+        if (epMatch) {
+          const epSlice = mh.slice(epMatch.index, epMatch.index + 1600);
+          vcloudUrls = [...epSlice.matchAll(/href="(https?:\/\/vcloud\.[^"]+)"/gi)].map((x) => x[1]);
+        }
+      } else {
+        vcloudUrls = [...mh.matchAll(/href="(https?:\/\/vcloud\.[^"]+)"/gi)].map((x) => x[1]);
+      }
+      if (!vcloudUrls.length) return;
+      const r2Hits = await resolveVcloudDirectUrl(vcloudUrls[0], entry.url);
+      for (const hit of r2Hits) {
+        const lowerName = `${entry.url} ${hit.url}`.toLowerCase();
+        const isHevc = entry.isHevc || /\b(x265|hevc|10bit|ddp)\b/i.test(hit.url);
+        const hMatch = hit.url.match(/\b(2160p|1080p|720p|480p)\b/i);
+        const qual = hMatch ? hMatch[1].toLowerCase() : entry.q;
+        const langLbl = parsePostLangLabel(decodeURIComponent(hit.url)) !== 'Original'
+          ? parsePostLangLabel(decodeURIComponent(hit.url))
+          : postBaseLang;
+        extracted.push({
+          id: `vc-r2-${sidKey(topPost.p.id, `${qual}-${isHevc ? 1 : 0}`)}`,
+          scraperName: 'VIVEK Cloud R2',
+          label: langLbl,
+          quality: qual,
+          type: 'mp4',
+          isHevc,
+          url: hit.url,
+          height: parseInt(qual, 10) || 720,
+        });
+      }
+    }),
+  );
+
+  if (!extracted.length) return null;
+  extracted.sort((a, b) => {
+    if (a.isHevc !== b.isHevc) return a.isHevc ? 1 : -1;
+    return b.height - a.height;
+  });
+  const lines = extracted.map(({ isHevc, height, ...s }) => JSON.stringify({ source: s }));
+  lines.push(JSON.stringify({ done: true, found: true }));
+  return { status: 200, ct: 'application/x-ndjson; charset=utf-8', body: Buffer.from(lines.join('\n') + '\n', 'utf8') };
+}
+
 function sidKey(sid, h) {
   return crypto.createHash('md5').update(`${sid}:${h}`).digest('hex').slice(0, 8);
 }
@@ -835,19 +1100,22 @@ const server = http.createServer(async (req, res) => {
     const hasUrls = (r) => Boolean(r && r.status === 200 && r.body && r.body.includes('"url"'));
     const isUnrel = (r) => Boolean(r && r.status === 200 && r.body && r.body.includes('"unreleased":true'));
     const result = await apiCache.getOrLoad(edgeKey, 45 * 60 * 1000, async () => {
-      const p1 = resolveDirectMovieBox({
+      const eCtx = {
         type: sp.get('type') || 'movie',
         tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
         title: sp.get('title') || '',
         year: sp.get('year') || '',
         season: sp.get('season') || '',
         episode: sp.get('episode') || '',
-      }).catch(() => null);
+      };
+      const p1 = resolveDirectMovieBox(eCtx).catch(() => null);
       const p2 = fetchWithRetry(`${UP}/api/cinemaos-extract?${sp.toString()}`, 6500).catch(() => null);
+      const p3 = resolveM4uVcloud(eCtx).catch(() => null);
       const first = await new Promise((resolve) => {
         let done = 0;
         let settled = false;
         let fallbackDirect = null;
+        let r2Backup = null;
         let graceTimer = null;
         const finish = (r) => {
           settled = true;
@@ -863,7 +1131,7 @@ const server = http.createServer(async (req, res) => {
           done += 1;
           if (!settled) {
             if (fallbackDirect) finish(fallbackDirect);
-            else if (done >= 2) finish(null);
+            else if (done >= 3) finish(r2Backup || null);
           }
         });
         p1.then((r) => {
@@ -875,13 +1143,18 @@ const server = http.createServer(async (req, res) => {
             fallbackDirect = r;
             done += 1;
             if (!settled) {
-              if (done >= 2) finish(r);
+              if (done >= 3) finish(r);
               else graceTimer = setTimeout(() => finish(fallbackDirect), 350);
             }
             return;
           }
           done += 1;
-          if (!settled && done >= 2) finish(fallbackDirect || null);
+          if (!settled && done >= 3) finish(fallbackDirect || r2Backup || null);
+        });
+        p3.then((r) => {
+          if (hasUrls(r)) r2Backup = r;
+          done += 1;
+          if (!settled && done >= 3) finish(fallbackDirect || r2Backup || null);
         });
       });
       return first || { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
@@ -927,7 +1200,8 @@ const server = http.createServer(async (req, res) => {
     let targetHost = '';
     try { targetHost = new URL(target).hostname; } catch {}
     const rawDl = String(url.searchParams.get('dl') || '').replace(/[^a-zA-Z0-9._\- ]+/g, '').trim().slice(0, 96);
-    const dlName = rawDl ? (/\.mp4$/i.test(rawDl) ? rawDl : `${rawDl}.mp4`) : '';
+    const dlExt = /\.mkv(\?|$)/i.test(target) ? '.mkv' : '.mp4';
+    const dlName = rawDl ? (/\.(mp4|mkv|webm)$/i.test(rawDl) ? rawDl : `${rawDl}${dlExt}`) : '';
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
     const refPool = ['https://movieboxhd.net/', 'https://123movienow.cc/'];
     const retryableBlock = new Set([403, 426, 429, 451]);
@@ -979,8 +1253,12 @@ const server = http.createServer(async (req, res) => {
             pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1);
             return;
           }
+          let outCt = upRes.headers['content-type'] || 'video/mp4';
+          if (/octet-stream/i.test(outCt)) {
+            outCt = /\.mkv(\?|$)/i.test(uStr) ? 'video/x-matroska' : 'video/mp4';
+          }
           const outHdrs = {
-            'content-type': upRes.headers['content-type'] || 'video/mp4',
+            'content-type': outCt,
             'accept-ranges': upRes.headers['accept-ranges'] || 'bytes',
             'access-control-allow-origin': '*',
             'cache-control': 'private, max-age=1800',
@@ -1271,7 +1549,7 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
   try {
     const cacheKey = `rel:${kind}:${tmdbId}`;
     const meta = await apiCache.getOrLoad(cacheKey, 30 * 60 * 1000, async () => {
-      const r = await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US`, 9000);
+      const r = await fetchWithRetry(`https://api.themoviedb.org/3/${kind}/${tmdbId}?api_key=${TMDB_KEY}&language=en-US${kind === 'movie' ? '&append_to_response=release_dates' : ''}`, 9000);
       if (!r || r.status !== 200) return null;
       return JSON.parse(r.body.toString('utf8'));
     });
@@ -1287,6 +1565,37 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
     }
     if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr > todayIso) {
       return { released: false, status: st, date: dateStr };
+    }
+    if (kind === 'movie') {
+      const relList = meta.release_dates?.results || [];
+      const votes = Number(meta.vote_count ?? -1);
+      const rating = Number(meta.vote_average ?? 0);
+      if (Array.isArray(relList) && relList.length) {
+        const dates = [];
+        let inDate = '';
+        for (const c of relList) {
+          for (const rd of c?.release_dates || []) {
+            const iso = String(rd?.release_date || '').slice(0, 10);
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) continue;
+            const t = Number(rd?.type) || 0;
+            if (t === 0 || t >= 2) {
+              dates.push(iso);
+              if (c.iso_3166_1 === 'IN' && (!inDate || iso < inDate)) inDate = iso;
+            }
+          }
+        }
+        dates.sort();
+        if (dates.length && dates.every((d) => d > todayIso)) {
+          return { released: false, status: 'Upcoming', date: dates[0] };
+        }
+        const origLang = String(meta.original_language || '').toLowerCase();
+        if (/^(hi|te|ta|ml|kn|pa|bn|mr)$/.test(origLang) && inDate && inDate > todayIso && votes === 0 && rating === 0) {
+          return { released: false, status: 'Upcoming', date: inDate };
+        }
+      }
+      if (dateStr === todayIso && votes === 0 && rating === 0) {
+        return { released: false, status: 'Upcoming', date: dateStr };
+      }
     }
     if (kind === 'movie' && !dateStr && (!st || !/^released$/i.test(st))) {
       return { released: false, status: st || 'Upcoming', date: '' };
@@ -1319,6 +1628,7 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
       const isSub = rule.prefix === '/api/subs/vtt';
       if (!requireApiGuard(req, res, isSub ? 'subs' : 'stream', isSub ? 180 : 90)) return;
       const rest = url.pathname.startsWith(rule.prefix) ? url.pathname.slice(rule.prefix.length) : '';
+      const isFresh = url.searchParams.get('fresh') === '1';
       const sp = new URLSearchParams(url.searchParams);
       sp.delete('fresh');
       const q = sp.toString();
@@ -1344,6 +1654,7 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
       const cacheKey = isExtractor
         ? `px:${rule.prefix}:${sp.get('type') || ''}:${sp.get('tmdb_id') || sp.get('id') || ''}:${sp.get('season') || ''}:${sp.get('episode') || ''}`
         : `px:${upstreamUrl}`;
+      if (isFresh) apiCache.store.delete(cacheKey);
       try {
         if (isSub && isSafePublicHttpsUrl(sp.get('url'))) {
           const rawSubUrl = sp.get('url');
@@ -1382,6 +1693,14 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
 
         const hasPlayableUrl = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"url"'));
         const isUnreleasedResp = (resp) => Boolean(resp && resp.status === 200 && resp.body && resp.body.includes('"unreleased":true'));
+        const extractCtx = {
+          type: sp.get('type') || 'movie',
+          tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
+          title: sp.get('title') || '',
+          year: sp.get('year') || '',
+          season: sp.get('season') || '',
+          episode: sp.get('episode') || '',
+        };
         const resolveWithHedge = async () => {
           if (rule.prefix === '/api2/') {
             const normEdge = (er) => {
@@ -1406,48 +1725,70 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
             if (EDGE_URL && edgeHealthy) {
               const fastEdge = await Promise.race([
                 edgeP,
-                new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 1900)),
+                new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 1800)),
               ]);
               if (fastEdge !== 'HEDGE' && fastEdge && (hasPlayableUrl(fastEdge) || isUnreleasedResp(fastEdge))) {
                 return fastEdge;
               }
             }
 
-            const directP = resolveDirectMovieBox({
-              type: sp.get('type') || 'movie',
-              tmdbId: sp.get('tmdb_id') || sp.get('id') || '',
-              title: sp.get('title') || '',
-              year: sp.get('year') || '',
-              season: sp.get('season') || '',
-              episode: sp.get('episode') || '',
-            }).catch(() => null);
+            const directP = resolveDirectMovieBox(extractCtx).catch(() => null);
+            const m4uP = resolveM4uVcloud(extractCtx).catch(() => null);
             const upP = fetchWithRetry(upstreamUrl, 7500).catch(() => null);
             const fbP = rule.fallbackTarget
               ? fetchUpstream(`${rule.fallbackTarget}${rest}${q ? `?${q}` : ''}`, 6500).catch(() => null)
               : Promise.resolve(null);
 
             const winner = await new Promise((resolve) => {
-              const tasks = [edgeP, upP, directP, fbP];
+              const tasks = [edgeP, upP, directP, m4uP, fbP];
               let pending = tasks.length;
               let settled = false;
               let unrel = null;
-              const check = (res) => {
+              let r2Backup = null;
+              let r2Timer = null;
+              const finish = (res) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(r2Timer);
+                resolve(res);
+              };
+              const check = (res, isR2 = false) => {
                 if (settled) return;
                 if (res && hasPlayableUrl(res)) {
-                  settled = true;
-                  resolve(res);
-                  return;
+                  if (isR2) {
+                    r2Backup = res;
+                    if (!r2Timer) r2Timer = setTimeout(() => finish(r2Backup), 650);
+                  } else {
+                    finish(res);
+                    return;
+                  }
                 }
                 if (res && isUnreleasedResp(res)) unrel = res;
                 pending -= 1;
                 if (pending <= 0) {
-                  settled = true;
-                  resolve(unrel);
+                  finish(r2Backup || unrel);
                 }
               };
-              tasks.forEach((p) => p.then(check));
+              edgeP.then((r) => check(r, false));
+              upP.then((r) => check(r, false));
+              directP.then((r) => check(r, false));
+              fbP.then((r) => check(r, false));
+              m4uP.then((r) => check(r, true));
             });
             if (winner) return winner;
+            return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
+          }
+
+          if (rule.prefix === '/api3/') {
+            const cleanStreamUrl = `${UP}/api/stream${q ? `?${q}` : ''}`;
+            const [m4uRes, upStreamRes] = await Promise.all([
+              resolveM4uVcloud(extractCtx).catch(() => null),
+              fetchWithRetry(cleanStreamUrl, 7500).catch(() => null),
+            ]);
+            if (hasPlayableUrl(m4uRes)) return m4uRes;
+            if (hasPlayableUrl(upStreamRes)) return upStreamRes;
+            const dm = await resolveDirectMovieBox(extractCtx).catch(() => null);
+            if (hasPlayableUrl(dm)) return dm;
             return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
           }
 

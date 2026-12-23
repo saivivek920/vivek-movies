@@ -2225,6 +2225,76 @@ body.is-native {
   font-size: 11.5px;
   text-decoration: none;
 }
+.skip-intro-pill {
+  position: absolute;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: calc(96px + env(safe-area-inset-bottom));
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 15px;
+  border-radius: 999px;
+  background: rgba(18, 22, 32, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: #fff;
+  font-weight: 700;
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+.skip-intro-pill:hover, .skip-intro-pill:active {
+  background: rgba(229, 9, 20, 0.92);
+  border-color: rgba(255, 255, 255, 0.45);
+  transform: scale(1.03);
+}
+.hist-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.hist-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.hist-item__thumb {
+  width: 68px;
+  aspect-ratio: 16 / 10;
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.hist-item__thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.hist-item__meta { flex: 1; min-width: 0; cursor: pointer; }
+.hist-item__meta b { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-item__meta span { font-size: 11.5px; color: var(--txt-2); }
+.hist-item__bar { height: 3px; border-radius: 3px; background: rgba(255,255,255,0.12); margin-top: 5px; overflow: hidden; }
+.hist-item__bar i { display: block; height: 100%; background: var(--accent, #e50914); }
+.hist-item__rm {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--txt-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.hist-item__rm:hover { background: rgba(229, 9, 20, 0.85); color: #fff; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

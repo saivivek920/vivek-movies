@@ -635,6 +635,39 @@ function normList(data) {
     .filter((x) => x && x.id && (x.poster || x.backdrop));
 }
 
+function effectiveReleaseDate(itemOrData) {
+  if (!itemOrData) return '';
+  const relList = itemOrData.release_dates?.results || itemOrData.raw?.release_dates?.results || [];
+  if (Array.isArray(relList) && relList.length) {
+    const dated = [];
+    const pref = [];
+    for (const c of relList) {
+      for (const rd of c?.release_dates || []) {
+        const iso = String(rd?.release_date || '').slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) continue;
+        const t = Number(rd?.type) || 0;
+        dated.push(iso);
+        if (t >= 2 && t <= 6) pref.push(iso);
+      }
+    }
+    const pool = pref.length ? pref : dated;
+    if (pool.length) {
+      pool.sort();
+      return pool[0];
+    }
+  }
+  return String(
+    itemOrData.releaseDate ||
+      itemOrData.release_date ||
+      itemOrData.first_air_date ||
+      itemOrData.raw?.release_date ||
+      itemOrData.raw?.first_air_date ||
+      '',
+  )
+    .trim()
+    .slice(0, 10);
+}
+
 function isTitleReleased(itemOrData, epAirDate = '') {
   if (!itemOrData) return true;
   if (itemOrData.type === 'live') return true;
@@ -661,6 +694,38 @@ function isTitleReleased(itemOrData, epAirDate = '') {
   const todayIso = new Date().toISOString().slice(0, 10);
   if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr > todayIso) {
     return false;
+  }
+  if (!epAirDate && type === 'movie') {
+    const relList = itemOrData.release_dates?.results || itemOrData.raw?.release_dates?.results || [];
+    const votes = Number(itemOrData.votes ?? itemOrData.vote_count ?? itemOrData.raw?.vote_count ?? -1);
+    const rating = Number(itemOrData.rating ?? itemOrData.vote_average ?? itemOrData.raw?.vote_average ?? 0);
+    if (Array.isArray(relList) && relList.length) {
+      const dates = [];
+      let inDate = '';
+      for (const c of relList) {
+        for (const rd of c?.release_dates || []) {
+          const iso = String(rd?.release_date || '').slice(0, 10);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) continue;
+          const t = Number(rd?.type) || 0;
+          if (t === 0 || t >= 2) {
+            dates.push(iso);
+            if (c.iso_3166_1 === 'IN' && (!inDate || iso < inDate)) inDate = iso;
+          }
+        }
+      }
+      if (dates.length && dates.every((d) => d > todayIso)) {
+        return false;
+      }
+      const origLang = String(
+        itemOrData.original_language || itemOrData.originalLanguage || itemOrData.lang || itemOrData.raw?.original_language || '',
+      ).toLowerCase();
+      if (/^(hi|te|ta|ml|kn|pa|bn|mr)$/.test(origLang) && inDate && inDate > todayIso && votes === 0 && rating === 0) {
+        return false;
+      }
+    }
+    if (dateStr === todayIso && votes === 0 && rating === 0) {
+      return false;
+    }
   }
   if (!dateStr && st && !/^(released|returning series|ended)$/i.test(st)) {
     return false;
@@ -991,9 +1056,9 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
     const qs = query.toString();
     const fetchResolver = async (base) => {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 15500);
+      const timer = setTimeout(() => ctrl.abort(), 16500);
       try {
-        const res = await apiFetch(`${base}?${qs}`, {
+        const res = await apiFetch(`${base}?${qs}${force ? '&fresh=1' : ''}`, {
           headers: { Accept: 'application/json, text/plain, */*' },
           signal: ctrl.signal,
         });
