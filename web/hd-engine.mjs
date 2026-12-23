@@ -242,13 +242,15 @@ export function lookupHdCatalog({ title = '', altTitle = '', year = 0, type = 'm
     }
   }
 
-  /* Prefix / token subset search if exact clean title didn't hit */
-  if (!candidates.length) {
+  /* Prefix / token subset search if exact clean title didn't hit or lacks a 4K variant */
+  const has4kCand = candidates.some((c) => c.item.has4k);
+  if (!candidates.length || !has4kCand) {
     for (const t of targets) {
       const words = t.split(' ').filter((w) => w.length >= 2 || /^\d+$/.test(w));
       if (!words.length) continue;
       for (const item of hdCatalogRows) {
         if (seen.has(item.slug) || !item.base) continue;
+        if (candidates.length && !item.has4k) continue;
         const startsPref = item.base === t || item.base.startsWith(t + ' ');
         const subsetOk = words.length >= 2 && words.every((w) => item.tokens.includes(w)) && Math.abs(item.tokens.length - words.length) <= 4;
         if (startsPref || subsetOk) {
@@ -388,7 +390,35 @@ async function probeMediaRange(url, referer = '') {
       return { ok: false, status: 403 };
     }
     if ((res.status === 206 || res.status === 200) && !ct.includes('text/html') && !ct.includes('application/json') && !ct.includes('image/')) {
-      return { ok: true, status: res.status, url: res.url || url, size: totalSize, ct };
+      const finalUrl = res.url || url;
+      /* Verify workers.dev Google Drive proxies against mid-file downloadQuotaExceeded */
+      if (/\.workers\.dev\b/i.test(finalUrl) && totalSize > 4 * 1024 * 1024) {
+        const ctrl2 = new AbortController();
+        const t2 = setTimeout(() => ctrl2.abort(), 3500);
+        try {
+          const r2 = await fetch(finalUrl, {
+            method: 'GET',
+            signal: ctrl2.signal,
+            redirect: 'follow',
+            headers: {
+              'User-Agent': CHROME_UA,
+              'Range': 'bytes=2097152-2098175',
+              ...(referer ? { Referer: referer } : {}),
+            },
+          });
+          const ct2 = String(r2.headers.get('content-type') || '').toLowerCase();
+          const b2 = Buffer.from(await r2.arrayBuffer());
+          const tx2 = b2.toString('utf8', 0, Math.min(b2.length, 256));
+          if (r2.status >= 400 || ct2.includes('json') || ct2.includes('text/html') || /quota|"error":|exceeded/i.test(tx2)) {
+            return { ok: false, status: r2.status || 403 };
+          }
+        } catch {
+          return { ok: false };
+        } finally {
+          clearTimeout(t2);
+        }
+      }
+      return { ok: true, status: res.status, url: finalUrl, size: totalSize, ct };
     }
     return { ok: false, status: res.status };
   } catch {
@@ -540,7 +570,7 @@ export async function resolveGamerxytOrHubcloud(hubUrl, { episode = 0 } = {}) {
   const pushCand = (u, priority) => {
     const clean = String(u || '').replace(/&amp;/g, '&').trim();
     if (!clean || !clean.startsWith('https://') || seen.has(clean)) return;
-    if (/googleusercontent\.com\/pw\/|hubcloud\.mov\/drive\/admin|hubcloud\.mov\/tg\/|t\.me\/|tinyurl|snvhost|one\.one\.one\.one/i.test(clean)) return;
+    if (/googleusercontent\.com\/pw\/|hubcloud\.[^/]+\/drive\/admin|hubcloud\.[^/]+\/drive\/zd\/|hubcloud\.[^/]+\/tg\/|t\.me\/|tinyurl|snvhost|one\.one\.one\.one/i.test(clean)) return;
     seen.add(clean);
     cands.push({ url: clean, priority });
   };
@@ -578,8 +608,13 @@ async function resolveDownloadEntry(dlUrl, opts = {}) {
     targetUrl = targetUrl.replace(/^https?:\/\/4khdhub\.[a-z0-9-]+/i, 'https://4khdhub.lol');
     const r4 = await fetchText(targetUrl, { headers: { Referer: HDHUB_ORIGIN + '/' }, timeoutMs: 6500 }).catch(() => null);
     if (!r4) return [];
-    const gms = [...r4.text.matchAll(/href="(https:\/\/greenmotors\.[^"]+)"/gi)].map((m) => m[1]);
-    for (const gm of gms.slice(0, 3)) {
+    const links4k = [
+      ...new Set([
+        ...[...r4.text.matchAll(/href="(https:\/\/greenmotors\.[^"]+)"/gi)].map((m) => m[1]),
+        ...[...r4.text.matchAll(/href="(https:\/\/(?:hubdrive|hubcloud)\.[^"]+)"/gi)].map((m) => m[1]),
+      ]),
+    ];
+    for (const gm of links4k.slice(0, 4)) {
       const hits = await resolveDownloadEntry(gm, opts).catch(() => []);
       if (hits.length) return hits;
     }
@@ -655,6 +690,22 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
   }
   if (!detail) return { sources: [], downloads: [], has4k: Boolean(picked.has4k) };
 
+  /* If top post (e.g., 2019 BluRay) lacks 4K while an Encore/IMAX 4K post exists, pull 4K entries from it too */
+  const alt4kCand = kind === 'movie' && !detail.downloads.some((d) => d.q === '4k' || d.q === '2160p')
+    ? candidates.slice(1, 4).find((c) => c.has4k && c.slug !== picked.slug)
+    : null;
+  if (alt4kCand) {
+    const dr4 = await fetchText(`${HDHUB_ORIGIN}/${encodeURIComponent(alt4kCand.slug)}/`, { timeoutMs: 6500 }).catch(() => null);
+    if (dr4 && dr4.status === 200 && /material-text|og:title/i.test(dr4.text)) {
+      const altDetail = parseHdhubDetailHtml(dr4.text, alt4kCand.slug);
+      const alt4kDls = altDetail.downloads.filter((d) => d.q === '4k' || d.q === '2160p');
+      if (alt4kDls.length) {
+        detail.downloads.unshift(...alt4kDls.slice(0, 2));
+        picked.has4k = true;
+      }
+    }
+  }
+
   const epNum = Math.max(1, Number(ctx.episode) || 1);
   let dlPool = [];
   if (kind === 'tv' && detail.episodes.length) {
@@ -662,28 +713,30 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
     if (epRow) dlPool.push({ label: epRow.label, url: epRow.url, q: '1080p', isHevc: false, isX264: true });
   }
   if (!dlPool.length) {
-    /* Pick best coverage across 4K, 1080p x264 (guaranteed AVC+AAC!), 1080p HEVC, 720p, 480p */
+    /* Pick best coverage across 4K (up to 3 mirrors so quota'd/RAR 4Ks fall back cleanly), 1080p x264, 1080p HEVC, 720p, 480p */
     const byBucket = [];
     const pickFirst = (pred) => {
       const hit = detail.downloads.find((d) => pred(d) && !byBucket.includes(d));
       if (hit) byBucket.push(hit);
     };
-    pickFirst((d) => d.q === '4k' || d.q === '2160p');
+    const all4kEntries = detail.downloads.filter((d) => d.q === '4k' || d.q === '2160p').slice(0, 3);
+    all4kEntries.forEach((d) => { if (!byBucket.includes(d)) byBucket.push(d); });
     pickFirst((d) => d.q === '1080p' && d.isX264);
     pickFirst((d) => d.q === '1080p' && !d.isX264);
     pickFirst((d) => d.q === '720p' && (d.isHevc || d.isX264));
     pickFirst((d) => d.q === '480p');
+    const maxCap = (forDownloads ? 8 : maxItems) + Math.max(0, all4kEntries.length - 1);
     for (const d of detail.downloads) {
-      if (byBucket.length >= (forDownloads ? 8 : maxItems)) break;
+      if (byBucket.length >= maxCap) break;
       if (!byBucket.includes(d)) byBucket.push(d);
     }
-    dlPool = byBucket.slice(0, forDownloads ? 8 : maxItems);
+    dlPool = byBucket.slice(0, maxCap);
   }
 
   const resolvedGroups = await Promise.all(
     dlPool.map(async (entry) => {
       const cands = await resolveDownloadEntry(entry.url, { episode: kind === 'tv' ? epNum : 0 }).catch(() => []);
-      for (const cUrl of cands.slice(0, 3)) {
+      for (const cUrl of cands.slice(0, 4)) {
         const probe = await probeMediaRange(cUrl, 'https://gamerxyt.com/');
         if (probe.ok) {
           const fname = decodeURIComponent(probe.url.split('/').pop()?.split('?')[0] || '');

@@ -2941,7 +2941,9 @@ const Player = {
     const keep = opts.keep || null;
     this.current = stream;
     const detectedAudioKey = audioInfo(stream, this.ctx).key;
-    if (detectedAudioKey && detectedAudioKey !== 'original') {
+    if (opts.keepAudio && opts.keepAudio !== 'original') {
+      this.audioKey = opts.keepAudio;
+    } else if (detectedAudioKey && detectedAudioKey !== 'original') {
       this.audioKey = detectedAudioKey;
     } else if (!this.audioKey) {
       this.audioKey = detectedAudioKey;
@@ -2967,7 +2969,7 @@ const Player = {
     const is4kInput = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
     let compStream = null;
     if (is4kInput && (stream.audioWarn || stream.audioCodec === 'eac3')) {
-      compStream = this.pickCompanionAacStream?.(stream) || null;
+      compStream = this.pickCompanionAacStream?.(stream, this.audioKey) || null;
       if (!compStream) {
         const aacBest = this.pickBestAacStream?.();
         if (aacBest && aacBest.url !== stream.url) {
@@ -3002,7 +3004,21 @@ const Player = {
     }
     if (compStream) {
       video.muted = true;
-      this.attachCompanionAv?.(video, compStream, seqAtStart);
+      /* Synchronously pre-unlock #pCompAv inside user click gesture BEFORE any await */
+      const preAv = document.createElement('video');
+      preAv.id = 'pCompAv';
+      preAv.playsInline = true;
+      preAv.setAttribute('playsinline', '');
+      preAv.setAttribute('webkit-playsinline', '');
+      preAv.preload = 'auto';
+      preAv.muted = Boolean(this.userMuted);
+      preAv.volume = video.volume ?? 1;
+      preAv.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none';
+      preAv.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+      this.el.appendChild(preAv);
+      this.compAv = preAv;
+      Promise.resolve(preAv.play()).catch(() => {});
+      this.attachCompanionAv?.(video, compStream, seqAtStart, preAv);
     } else {
       video.muted = Boolean(this.userMuted);
     }
@@ -3138,10 +3154,14 @@ const Player = {
     return groups.find((g) => g.key === this.audioKey) || groups[0] || null;
   },
 
-  switchStream(stream, note, sub) {
+  switchStream(stream, note, sub, opts = {}) {
     const video = this.video;
     if (!video || !stream || stream.url === this.current?.url) return;
-    this.audioKey = audioInfo(stream, this.ctx).key;
+    const prevAudioKey = this.audioKey;
+    const newAudioKey = audioInfo(stream, this.ctx).key;
+    if (!opts.preserveAudio || !prevAudioKey || prevAudioKey === 'original') {
+      this.audioKey = newAudioKey;
+    }
     let targetStream = stream;
     const is4k = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
     const curSec = Math.floor(video.currentTime || 0);
@@ -3170,7 +3190,7 @@ const Player = {
       rate: video.playbackRate || 1,
       muted: this.compAv ? Boolean(this.userMuted) : video.muted,
     };
-    this.playStream(targetStream, { keep });
+    this.playStream(targetStream, { keep, keepAudio: opts.preserveAudio ? prevAudioKey : '' });
     this.saveProgress(true);
     this.brandFlash(note || 'Stream Switched', sub || targetStream.quality || '');
   },
@@ -3226,23 +3246,24 @@ const Player = {
     }
   },
 
-  pickCompanionAacStream(stream4k) {
+  pickCompanionAacStream(stream4k, overrideKey = '') {
     const cands = (this.streams || []).filter(
       (s) => s && s.url && s.url !== stream4k?.url && !s.audioWarn && s.audioCodec !== 'eac3' && !/[?&]mp4=1\b/.test(s.url) && (s.height || 0) < 2000 && (!this.badUrls || !this.badUrls.has(s.url)),
     );
     if (!cands.length) return null;
-    const wantKey = String(this.audioKey || audioInfo(stream4k, this.ctx).key || '').split(':')[0].trim().toLowerCase();
+    const rawPref = overrideKey || this.audioKey || audioInfo(stream4k, this.ctx).key || '';
+    const wantKey = String(rawPref).split(':')[0].trim().toLowerCase();
     const score = (s) => {
       const h = Number(s.height) || 720;
       const isHls = s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url) || /\/api\/hls\?/i.test(s.url);
       let sc = 0;
       const lbl = String(s.label || '').toLowerCase();
-      if (wantKey && (audioInfo(s, this.ctx).key === wantKey || lbl.includes(wantKey))) sc += 5000;
-      if (isHls) sc += 1000;
-      if (h === 480) sc += 400;
-      else if (h === 360) sc += 350;
+      if (wantKey && wantKey !== 'original' && (audioInfo(s, this.ctx).key === wantKey || lbl.includes(wantKey))) sc += 5000;
+      if (isHls) sc += 2000;
+      if (h === 480 || h === 360) sc += 600;
       else if (h === 720) sc += 250;
-      else if (h <= 1080) sc += 120;
+      else if (h >= 1080) sc -= 150;
+      if (s.size && s.size > 1500 * 1024 * 1024) sc -= 350;
       if (!s.isMirror) sc += 50;
       return sc;
     };
@@ -3263,22 +3284,25 @@ const Player = {
     })[0] || null;
   },
 
-  async attachCompanionAv(video, compStream, seqAtStart) {
+  async attachCompanionAv(video, compStream, seqAtStart, preAv = null) {
     if (!this.el || !video || !compStream?.url) return;
-    const compAv = document.createElement('video');
-    compAv.id = 'pCompAv';
-    compAv.playsInline = true;
-    compAv.setAttribute('playsinline', '');
-    compAv.setAttribute('webkit-playsinline', '');
-    compAv.preload = 'auto';
-    compAv.muted = Boolean(this.userMuted);
-    compAv.volume = video.volume ?? 1;
-    compAv.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none';
-    this.el.appendChild(compAv);
-    this.compAv = compAv;
+    const compAv = preAv || document.createElement('video');
+    if (!preAv) {
+      compAv.id = 'pCompAv';
+      compAv.playsInline = true;
+      compAv.setAttribute('playsinline', '');
+      compAv.setAttribute('webkit-playsinline', '');
+      compAv.preload = 'auto';
+      compAv.muted = Boolean(this.userMuted);
+      compAv.volume = video.volume ?? 1;
+      compAv.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none';
+      this.el.appendChild(compAv);
+      this.compAv = compAv;
+    }
 
     const isStale = () => seqAtStart !== this.loadSeq || this.compAv !== compAv || this.video !== video;
     let verifiedCut = false;
+    let waitPauseTimer = null;
     const checkCutParity = () => {
       if (isStale() || verifiedCut) return;
       if (Number.isFinite(video.duration) && Number.isFinite(compAv.duration) && video.duration > 30 && compAv.duration > 30) {
@@ -3296,6 +3320,7 @@ const Player = {
 
     const syncSnap = (shouldPlay) => {
       if (isStale()) return;
+      clearTimeout(waitPauseTimer);
       compAv.muted = Boolean(this.userMuted);
       compAv.volume = video.volume ?? 1;
       const target = Math.max(0, video.currentTime || 0);
@@ -3310,9 +3335,14 @@ const Player = {
 
     const onPlay = () => syncSnap(true);
     const onPlaying = () => syncSnap(true);
-    const onPause = () => { if (!isStale()) compAv.pause(); };
-    const onWaiting = () => { if (!isStale()) compAv.pause(); };
-    const onSeeking = () => { if (!isStale()) compAv.pause(); };
+    const onPause = () => { clearTimeout(waitPauseTimer); if (!isStale()) compAv.pause(); };
+    const onWaiting = () => {
+      clearTimeout(waitPauseTimer);
+      waitPauseTimer = setTimeout(() => {
+        if (!isStale() && video.readyState < 3) compAv.pause();
+      }, 280);
+    };
+    const onSeeking = () => { clearTimeout(waitPauseTimer); if (!isStale()) compAv.pause(); };
     const onSeeked = () => syncSnap(!video.paused);
     const onRate = () => { if (!isStale()) compAv.playbackRate = video.playbackRate || 1; };
     const onMetaV = () => checkCutParity();
@@ -3325,7 +3355,13 @@ const Player = {
       if (!video.paused) syncSnap(true);
     };
     const onTime = () => {
-      if (isStale() || video.paused || compAv.paused || compAv.readyState < 2) return;
+      if (isStale() || video.paused) return;
+      clearTimeout(waitPauseTimer);
+      if (compAv.readyState < 2) return;
+      if (compAv.paused) {
+        syncSnap(true);
+        return;
+      }
       const baseRate = video.playbackRate || 1;
       const drift = (video.currentTime || 0) - (compAv.currentTime || 0);
       if (Math.abs(drift) > 0.35) {
@@ -3357,6 +3393,7 @@ const Player = {
     compAv.addEventListener('error', onErrC);
 
     this.compSyncCleanup = () => {
+      clearTimeout(waitPauseTimer);
       video.removeEventListener('play', onPlay);
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('pause', onPause);
@@ -3373,15 +3410,44 @@ const Player = {
     if (isStale()) return;
     if (isCompHls && HlsCtor && HlsCtor.isSupported()) {
       const chls = new HlsCtor({
-        maxBufferLength: 18,
-        maxMaxBufferLength: 32,
+        startLevel: 0,
+        capLevelToPlayerSize: false,
+        maxBufferLength: 12,
+        maxMaxBufferLength: 20,
         enableWorker: true,
         startFragPrefetch: true,
+        abrEwmaDefaultEstimate: 500000,
         fragLoadingMaxRetry: 4,
       });
       this.compHls = chls;
       chls.loadSource(compStream.url);
       chls.attachMedia(compAv);
+      chls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+        if (isStale()) return;
+        try {
+          chls.startLevel = 0;
+          chls.currentLevel = 0;
+          chls.loadLevel = 0;
+          chls.autoLevelCapping = 0;
+        } catch {}
+        const wantLang = String(this.audioKey || this.ctx?.preferredAudioKey || '').split(':')[0].trim().toLowerCase();
+        if (wantLang && Array.isArray(chls.audioTracks) && chls.audioTracks.length > 1) {
+          const codeHint = typeof LANG_CODES === 'object' && LANG_CODES[wantLang] ? LANG_CODES[wantLang].toLowerCase() : '';
+          const matchTrack = (with51) => chls.audioTracks.findIndex((tr) => {
+            const tn = String(tr.name || '').toLowerCase();
+            const tl = String(tr.lang || '').toLowerCase();
+            const is51 = /\(5\.1\)|\b5\.1\b/i.test(tn);
+            if (!with51 && is51) return false;
+            return tn === wantLang || tn.startsWith(wantLang + ' ') || (codeHint && tl === codeHint);
+          });
+          let tIdx = matchTrack(false);
+          if (tIdx < 0) tIdx = matchTrack(true);
+          if (tIdx >= 0 && chls.audioTrack !== tIdx) {
+            try { chls.audioTrack = tIdx; } catch {}
+          }
+        }
+        syncSnap(!video.paused);
+      });
       chls.on(HlsCtor.Events.ERROR, (_e, d) => { if (d?.fatal) onErrC(); });
     } else {
       compAv.src = compStream.url;
@@ -4434,7 +4500,7 @@ const Player = {
         label,
         sub,
         active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
-        run: () => this.switchStream(s, `Quality: ${label}`, ''),
+        run: () => this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true }),
       });
     });
     if (!items.length) items.push({ label: 'Standard Stream', active: true, run: () => {} });

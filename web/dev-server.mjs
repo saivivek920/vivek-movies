@@ -1501,49 +1501,80 @@ const server = http.createServer(async (req, res) => {
       const atIdx = Math.max(0, Math.min(7, Number(url.searchParams.get('at') || 0))) || 0;
       const copyAudio = url.searchParams.get('acopy') === '1';
       const localSrc = `http://127.0.0.1:${PORT}/api/media?m=${encodeURIComponent(rawM)}`;
-      const ffArgs = [
-        '-nostdin', '-hide_banner', '-loglevel', 'error',
-        '-analyzeduration', '400000', '-probesize', '500000',
-        ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : ['-seekable', '0']),
-        '-i', localSrc,
-        '-map', '0:v:0', '-map', `0:a:${atIdx}?`,
-        '-c:v', 'copy',
-        ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '128k']),
-        '-avoid_negative_ts', 'make_zero',
-        '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
-        '-frag_duration', '1000000',
-        '-f', 'mp4', 'pipe:1',
-      ];
-      const ff = spawn('ffmpeg', ffArgs);
-      let wroteHead = false;
-      req.once('close', () => { try { ff.kill('SIGKILL'); } catch {} });
-      ff.stdout.on('data', (chunk) => {
-        if (!wroteHead) {
-          wroteHead = true;
-          res.writeHead(200, {
-            'content-type': 'video/mp4',
-            'access-control-allow-origin': '*',
-            'cache-control': 'no-store',
-            'referrer-policy': 'no-referrer',
-          });
-        }
-        if (!res.writableEnded && !res.write(chunk)) {
-          ff.stdout.pause();
-          res.once('drain', () => ff.stdout.resume());
-        }
+      let clientClosed = false;
+      let activeFf = null;
+      req.once('close', () => {
+        clientClosed = true;
+        try { activeFf?.kill('SIGKILL'); } catch {}
       });
-      ff.on('error', () => {
-        if (!res.headersSent) sendJsonError(req, res, 502, 'remux_unavailable');
-        else res.end();
-      });
-      ff.on('close', () => {
-        if (!res.headersSent) sendJsonError(req, res, 502, 'remux_failed');
-        else if (!res.writableEnded) res.end();
-      });
+      const startRemux = (attempt) => {
+        if (clientClosed || res.writableEnded) return;
+        const probeSz = attempt === 0 ? '600000' : '1500000';
+        const analyzeUs = attempt === 0 ? '500000' : '1200000';
+        const ffArgs = [
+          '-nostdin', '-hide_banner', '-loglevel', 'error',
+          '-analyzeduration', analyzeUs, '-probesize', probeSz,
+          ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : ['-seekable', '0']),
+          '-i', localSrc,
+          '-map', '0:v:0', '-map', `0:a:${atIdx}?`,
+          '-c:v', 'copy',
+          ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '128k']),
+          '-avoid_negative_ts', 'make_zero',
+          '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+          '-frag_duration', '1000000',
+          '-f', 'mp4', 'pipe:1',
+        ];
+        const ff = spawn('ffmpeg', ffArgs);
+        activeFf = ff;
+        let wroteHead = false;
+        let settled = false;
+        const headGuard = setTimeout(() => {
+          if (!wroteHead && !settled) {
+            try { ff.kill('SIGKILL'); } catch {}
+          }
+        }, attempt === 0 ? 11000 : 14000);
+        ff.stdout.on('data', (chunk) => {
+          if (!wroteHead) {
+            wroteHead = true;
+            clearTimeout(headGuard);
+            res.writeHead(200, {
+              'content-type': 'video/mp4',
+              'access-control-allow-origin': '*',
+              'cache-control': 'no-store',
+              'referrer-policy': 'no-referrer',
+            });
+          }
+          if (!res.writableEnded && !res.write(chunk)) {
+            ff.stdout.pause();
+            res.once('drain', () => ff.stdout.resume());
+          }
+        });
+        const onFailOrClose = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(headGuard);
+          if (clientClosed || res.writableEnded) return;
+          if (!wroteHead && attempt < 1) {
+            setTimeout(() => startRemux(attempt + 1), 450);
+            return;
+          }
+          if (!res.headersSent) sendJsonError(req, res, 502, 'remux_failed');
+          else if (!res.writableEnded) res.end();
+        };
+        ff.on('error', onFailOrClose);
+        ff.on('close', onFailOrClose);
+      };
+      startRemux(0);
       return;
     }
 
-    const pipeFrom = (uStr, refIdx, redirLeft, resumeOffset = 0) => {
+    const reqRangeHeader = String(req.headers.range || '');
+    const openRangeMatch = reqRangeHeader.match(/^bytes=(\d+)-$/i);
+    const finiteRangeMatch = reqRangeHeader.match(/^bytes=(\d+)-(\d+)$/i);
+    const reqStartByte = openRangeMatch ? Number(openRangeMatch[1]) : (finiteRangeMatch ? Number(finiteRangeMatch[1]) : 0);
+    const reqEndByte = finiteRangeMatch ? Number(finiteRangeMatch[2]) : -1;
+
+    const pipeFrom = (uStr, refIdx, redirLeft, resumeOffset = 0, retry429 = 0) => {
       let u;
       try {
         u = new URL(uStr);
@@ -1553,6 +1584,8 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const isEdgeHop = Boolean(EDGE_URL && uStr.startsWith(EDGE_URL));
+      const isR2Host = /r2\.cloudflarestorage\.com/i.test(u.hostname);
+      const isWorkerHost = /\.workers\.dev\b/i.test(u.hostname);
       const ua = UPSTREAM_UAS[uaIdx % UPSTREAM_UAS.length];
       uaIdx += 1;
       const upHdrs = {
@@ -1560,20 +1593,23 @@ const server = http.createServer(async (req, res) => {
         'Accept-Encoding': 'identity',
         'User-Agent': ua,
       };
-      if (!isEdgeHop && !/r2\.cloudflarestorage\.com/i.test(u.hostname)) {
+      if (!isEdgeHop && !isR2Host && !isWorkerHost) {
         upHdrs.Referer = refPool[refIdx % refPool.length];
+      } else if (!isEdgeHop && isWorkerHost) {
+        upHdrs.Referer = 'https://gamerxyt.com/';
       }
       const isSignedS3Get = method === 'HEAD' && /X-Amz-Signature=/i.test(u.search);
-      const isSynthRange = method === 'GET' && !req.headers.range && resumeOffset === 0 && /X-Amz-Signature=/i.test(u.search);
+      const isSynthRange = method === 'GET' && !reqRangeHeader && resumeOffset === 0 && /X-Amz-Signature=/i.test(u.search);
       const upMethod = isSignedS3Get ? 'GET' : method;
       if (resumeOffset > 0) {
-        upHdrs.Range = `bytes=${resumeOffset}-`;
+        const nextStart = reqStartByte + resumeOffset;
+        upHdrs.Range = reqEndByte >= nextStart ? `bytes=${nextStart}-${reqEndByte}` : `bytes=${nextStart}-`;
       } else if (isSignedS3Get) {
         upHdrs.Range = 'bytes=0-0';
       } else if (isSynthRange) {
         upHdrs.Range = 'bytes=0-';
       } else {
-        if (req.headers.range) upHdrs.Range = req.headers.range;
+        if (reqRangeHeader) upHdrs.Range = reqRangeHeader;
         if (req.headers['if-range']) upHdrs['If-Range'] = req.headers['if-range'];
       }
       const upReq = https.request(
@@ -1589,22 +1625,23 @@ const server = http.createServer(async (req, res) => {
           const st = upRes.statusCode || 502;
           if ([301, 302, 303, 307, 308].includes(st) && upRes.headers.location && redirLeft > 0) {
             upRes.resume();
-            pipeFrom(new URL(upRes.headers.location, uStr).toString(), refIdx, redirLeft - 1, resumeOffset);
+            pipeFrom(new URL(upRes.headers.location, uStr).toString(), refIdx, redirLeft - 1, resumeOffset, 0);
             return;
           }
-          if (resumeOffset === 0 && !isEdgeHop && (st === 429 || st === 403) && refIdx + 1 < refPool.length) {
+          if (resumeOffset === 0 && !isEdgeHop && st === 429 && retry429 < 3) {
             upRes.resume();
-            if (st === 429) {
-              setTimeout(() => { if (!finished) pipeFrom(uStr, refIdx + 1, redirLeft, 0); }, 350);
-            } else {
-              pipeFrom(uStr, refIdx + 1, redirLeft, 0);
-            }
+            setTimeout(() => { if (!finished) pipeFrom(uStr, refIdx + 1, redirLeft, 0, retry429 + 1); }, 450 * (retry429 + 1));
+            return;
+          }
+          if (resumeOffset === 0 && !isEdgeHop && !isR2Host && !isWorkerHost && st === 403 && refIdx + 1 < refPool.length) {
+            upRes.resume();
+            pipeFrom(uStr, refIdx + 1, redirLeft, 0, 0);
             return;
           }
           if (resumeOffset === 0 && !isEdgeHop && !EDGE_MODE && EDGE_URL && (retryableBlock.has(st) || st >= 500)) {
             upRes.resume();
-            if (targetHost) edgeMediaHosts.set(targetHost, Date.now() + 30 * 60 * 1000);
-            pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1, 0);
+            if (targetHost && !isWorkerHost && !isR2Host) edgeMediaHosts.set(targetHost, Date.now() + 30 * 60 * 1000);
+            pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1, 0, 0);
             return;
           }
           if (resumeOffset === 0) {
@@ -1630,10 +1667,10 @@ const server = http.createServer(async (req, res) => {
             }
             if ((isSignedS3Get || isSynthRange) && totalM) {
               outHdrs['content-length'] = totalM[1];
-              if (dlName && !req.headers.range) expectedTotal = Number(totalM[1]) || 0;
+              if (!reqRangeHeader) expectedTotal = Number(totalM[1]) || 0;
             } else if (upRes.headers['content-length']) {
               outHdrs['content-length'] = upRes.headers['content-length'];
-              if (dlName && !req.headers.range && st === 200) {
+              if (st === 200 || st === 206) {
                 expectedTotal = Number(upRes.headers['content-length']) || 0;
               }
             }
@@ -1663,9 +1700,9 @@ const server = http.createServer(async (req, res) => {
           });
           upRes.on('end', () => {
             if (finished) return;
-            if (dlName && expectedTotal > 0 && sentBytes < expectedTotal && dlResumeRetries < 4) {
+            if (expectedTotal > 0 && sentBytes < expectedTotal && dlResumeRetries < 4) {
               dlResumeRetries += 1;
-              pipeFrom(uStr, refIdx, redirLeft, sentBytes);
+              pipeFrom(uStr, refIdx, redirLeft, sentBytes, 0);
               return;
             }
             finished = true;
@@ -1673,9 +1710,9 @@ const server = http.createServer(async (req, res) => {
           });
           upRes.on('error', () => {
             if (finished) return;
-            if (dlName && expectedTotal > 0 && sentBytes < expectedTotal && dlResumeRetries < 4) {
+            if (expectedTotal > 0 && sentBytes < expectedTotal && dlResumeRetries < 4) {
               dlResumeRetries += 1;
-              pipeFrom(uStr, refIdx, redirLeft, sentBytes);
+              pipeFrom(uStr, refIdx, redirLeft, sentBytes, 0);
               return;
             }
             finished = true;
@@ -1687,14 +1724,14 @@ const server = http.createServer(async (req, res) => {
       upReq.setTimeout(dlName ? 60000 : 25000, () => upReq.destroy(new Error('media timeout')));
       upReq.on('error', () => {
         if (finished) return;
-        if (dlName && res.headersSent && expectedTotal > 0 && sentBytes < expectedTotal && dlResumeRetries < 4) {
+        if (res.headersSent && expectedTotal > 0 && sentBytes < expectedTotal && dlResumeRetries < 4) {
           dlResumeRetries += 1;
-          pipeFrom(uStr, refIdx, redirLeft, sentBytes);
+          pipeFrom(uStr, refIdx, redirLeft, sentBytes, 0);
           return;
         }
         if (resumeOffset === 0 && !isEdgeHop && !EDGE_MODE && EDGE_URL && !res.headersSent) {
-          if (targetHost) edgeMediaHosts.set(targetHost, Date.now() + 30 * 60 * 1000);
-          pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1, 0);
+          if (targetHost && !isWorkerHost && !isR2Host) edgeMediaHosts.set(targetHost, Date.now() + 30 * 60 * 1000);
+          pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1, 0, 0);
           return;
         }
         finished = true;
@@ -1703,9 +1740,13 @@ const server = http.createServer(async (req, res) => {
       });
       upReq.end();
     };
+
+    /* 4x parallel 512KB chunk pipelining for bandwidth-shaped R2 open-ended video streams */
+    const parallelR2Ctrl = new AbortController();
     const abortUpstream = () => {
       if (finished) return;
       finished = true;
+      try { parallelR2Ctrl.abort(); } catch {}
       try { activeUpReq?.destroy(); } catch {}
     };
     req.once('aborted', abortUpstream);
@@ -1713,11 +1754,98 @@ const server = http.createServer(async (req, res) => {
       if (!res.writableEnded) abortUpstream();
     });
 
+    const pipeParallelR2 = async (uStr) => {
+      const CHUNK = 524288;
+      const CONC = 4;
+      const fetchChunk = async (sByte, eByte) => {
+        const hdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': CHROME_UA, Range: eByte >= sByte ? `bytes=${sByte}-${eByte}` : `bytes=${sByte}-${sByte + CHUNK - 1}` };
+        for (let t = 0; t < 4; t += 1) {
+          if (finished) return null;
+          try {
+            const rr = await fetch(uStr, { headers: hdrs, signal: parallelR2Ctrl.signal });
+            if (rr.status === 429 && t < 3) {
+              try { await rr.body?.cancel(); } catch {}
+              await new Promise((r) => setTimeout(r, 400 * (t + 1)));
+              continue;
+            }
+            if (rr.status !== 206 && rr.status !== 200) return { status: rr.status };
+            const buf = Buffer.from(await rr.arrayBuffer());
+            const cr = String(rr.headers.get('content-range') || '');
+            const tm = cr.match(/\/(\d+)$/);
+            return {
+              status: rr.status,
+              buf,
+              total: tm ? Number(tm[1]) : 0,
+              ct: rr.headers.get('content-type') || 'video/x-matroska',
+              cd: rr.headers.get('content-disposition') || '',
+            };
+          } catch {
+            if (finished || t === 3) return null;
+            await new Promise((r) => setTimeout(r, 350));
+          }
+        }
+        return null;
+      };
+
+      const first = await fetchChunk(reqStartByte, reqStartByte + CHUNK - 1);
+      if (finished) return;
+      if (!first || !first.buf || !first.buf.length || !first.total || first.status !== 206) {
+        pipeFrom(target, 0, 2, 0, 0);
+        return;
+      }
+      const totalSize = first.total;
+      let outCt = first.ct;
+      if (/octet-stream/i.test(outCt)) {
+        outCt = (/\.mkv(?:["\s?&#]|$)/i.test(decodedTarget) || /\.mkv(?:["\s;]|$)/i.test(first.cd)) ? 'video/x-matroska' : 'video/mp4';
+      }
+      res.writeHead(206, {
+        'content-type': outCt,
+        'accept-ranges': 'bytes',
+        'content-range': `bytes ${reqStartByte}-${totalSize - 1}/${totalSize}`,
+        'content-length': String(totalSize - reqStartByte),
+        'access-control-allow-origin': '*',
+        'cache-control': 'private, max-age=1800',
+        'referrer-policy': 'no-referrer',
+      });
+      if (!res.write(first.buf)) {
+        await new Promise((resolve) => res.once('drain', resolve));
+      }
+      let cursor = reqStartByte + first.buf.length;
+      while (cursor < totalSize && !finished) {
+        const batch = [];
+        for (let i = 0; i < CONC && cursor < totalSize; i += 1) {
+          const sB = cursor;
+          const eB = Math.min(totalSize - 1, sB + CHUNK - 1);
+          batch.push(fetchChunk(sB, eB));
+          cursor = eB + 1;
+        }
+        const results = await Promise.all(batch);
+        for (const item of results) {
+          if (finished) break;
+          if (!item || !item.buf || !item.buf.length) {
+            finished = true;
+            res.end();
+            return;
+          }
+          if (!res.write(item.buf)) {
+            await new Promise((resolve) => res.once('drain', resolve));
+          }
+        }
+      }
+      if (!finished) {
+        finished = true;
+        res.end();
+      }
+    };
+
     const edgeUntil = (!EDGE_MODE && EDGE_URL && targetHost) ? (edgeMediaHosts.get(targetHost) || 0) : 0;
-    if (edgeUntil > Date.now()) {
-      pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1, 0);
+    const useParallelR2 = !dlName && method === 'GET' && Boolean(openRangeMatch) && /r2\.cloudflarestorage\.com/i.test(targetHost || '');
+    if (useParallelR2) {
+      void pipeParallelR2(target);
+    } else if (edgeUntil > Date.now()) {
+      pipeFrom(`${EDGE_URL}/api/media?m=${encodeURIComponent(rawM)}`, 0, 1, 0, 0);
     } else {
-      pipeFrom(target, 0, 2, 0);
+      pipeFrom(target, 0, 2, 0, 0);
     }
     return;
   }
@@ -2621,7 +2749,7 @@ function buildMergedResp(resps) {
  * Race all /api2/ extractors and return within 250ms of the first playable source,
  * while asynchronously merging any slower 4K / multi-audio mirrors into apiCache.
  */
-async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackUrl = '', cacheKey = '', ttl = 12 * 60 * 1000 } = {}) {
+async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackUrl = '', cacheKey = '', ttl = 12 * 60 * 1000, waitAll = false } = {}) {
   const wrapSources = (srcList) => (srcList && srcList.length
     ? { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from(JSON.stringify({ done: true, found: true, sources: srcList })) }
     : null);
@@ -2632,7 +2760,7 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
   const play4uP = resolvePlay4uStreams(extractCtx, { imdbId: extractCtx.imdbId, tmdbKey: TMDB_KEY, signHlsUrl, signHlsSubUrl })
     .then((r) => wrapSources(r?.sources))
     .catch(() => null);
-  const hdhubP = resolveHdhub4uStreams(extractCtx, { signMediaUrl, maxItems: 5 })
+  const hdhubP = resolveHdhub4uStreams(extractCtx, { signMediaUrl, maxItems: 6 })
     .then((r) => wrapSources(r?.sources))
     .catch(() => null);
   const edgeP = EDGE_URL
@@ -2660,6 +2788,14 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
   const fbP = fallbackUrl ? fetchUpstream(fallbackUrl, 6500).catch(() => null) : Promise.resolve(null);
 
   const allTasks = [play4uP, hdhubP, edgeP, directP, animeP, upP, fbP, m4uP];
+  if (waitAll) {
+    const settled = await Promise.allSettled(allTasks);
+    const merged = buildMergedResp(settled.map((x) => (x.status === 'fulfilled' ? x.value : null)));
+    if (merged) return merged;
+    return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
+  }
+
+  const isMovie = extractCtx.type !== 'tv';
   const winner = await new Promise((resolve) => {
     let pending = allTasks.length;
     let settled = false;
@@ -2691,11 +2827,11 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
         } else {
           good.push(res);
         }
-        if ((p4Success && (hdDone || mbDone)) || (hdDone && p4Done)) {
+        if ((p4Success && hdDone) || (!isMovie && p4Success && mbDone) || (hdDone && p4Done)) {
           finish();
           return;
         }
-        if (!graceTimer) graceTimer = setTimeout(finish, 250);
+        if (!graceTimer) graceTimer = setTimeout(finish, isMovie && !hdDone ? 850 : 250);
       }
       if (res && isUnreleasedResp(res)) unrel = res;
       pending -= 1;
@@ -2726,12 +2862,26 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
 const FLAGSHIP_WARM_TARGETS = [
   { type: 'tv', tmdbId: '340391', title: "Chiranjeevi's Megaverse", year: '2026', season: '1', episode: '1' },
   { type: 'movie', tmdbId: '1071289', title: 'Salaar', year: '2023' },
+  { type: 'movie', tmdbId: '770906', title: 'Salaar: Part 1 - Ceasefire', year: '2023' },
   { type: 'movie', tmdbId: '857598', title: 'Pushpa 2 - The Rule', year: '2024' },
   { type: 'movie', tmdbId: '157336', title: 'Interstellar', year: '2014' },
-  { type: 'movie', tmdbId: '579974', title: 'RRR', year: '2022' },
+  { type: 'movie', tmdbId: '801688', title: 'Kalki 2898-AD', year: '2024' },
+  { type: 'movie', tmdbId: '574475', title: 'Final Destination Bloodlines', year: '2025' },
+  { type: 'movie', tmdbId: '912649', title: 'Venom: The Last Dance', year: '2024' },
   { type: 'movie', tmdbId: '811941', title: 'Devara: Part 1', year: '2024' },
+  { type: 'movie', tmdbId: '927342', title: 'Amaran', year: '2024' },
+  { type: 'movie', tmdbId: '299534', title: 'Avengers: Endgame', year: '2019' },
+  { type: 'movie', tmdbId: '533535', title: 'Deadpool & Wolverine', year: '2024' },
+  { type: 'movie', tmdbId: '693134', title: 'Dune: Part Two', year: '2024' },
+  { type: 'movie', tmdbId: '872585', title: 'Oppenheimer', year: '2023' },
+  { type: 'movie', tmdbId: '27205', title: 'Inception', year: '2010' },
+  { type: 'movie', tmdbId: '155', title: 'The Dark Knight', year: '2008' },
+  { type: 'movie', tmdbId: '361743', title: 'Top Gun: Maverick', year: '2022' },
+  { type: 'movie', tmdbId: '579974', title: 'RRR', year: '2022' },
   { type: 'tv', tmdbId: '248064', title: 'Heart Beat', year: '2024', season: '1', episode: '1' },
   { type: 'tv', tmdbId: '332943', title: 'Part-Timers', year: '2026', season: '1', episode: '1' },
+  { type: 'tv', tmdbId: '95479', title: 'Jujutsu Kaisen', year: '2020', season: '1', episode: '1' },
+  { type: 'tv', tmdbId: '127532', title: 'Solo Leveling', year: '2024', season: '1', episode: '1' },
 ];
 
 async function warmApi2Showcase(todayIso) {
@@ -2742,7 +2892,7 @@ async function warmApi2Showcase(todayIso) {
       const items = JSON.parse(trendRes.body.toString('utf8')).results || [];
       items
         .filter((it) => it && it.id && (!it.release_date && !it.first_air_date ? true : String(it.release_date || it.first_air_date).slice(0, 10) <= todayIso))
-        .slice(0, 3)
+        .slice(0, 4)
         .forEach((it) => {
           const type = it.media_type === 'tv' || (!it.title && it.name) ? 'tv' : 'movie';
           targets.push({
@@ -2756,7 +2906,7 @@ async function warmApi2Showcase(todayIso) {
         });
     }
     const rule = PROXY_RULES.find((r) => r.prefix === '/api2/');
-    const ttl = rule?.ttl || 12 * 60 * 1000;
+    const ttl = 22 * 60 * 1000;
     const seen = new Set();
     const queue = targets.filter((t) => {
       const k = `${t.type}:${t.tmdbId}:${t.season || ''}:${t.episode || ''}`;
@@ -2764,7 +2914,7 @@ async function warmApi2Showcase(todayIso) {
       seen.add(k);
       const cacheKey = `px:/api2/:${k}`;
       const hit = apiCache.store.get(cacheKey);
-      return !hit || hit.exp < Date.now() + 4 * 60 * 1000 || !hasPlayableUrl(hit.val);
+      return !hit || hit.exp < Date.now() + 6 * 60 * 1000 || !hasPlayableUrl(hit.val);
     });
     for (const t of queue) {
       const sp = new URLSearchParams({ type: t.type, tmdb_id: t.tmdbId });
@@ -2779,10 +2929,10 @@ async function warmApi2Showcase(todayIso) {
       const upUrl = rule ? `${rule.target}?${qStr}` : '';
       const fbUrl = rule?.fallbackTarget ? `${rule.fallbackTarget}?${qStr}` : '';
       const res = await apiCache.getOrLoad(cacheKey, ttl, () =>
-        resolveApi2Sources(t, { queryStr: qStr, upstreamUrl: upUrl, fallbackUrl: fbUrl, cacheKey, ttl }),
+        resolveApi2Sources(t, { queryStr: qStr, upstreamUrl: upUrl, fallbackUrl: fbUrl, cacheKey, ttl, waitAll: true }),
       ).catch(() => null);
       if (!hasPlayableUrl(res)) apiCache.store.delete(cacheKey);
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 150));
     }
   } catch {}
 }
