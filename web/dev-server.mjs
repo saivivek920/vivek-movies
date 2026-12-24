@@ -1940,12 +1940,22 @@ const server = http.createServer(async (req, res) => {
       if (!res.writableEnded) abortUpstream();
     });
 
-    /* Instant-TTFB streaming R2 pipelining: streams initial chunk packet-by-packet (<400ms), then pipelines 256KB x2 */
+    /* Instant-TTFB streaming R2 / workers.dev pipelining: streams initial chunk packet-by-packet (<400ms), then pipelines 256KB x2 */
     const pipeParallelR2 = async (uStr) => {
       const CHUNK = 262144;
       const CONC = 2;
+      const isWrk = /\.workers\.dev\b/i.test(uStr);
+      const mkHdrs = (sByte, eByte) => ({
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+        'User-Agent': isWrk
+          ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          : UPSTREAM_UAS[0],
+        Range: `bytes=${sByte}-${eByte}`,
+        ...(isWrk ? { Referer: 'https://gamerxyt.com/' } : {}),
+      });
       const fetchChunk = async (sByte, eByte) => {
-        const hdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': UPSTREAM_UAS[0], Range: `bytes=${sByte}-${eByte}` };
+        const hdrs = mkHdrs(sByte, eByte);
         for (let t = 0; t < 4; t += 1) {
           if (finished) return null;
           try {
@@ -1974,7 +1984,7 @@ const server = http.createServer(async (req, res) => {
         return null;
       };
 
-      const firstHdrs = { Accept: '*/*', 'Accept-Encoding': 'identity', 'User-Agent': UPSTREAM_UAS[0], Range: `bytes=${reqStartByte}-${reqStartByte + CHUNK - 1}` };
+      const firstHdrs = mkHdrs(reqStartByte, reqStartByte + CHUNK - 1);
       let firstRes = null;
       for (let t = 0; t < 3 && !finished; t += 1) {
         try {
@@ -2007,10 +2017,12 @@ const server = http.createServer(async (req, res) => {
       if (/octet-stream/i.test(outCt)) {
         outCt = (/\.mkv(?:["\s?&#]|$)/i.test(decodedTarget) || /\.mkv(?:["\s;]|$)/i.test(firstCd)) ? 'video/x-matroska' : 'video/mp4';
       }
-      res.writeHead(206, {
+      const outSt = reqRangeHeader ? 206 : 200;
+      res.writeHead(outSt, {
         'content-type': outCt,
         'accept-ranges': 'bytes',
-        'content-range': `bytes ${reqStartByte}-${endByte}/${totalSize}`,
+        ...(outSt === 206 ? { 'content-range': `bytes ${reqStartByte}-${endByte}/${totalSize}` } : {}),
+        ...(dlName ? { 'content-disposition': `attachment; filename="${dlName}"` } : {}),
         'content-length': String(expectedLen),
         'access-control-allow-origin': '*',
         'cache-control': 'private, max-age=1800',
@@ -2091,7 +2103,12 @@ const server = http.createServer(async (req, res) => {
 
     const edgeUntil = (!EDGE_MODE && EDGE_URL && targetHost) ? (edgeMediaHosts.get(targetHost) || 0) : 0;
     const isInternalFf = /Lavf/i.test(String(req.headers['user-agent'] || ''));
-    const useParallelR2 = !dlName && !isInternalFf && method === 'GET' && (Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 524288)) && /r2\.cloudflarestorage\.com/i.test(targetHost || '');
+    const isWorkerTarget = /\.workers\.dev\b/i.test(targetHost || '');
+    const isR2Target = /r2\.cloudflarestorage\.com/i.test(targetHost || '');
+    const useParallelR2 = !isInternalFf && method === 'GET' && (
+      (isWorkerTarget && (!reqRangeHeader || Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 262144))) ||
+      (isR2Target && !dlName && (Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 524288)))
+    );
     if (useParallelR2) {
       void pipeParallelR2(target);
     } else if (edgeUntil > Date.now()) {
@@ -3069,10 +3086,10 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
     let settled = false;
     let unrel = null;
     const good = [];
-    let p4Done = false;
     let p4Success = false;
     let mbDone = false;
     let hdDone = false;
+    let m4Done = false;
     let graceTimer = null;
 
     const finish = () => {
@@ -3083,9 +3100,9 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
     };
     const onTask = (tag, res) => {
       if (settled) return;
-      if (tag === 'p4') p4Done = true;
       if (tag === 'mb') mbDone = true;
       if (tag === 'hd') hdDone = true;
+      if (tag === 'm4') m4Done = true;
       if (res && hasPlayableUrl(res)) {
         if (tag === 'p4' || tag === 'an') {
           p4Success = true;
@@ -3095,11 +3112,13 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
         } else {
           good.push(res);
         }
-        if ((p4Success && hdDone) || (!isMovie && p4Success && mbDone) || (hdDone && p4Done)) {
+        if ((p4Success && hdDone) || (!isMovie && p4Success && (mbDone || m4Done))) {
           finish();
           return;
         }
-        if (!graceTimer) graceTimer = setTimeout(finish, isMovie && !hdDone ? 850 : 250);
+        if (!graceTimer) {
+          graceTimer = setTimeout(finish, isMovie ? (hdDone ? 350 : 850) : (p4Success ? 300 : 1300));
+        }
       }
       if (res && isUnreleasedResp(res)) unrel = res;
       pending -= 1;

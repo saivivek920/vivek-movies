@@ -398,10 +398,10 @@ async function probeMediaRange(url, referer = '') {
       const finalUrl = res.url || url;
       const isDirectCdn = /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.(?:com|dev)/i.test(finalUrl);
       const noRefOk = isDirectCdn;
-      /* Verify workers.dev Google Drive proxies against mid-file quota limits; keep noRefOk=false since workers.dev tokens are IP-bound */
+      /* Verify workers.dev Google Drive proxies with a >=1MB Range (small 1KB probes bypass downloadQuotaExceeded) */
       if (/\.workers\.dev\b/i.test(finalUrl) && totalSize > 4 * 1024 * 1024) {
         const ctrl2 = new AbortController();
-        const t2 = setTimeout(() => ctrl2.abort(), 3500);
+        const t2 = setTimeout(() => ctrl2.abort(), 3800);
         try {
           const r2 = await fetch(finalUrl, {
             method: 'GET',
@@ -409,15 +409,27 @@ async function probeMediaRange(url, referer = '') {
             redirect: 'follow',
             headers: {
               'User-Agent': CHROME_UA,
-              'Range': 'bytes=2097152-2098175',
+              'Range': 'bytes=0-1048575',
               ...(referer ? { Referer: referer } : {}),
             },
           });
           const ct2 = String(r2.headers.get('content-type') || '').toLowerCase();
-          const b2 = Buffer.from(await r2.arrayBuffer());
-          const tx2 = b2.toString('utf8', 0, Math.min(b2.length, 256)).trimStart();
-          if (r2.status >= 400 || ct2.includes('json') || ct2.includes('text/html') || (/^[{<]/.test(tx2) && /quota|"error":|exceeded/i.test(tx2))) {
+          if (r2.status >= 400 || ct2.includes('json') || ct2.includes('text/html')) {
+            try { await r2.body?.cancel(); } catch {}
             return { ok: false, status: r2.status || 403 };
+          }
+          const reader = r2.body?.getReader?.();
+          let firstChunk = '';
+          if (reader) {
+            try {
+              const { value } = await reader.read();
+              if (value) firstChunk = Buffer.from(value).toString('utf8', 0, Math.min(value.length, 256)).trimStart();
+            } finally {
+              try { await reader.cancel(); } catch {}
+            }
+          }
+          if (/^[{<]/.test(firstChunk) && /quota|"error":|exceeded|access denied/i.test(firstChunk)) {
+            return { ok: false, status: 403 };
           }
         } catch {
           return { ok: false };
