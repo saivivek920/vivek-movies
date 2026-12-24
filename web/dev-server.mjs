@@ -1876,6 +1876,7 @@ const server = http.createServer(async (req, res) => {
       }
       const isEdgeHop = Boolean(EDGE_URL && uStr.startsWith(EDGE_URL));
       const isR2Host = /r2\.cloudflarestorage\.com/i.test(u.hostname);
+      const isNoRefHost = isR2Host || /hakunaymatata\.com|pixeldrain\.(?:com|dev)/i.test(u.hostname);
       const isWorkerHost = /\.workers\.dev\b/i.test(u.hostname);
       const ua = UPSTREAM_UAS[uaIdx % UPSTREAM_UAS.length];
       uaIdx += 1;
@@ -1884,7 +1885,7 @@ const server = http.createServer(async (req, res) => {
         'Accept-Encoding': 'identity',
         'User-Agent': ua,
       };
-      if (!isEdgeHop && !isR2Host && !isWorkerHost) {
+      if (!isEdgeHop && !isNoRefHost && !isWorkerHost) {
         upHdrs.Referer = refPool[refIdx % refPool.length];
       } else if (!isEdgeHop && isWorkerHost) {
         upHdrs.Referer = 'https://gamerxyt.com/';
