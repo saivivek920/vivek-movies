@@ -1452,9 +1452,7 @@ function sidKey(sid, h) {
   return crypto.createHash('md5').update(`${sid}:${h}`).digest('hex').slice(0, 8);
 }
 
-const edgeMediaHosts = new Map([
-  ['bcdnxw.hakunaymatata.com', Date.now() + 24 * 3600 * 1000],
-]);
+const edgeMediaHosts = new Map();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -1465,7 +1463,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  /* Authenticated Regional Edge Relay endpoints (invoked by primary Render server via X-VC-Edge HMAC) */
+  /* Authenticated Regional Edge Relay endpoints (invoked by primary server via X-VC-Edge HMAC) */
   if (url.pathname === '/api/edge/extract') {
     if (!verifyEdgeHeader(req)) {
       sendJsonError(req, res, 403, 'unauthorized');
@@ -1488,7 +1486,14 @@ const server = http.createServer(async (req, res) => {
       const p1 = resolveDirectMovieBox(eCtx).catch(() => null);
       const p2 = fetchWithRetry(`${UP}/api/cinemaos-extract?${sp.toString()}`, 6500).catch(() => null);
       const p3 = resolveM4uVcloud(eCtx).catch(() => null);
-      Promise.allSettled([p1, p3, p2]).then((settled) => {
+      const p4 = eCtx.type === 'tv'
+        ? resolveAnimeWorldStreams(eCtx, { signHlsUrl, signHlsSubUrl })
+            .then((r) => (r?.sources?.length
+              ? { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from(JSON.stringify({ done: true, found: true, sources: r.sources })) }
+              : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+      Promise.allSettled([p4, p1, p3, p2]).then((settled) => {
         const merged = buildMergedResp(settled.map((x) => (x.status === 'fulfilled' ? x.value : null)));
         if (merged && hasUrls(merged)) {
           apiCache.store.set(edgeKey, { val: merged, exp: Date.now() + 45 * 60 * 1000 });
@@ -1500,12 +1505,13 @@ const server = http.createServer(async (req, res) => {
         let r1 = null;
         let r2 = null;
         let r3 = null;
+        let r4 = null;
         let graceTimer = null;
         const finish = () => {
           if (settled) return;
           settled = true;
           clearTimeout(graceTimer);
-          resolve(buildMergedResp([r1, r3, r2]) || null);
+          resolve(buildMergedResp([r4, r1, r3, r2]) || null);
         };
         p1.then((r) => {
           if (isUnrel(r)) {
@@ -1515,7 +1521,7 @@ const server = http.createServer(async (req, res) => {
           if (hasUrls(r)) r1 = r;
           done += 1;
           if (!settled) {
-            if (done >= 3 || (r1 && done >= 2)) finish();
+            if (done >= 4 || (r1 && done >= 2)) finish();
             else if (r1 && !graceTimer) graceTimer = setTimeout(finish, 300);
           }
         });
@@ -1523,7 +1529,7 @@ const server = http.createServer(async (req, res) => {
           if (hasUrls(r)) r3 = r;
           done += 1;
           if (!settled) {
-            if (done >= 3 || (r1 && r3)) finish();
+            if (done >= 4 || (r1 && r3)) finish();
             else if (r3 && !graceTimer) graceTimer = setTimeout(finish, 600);
           }
         });
@@ -1531,8 +1537,16 @@ const server = http.createServer(async (req, res) => {
           if (hasUrls(r)) r2 = r;
           done += 1;
           if (!settled) {
-            if (done >= 3) finish();
+            if (done >= 4) finish();
             else if (r2 && !graceTimer) graceTimer = setTimeout(finish, 1800);
+          }
+        });
+        p4.then((r) => {
+          if (hasUrls(r)) r4 = r;
+          done += 1;
+          if (!settled) {
+            if (done >= 4) finish();
+            else if (r4 && !graceTimer) graceTimer = setTimeout(finish, 400);
           }
         });
       });
@@ -3133,7 +3147,8 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
           return;
         }
         if (!graceTimer) {
-          graceTimer = setTimeout(finish, isMovie ? (hdDone ? 350 : 850) : (p4Success ? 300 : 1300));
+          const waitMs = p4Success ? (isMovie ? (hdDone ? 350 : 850) : 300) : 2200;
+          graceTimer = setTimeout(finish, waitMs);
         }
       }
       if (res && isUnreleasedResp(res)) unrel = res;
