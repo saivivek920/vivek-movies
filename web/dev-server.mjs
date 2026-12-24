@@ -601,6 +601,12 @@ async function getMbCookie() {
 function buildTitleMatcher(searchTitle, altTitle = '') {
   const NUM_WORDS = { zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10', ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
   const STOP_WORDS = new Set(['the', 'a', 'an', 'of', 'part', 'and', 'in', 'on', 'at', 'to', 'for', 'with', 'vol', 'volume', 'chapter', 'movie', 'film']);
+  const EDITION_NOISE = new Set([
+    'extended', 'uncut', 'unrated', 'remastered', 'directors', 'director', 'cut', 'edition',
+    'special', 'imax', 'encore', 'clean', 'dub', 'dubbed', 'org', 'orig', 'original',
+    'hindi', 'english', 'tamil', 'telugu', 'malayalam', 'kannada', 'bengali', 'japanese', 'korean',
+    'audio', 'dual', 'multi', 'full', 'netflix', 'amazon', 'paramount', 'hbo', 'series', 'season',
+  ]);
   const cleanStr = (s) => {
     const collapsed = String(s || '')
       .toLowerCase()
@@ -629,14 +635,18 @@ function buildTitleMatcher(searchTitle, altTitle = '') {
     if (!tgtSig.digits.length && candSig.digits.some((d) => Number(d) >= 2 && Number(d) <= 9)) {
       return -1;
     }
+    if (candSig.norm === tgtSig.norm) return 150;
+    if (candSig.words.join('') === tgtSig.words.join('')) return 145;
     const coreNeed = tgtSig.core;
-    if (!coreNeed.length) return candSig.norm === tgtSig.norm ? 140 : -1;
+    if (!coreNeed.length) return -1;
     let cursor = -1;
+    let firstIdx = -1;
     let matched = 0;
     let exactOrder = true;
     for (const w of coreNeed) {
       const idx = candSig.words.indexOf(w, cursor + 1);
       if (idx !== -1) {
+        if (firstIdx === -1) firstIdx = idx;
         cursor = idx;
         matched += 1;
       } else if (candSig.words.includes(w)) {
@@ -647,10 +657,21 @@ function buildTitleMatcher(searchTitle, altTitle = '') {
     const minNeeded = coreNeed.length <= 3 ? coreNeed.length : Math.ceil(coreNeed.length * 0.75);
     if (matched < minNeeded) return -1;
     if (coreNeed.length >= 2 && matched < coreNeed.length && !candSig.words.includes(coreNeed[0])) return -1;
-    if (candSig.norm === tgtSig.norm) return 150;
-    if (candSig.words.join('') === tgtSig.words.join('')) return 145;
-    if (matched === coreNeed.length) return 115;
-    return 85;
+
+    /* Reject unrelated titles that add extra non-edition content words ("Rivals of Amziah King", "Dune: Prophecy", "Frisco King") */
+    const extraCand = candSig.core.filter((w) => !coreNeed.includes(w) && !EDITION_NOISE.has(w));
+    if (coreNeed.length <= 2) {
+      if (extraCand.length > 0) return -1;
+    } else {
+      const leadingExtra = firstIdx > 0
+        ? candSig.words.slice(0, firstIdx).some((w) => !/^\d+$/.test(w) && !STOP_WORDS.has(w) && !EDITION_NOISE.has(w))
+        : false;
+      if (leadingExtra || extraCand.length > 1) return -1;
+    }
+
+    if (matched === coreNeed.length && extraCand.length === 0) return 115;
+    if (matched === coreNeed.length) return 90;
+    return 80;
   };
   const targetSigs = [extractSignature(cleanStr(searchTitle))];
   if (altTitle) {
@@ -1274,6 +1295,8 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
           .replace(/&#\d+;/g, ' ');
         if (/\b(special\s*look|trailer|teaser|recap|before\s*seeing)\b/i.test(rawT)) return { p, rawT, sc: -999 };
         if (/\bencore\b/i.test(rawT) && !/\bencore\b/i.test(searchTitle)) return { p, rawT, sc: -999 };
+        if (kind === 'movie' && /\b(?:season\s*\d+|s\d{1,2}\s*(?:-|to|\u2013)\s*s?\d{1,2}|all\s+episodes|web[\s-]*series|tv[\s-]*series)\b/i.test(rawT)) return { p, rawT, sc: -999 };
+        if (kind === 'tv' && /\bfull[\s-]*movie\b/i.test(rawT) && !/\b(?:season\s*\d+|s\d{1,2})\b/i.test(rawT)) return { p, rawT, sc: -999 };
         const stripped = rawT
           .replace(/\[[^\]]*\]/g, ' ')
           .replace(/\((?:19|20)\d{2}(?:\s*[-\u2013]\s*(?:19|20)\d{2})?\)/g, ' ');

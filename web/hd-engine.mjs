@@ -216,73 +216,150 @@ export async function get4kCatalogPage({ page = 1, limit = 24, type = '', q = ''
   };
 }
 
+const HD_NOISE_WORDS = new Set([
+  'the', 'a', 'an', 'of', 'and', 'in', 'on', 'at', 'to', 'for', 'with',
+  'part', 'vol', 'volume', 'chapter', 'edition', 'extended', 'uncut',
+  'unrated', 'remastered', 'directors', 'director', 'cut', 'imax',
+  'special', 'encore', 're', 'release', 'full', 'movie', 'film', 'series',
+]);
+
+function buildHdTargets(title = '', altTitle = '') {
+  const raw = String(title || '').trim();
+  const colonIdx = raw.indexOf(':');
+  let mainSub = '';
+  if (colonIdx > 0) {
+    const afterColon = raw.slice(colonIdx + 1).trim();
+    /* Never collapse numbered/part/chapter/season sequels (e.g., "Dune: Part Three" -> "Dune") */
+    if (!/\b(?:part|vol(?:ume)?|chapter|season|book|act|episode|s\d+)\b|\b(?:\d+|i{1,3}|iv|v|vi)\b/i.test(afterColon)) {
+      mainSub = raw.slice(0, colonIdx).trim();
+    }
+  }
+  const extraAliases = [];
+  if (/^heart\s*beats?$/i.test(raw)) {
+    extraAliases.push('heartbeats pyaar aur armaan', 'heartbeats');
+  }
+  return [normTitleTokens(raw), normTitleTokens(altTitle), normTitleTokens(mainSub), ...extraAliases]
+    .filter((x, i, a) => x.length >= 2 && a.indexOf(x) === i);
+}
+
+function scoreHdTitleAgainstTarget(entryBase, targetBase, { fullTitle = '', entryYear = 0, reqYear = 0, isPrimary = true } = {}) {
+  if (!entryBase || !targetBase) return -1;
+  if (entryBase === targetBase) return isPrimary ? 110 : 100;
+  const eWords = entryBase.split(' ').filter(Boolean);
+  const tWords = targetBase.split(' ').filter(Boolean);
+  const eDigits = eWords.filter((w) => /^\d+$/.test(w));
+  const tDigits = tWords.filter((w) => /^\d+$/.test(w));
+  for (const d of tDigits) {
+    if (!eDigits.includes(d)) return -1;
+  }
+  if (!tDigits.length && eDigits.some((d) => Number(d) >= 2 && Number(d) <= 9)) return -1;
+  const eCore = eWords.filter((w) => !HD_NOISE_WORDS.has(w) && !/^\d+$/.test(w) && w.length >= 2);
+  const tCore = tWords.filter((w) => !HD_NOISE_WORDS.has(w) && !/^\d+$/.test(w) && w.length >= 2);
+  if (!eCore.length || !tCore.length) return -1;
+
+  let cursor = -1;
+  for (const w of tCore) {
+    const idx = eCore.indexOf(w, cursor + 1);
+    if (idx === -1) return -1;
+    cursor = idx;
+  }
+  const extraCand = eCore.filter((w) => !tCore.includes(w));
+  /* Short 1-2 core word titles ("King", "Dune", "The King") must have ZERO extra content words */
+  if (tCore.length <= 2) {
+    if (extraCand.length > 0) return -1;
+    /* Without exact base match, require year match if both sides have years */
+    if (reqYear >= 1900 && entryYear === 0 && !isPrimary) return -1;
+    return isPrimary ? 96 : 86;
+  }
+  /* Longer titles only tolerate at most 1 trailing subtitle token when prefix aligns and year matches */
+  if (extraCand.length === 0) return isPrimary ? 96 : 86;
+  if (extraCand.length === 1 && eCore.slice(0, tCore.length).every((w, i) => w === tCore[i])) {
+    if (reqYear >= 1900 && entryYear >= 1900 && Math.abs(reqYear - entryYear) <= 1) return 68;
+    if (/\b(?:imax|encore|re-?release)\b/i.test(fullTitle)) return 64;
+  }
+  return -1;
+}
+
+function filterAndScoreHdEntries(entries, { targets, isTv, reqYear, reqSeason }) {
+  return entries
+    .map((item) => {
+      /* Enforce strict Movie vs TV isolation so "Dune (1984)" never matches "Dune: Prophecy (Season 1)" */
+      if (!isTv && (item.isTv || item.season > 0)) return { item, sc: -999 };
+      if (isTv && !item.isTv && item.season === 0) return { item, sc: -999 };
+
+      let bestTitleSc = -1;
+      targets.forEach((t, idx) => {
+        const s = scoreHdTitleAgainstTarget(item.base, t, {
+          fullTitle: item.fullTitle,
+          entryYear: item.year,
+          reqYear,
+          isPrimary: idx === 0,
+        });
+        if (s > bestTitleSc) bestTitleSc = s;
+      });
+      if (bestTitleSc < 0) return { item, sc: -999 };
+
+      let sc = bestTitleSc;
+      if (isTv && item.season > 0) {
+        if (item.season === reqSeason) sc += 30;
+        else return { item, sc: -999 };
+      }
+      if (reqYear >= 1900 && item.year >= 1900) {
+        const diff = Math.abs(reqYear - item.year);
+        const isReRelease = /\b(?:encore|re-?release|imax)\b/i.test(item.fullTitle);
+        if (!isTv) {
+          if (diff > 1 && !(isReRelease && item.year >= reqYear)) return { item, sc: -999 };
+          if (diff === 0) sc += 35;
+          else if (diff === 1 && !/\bencore\b/i.test(item.fullTitle)) sc += 15;
+        } else {
+          if (item.year < reqYear - 2) return { item, sc: -999 };
+          if (diff <= 1) sc += 25;
+        }
+      }
+      if (item.has4k) sc += 8;
+      if (/\bhdtc|pre-?hd|cam|hdts\b/i.test(item.fullTitle)) sc -= 12;
+      return { item, sc };
+    })
+    .filter((x) => x.sc >= 60)
+    .sort((a, b) => b.sc - a.sc)
+    .map((x) => x.item);
+}
+
 export function lookupHdCatalog({ title = '', altTitle = '', year = 0, type = 'movie', season = 1 }) {
   loadCatalogIndex();
   const isTv = type === 'tv';
   const reqYear = Number(String(year || '').slice(0, 4)) || 0;
   const reqSeason = Number(season) || 1;
-  const mainSub = String(title || '').includes(':') ? String(title).split(':')[0].trim() : '';
-  const extraAliases = [];
-  if (/^heart\s*beats?$/i.test(String(title || '').trim())) {
-    extraAliases.push('heartbeats pyaar aur armaan', 'heartbeats');
-  }
-  const targets = [normTitleTokens(title), normTitleTokens(altTitle), normTitleTokens(mainSub), ...extraAliases].filter((x, i, a) => x.length >= 2 && a.indexOf(x) === i);
+  const targets = buildHdTargets(title, altTitle);
   if (!targets.length) return [];
 
   const candidates = [];
   const seen = new Set();
   for (const t of targets) {
     for (const item of hdExactMap.get(t) || []) {
-      if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push({ item, baseScore: t === targets[0] ? 100 : 92 }); }
+      if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push(item); }
     }
     if (isTv) {
       for (const item of hdExactMap.get(`${t} season ${reqSeason}`) || []) {
-        if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push({ item, baseScore: 120 }); }
+        if (!seen.has(item.slug)) { seen.add(item.slug); candidates.push(item); }
       }
     }
   }
 
-  /* Prefix / token subset search if exact clean title didn't hit or lacks a 4K variant */
-  const has4kCand = candidates.some((c) => c.item.has4k);
+  /* Tight fallback scan only when exact title hits lack a 4K variant or had zero hits */
+  const has4kCand = candidates.some((item) => item.has4k);
   if (!candidates.length || !has4kCand) {
-    for (const t of targets) {
-      const words = t.split(' ').filter((w) => w.length >= 2 || /^\d+$/.test(w));
-      if (!words.length) continue;
-      for (const item of hdCatalogRows) {
-        if (seen.has(item.slug) || !item.base) continue;
-        if (candidates.length && !item.has4k) continue;
-        const startsPref = item.base === t || item.base.startsWith(t + ' ');
-        const subsetOk = words.length >= 2 && words.every((w) => item.tokens.includes(w)) && Math.abs(item.tokens.length - words.length) <= 4;
-        if (startsPref || subsetOk) {
-          seen.add(item.slug);
-          candidates.push({ item, baseScore: startsPref ? 85 : 68 - Math.abs(item.tokens.length - words.length) * 6 });
-        }
+    for (const item of hdCatalogRows) {
+      if (seen.has(item.slug) || !item.base) continue;
+      if (candidates.length && !item.has4k) continue;
+      if (targets.some((t) => scoreHdTitleAgainstTarget(item.base, t, { fullTitle: item.fullTitle, entryYear: item.year, reqYear }) >= 0)) {
+        seen.add(item.slug);
+        candidates.push(item);
       }
     }
   }
 
-  const scored = candidates
-    .map(({ item, baseScore }) => {
-      let sc = baseScore;
-      if (isTv !== item.isTv && !(isTv && item.season > 0)) sc -= 45;
-      if (isTv && item.season > 0) {
-        if (item.season === reqSeason) sc += 30;
-        else sc -= 60;
-      }
-      if (reqYear >= 1900 && item.year >= 1900) {
-        const diff = Math.abs(reqYear - item.year);
-        if (diff === 0) sc += 35;
-        else if (diff === 1 && /\bencore\b/i.test(item.fullTitle) === false) sc += 15;
-        else if (diff > 1 && !/\bencore\b/i.test(item.fullTitle)) sc -= 75;
-      }
-      if (item.has4k) sc += 8;
-      if (/\bhdtc|pre-?hd|cam|hdts\b/i.test(item.fullTitle)) sc -= 12;
-      return { item, sc };
-    })
-    .filter((x) => x.sc >= 40)
-    .sort((a, b) => b.sc - a.sc);
-
-  return scored.map((x) => x.item);
+  return filterAndScoreHdEntries(candidates, { targets, isTv, reqYear, reqSeason });
 }
 
 export function checkHas4kForTitles(items = []) {
@@ -290,40 +367,24 @@ export function checkHas4kForTitles(items = []) {
   const out = {};
   for (const it of items) {
     if (!it || !it.id) continue;
-    const rawT = String(it.title || '');
-    const mainSub = rawT.includes(':') ? rawT.split(':')[0].trim() : '';
-    const targets = [
-      normTitleTokens(rawT),
-      normTitleTokens(it.originalTitle || ''),
-      normTitleTokens(mainSub),
-    ].filter((x, i, a) => x.length >= 2 && a.indexOf(x) === i);
+    const targets = buildHdTargets(it.title || '', it.originalTitle || '');
     const y = Number(String(it.year || '').slice(0, 4)) || 0;
     const isTv = it.type === 'tv';
-    let matched = false;
+    let pool = [];
     for (const t of targets) {
-      let list = hd4kExactMap.get(t);
-      if ((!list || !list.length) && t.split(' ').length >= 2) {
-        const words = t.split(' ').filter((w) => w.length >= 2 || /^\d+$/.test(w));
-        list = [];
-        for (const [k, entries] of hd4kExactMap.entries()) {
-          if (k.startsWith(t + ' ') || (words.length >= 2 && words.every((w) => k.split(' ').includes(w)))) {
-            list.push(...entries);
-          }
-        }
-      }
-      if (!list || !list.length) continue;
-      for (const entry of list) {
-        if (isTv && !entry.isTv && !entry.season) continue;
-        if (!isTv && entry.isTv) continue;
-        if (y >= 1900 && entry.year >= 1900 && Math.abs(y - entry.year) > 1) {
-          if (!/\bencore|re-?release|imax\b/i.test(entry.fullTitle)) continue;
-        }
-        matched = true;
-        break;
-      }
-      if (matched) break;
+      const exact4k = hd4kExactMap.get(t);
+      if (exact4k && exact4k.length) pool.push(...exact4k);
     }
-    if (matched) out[String(it.id)] = '4K';
+    if (!pool.length) {
+      for (const [k, entries] of hd4kExactMap.entries()) {
+        if (targets.some((t) => scoreHdTitleAgainstTarget(k, t, { reqYear: y }) >= 0)) {
+          pool.push(...entries);
+        }
+      }
+    }
+    if (filterAndScoreHdEntries(pool, { targets, isTv, reqYear: y, reqSeason: 1 }).length > 0) {
+      out[String(it.id)] = '4K';
+    }
   }
   return out;
 }
@@ -707,14 +768,37 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
       const sr = await fetchText(`${HDHUB_ORIGIN}/?s=${encodeURIComponent(ctx.title)}`, { timeoutMs: 6500 });
       if (sr.status === 200) {
         const liveMatches = [];
+        const targets = buildHdTargets(ctx.title, ctx.originalTitle);
+        const reqYear = Number(String(ctx.year || '').slice(0, 4)) || 0;
+        const seenSl = new Set();
         for (const m of sr.text.matchAll(/<a[^>]+href="https?:\/\/[^/]+\/([a-z0-9-]+)\/"[^>]*>([\s\S]*?)<\/a>/gi)) {
           const sl = m[1];
           const t = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-          if (t.length > 8 && !sl.startsWith('category') && !sl.startsWith('page')) {
-            liveMatches.push({ slug: sl, fullTitle: t, year: 0, has4k: /4k|2160p/i.test(t) });
+          if (t.length > 8 && !seenSl.has(sl) && !sl.startsWith('category') && !sl.startsWith('page') && !sl.startsWith('tag')) {
+            seenSl.add(sl);
+            const base = normTitleTokens(cleanHdIndexTitle(t));
+            const ym = t.match(/\b((?:19|20)\d{2})\b/);
+            const isTvRow = /\b(?:season|episode|series|s0?\d+)\b/i.test(t);
+            const sm = t.match(/\bseason\s*[-_. ]?(\d+)/i);
+            liveMatches.push({
+              slug: sl,
+              fullTitle: t,
+              year: ym ? Number(ym[1]) : 0,
+              has4k: /4k|2160p/i.test(t),
+              base,
+              isTv: isTvRow,
+              season: sm ? Number(sm[1]) : 0,
+              tokens: base ? base.split(' ') : [],
+            });
           }
         }
-        if (liveMatches.length) candidates = liveMatches.slice(0, 2);
+        const filtered = filterAndScoreHdEntries(liveMatches, {
+          targets,
+          isTv: kind === 'tv',
+          reqYear,
+          reqSeason: Number(ctx.season) || 1,
+        });
+        if (filtered.length) candidates = filtered.slice(0, 2);
       }
     } catch {}
   }
@@ -1147,12 +1231,23 @@ export async function resolveAnimeWorldStreams(ctx, { signHlsUrl, signHlsSubUrl 
       timeoutMs: 4500,
     }).catch(() => null);
     if (!sRes || sRes.status !== 200) return null;
-    const seriesM = sRes.text.match(/href="(https?:\/\/watchanimeworld\.one\/series\/[^"]+)"/i);
-    if (!seriesM) return null;
-    const foundSlug = seriesM[1].replace(/\/+$/, '').split('/').pop();
-    if (!foundSlug || foundSlug === slug) return null;
-    epRes = await fetchText(`${ANIMEWORLD_ORIGIN}/episode/${foundSlug}-${se}x${ep}/`, {
-      headers: { Referer: seriesM[1] },
+    const tgtNorm = normTitleTokens(ctx.title);
+    let bestSeries = null;
+    let bestSc = -1;
+    for (const m of sRes.text.matchAll(/href="(https?:\/\/watchanimeworld\.one\/series\/([^"/]+)\/?)"/gi)) {
+      const fUrl = m[1];
+      const fSlug = m[2];
+      if (!fSlug || fSlug === slug) continue;
+      const candNorm = normTitleTokens(fSlug.replace(/-/g, ' '));
+      const sc = scoreHdTitleAgainstTarget(candNorm, tgtNorm, { isPrimary: true });
+      if (sc > bestSc) {
+        bestSc = sc;
+        bestSeries = { url: fUrl, slug: fSlug };
+      }
+    }
+    if (!bestSeries || bestSc < 80) return null;
+    epRes = await fetchText(`${ANIMEWORLD_ORIGIN}/episode/${bestSeries.slug}-${se}x${ep}/`, {
+      headers: { Referer: bestSeries.url },
       timeoutMs: 4500,
     }).catch(() => null);
   }
