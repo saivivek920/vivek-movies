@@ -604,17 +604,22 @@ export async function resolveGamerxytOrHubcloud(hubUrl, { episode = 0 } = {}) {
   const cands = [];
   const seen = new Set();
   const pushCand = (u, priority) => {
-    const clean = String(u || '').replace(/&amp;/g, '&').trim();
-    if (!clean || !clean.startsWith('https://') || seen.has(clean)) return;
-    if (/googleusercontent\.com\/pw\/|hubcloud\.[^/]+\/drive\/admin|hubcloud\.[^/]+\/drive\/zd\/|hubcloud\.[^/]+\/tg\/|t\.me\/|tinyurl|snvhost|one\.one\.one\.one/i.test(clean)) return;
+    let clean = String(u || '').replace(/&amp;/g, '&').trim();
+    if (!clean || !clean.startsWith('https://')) return;
+    if (/googleusercontent\.com\/pw\/|hubcloud\.[^/]+\/drive\/admin|hubcloud\.[^/]+\/drive\/zd\/|hubcloud\.[^/]+\/tg\/|t\.me\/|tinyurl|snvhost|one\.one\.one\.one|pixeldrain\.(?:com|dev)\/(?:u|api\/file)\/negn6f\b/i.test(clean)) return;
+    const pdM = clean.match(/^https?:\/\/pixeldrain\.(com|dev)\/(?:u|api\/file)\/([A-Za-z0-9]+)/i);
+    if (pdM) {
+      clean = `https://pixeldrain.${pdM[1].toLowerCase()}/api/file/${pdM[2]}?download`;
+    }
+    if (seen.has(clean)) return;
     seen.add(clean);
     cands.push({ url: clean, priority });
   };
-  for (const m of lastHtml.matchAll(/href="(https:\/\/[^"]+)"/gi)) {
-    const u = m[1];
+  for (const m of lastHtml.matchAll(/https:\/\/[^\s"'<>\\),;`]+/gi)) {
+    const u = m[0];
     if (/r2\.cloudflarestorage\.com/i.test(u)) pushCand(u, 100);
     else if (/\.r2\.dev\b/i.test(u)) pushCand(u, 95);
-    else if (/pixeldrain\.com\/(?:u|api\/file)\//i.test(u)) pushCand(u, 85);
+    else if (/pixeldrain\.(?:com|dev)\/(?:u|api\/file)\//i.test(u)) pushCand(u, 85);
     else if (/\.mkv|\.mp4/i.test(u) && !/workers\.dev/i.test(u)) pushCand(u, 80);
     else if (/workers\.dev/i.test(u)) pushCand(u, 40);
   }
@@ -781,7 +786,7 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
   const resolvedGroups = await Promise.all(
     dlPool.map(async (entry) => {
       const cands = await resolveDownloadEntry(entry.url, { episode: kind === 'tv' ? epNum : 0 }).catch(() => []);
-      for (const cUrl of cands.slice(0, 4)) {
+      for (const cUrl of cands.slice(0, 6)) {
         const probe = await probeMediaRange(cUrl, 'https://gamerxyt.com/');
         if (probe.ok) {
           const fname = decodeURIComponent(probe.url.split('/').pop()?.split('?')[0] || '');

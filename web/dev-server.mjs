@@ -815,32 +815,97 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   const mbCookie = await mbCookieP;
 
   let dubs = [];
-  for (let dTry = 0; dTry < 2; dTry += 1) {
+  const recItems = [];
+  const hdrWithCookie = { ...baseHeaders, ...(mbCookie ? { Cookie: mbCookie } : {}) };
+  const [webDetR, recR] = await Promise.all([
+    mbRequest(`${H5}/wefeed-h5-bff/web/subject/detail?detailPath=${encodeURIComponent(hit.detailPath)}`, {
+      headers: hdrWithCookie,
+      timeoutMs: 4200,
+    }).catch(() => null),
+    mbRequest(`${H5_API}/wefeed-h5api-bff/subject/detail-rec?subjectId=${encodeURIComponent(hit.subjectId)}&page=1&perPage=24`, {
+      headers: hdrWithCookie,
+      timeoutMs: 4200,
+    }).catch(() => null),
+  ]);
+  if (webDetR && webDetR.status === 200) {
     try {
-      const detRes = await mbRequest(`${H5_API}/wefeed-h5api-bff/detail?detailPath=${encodeURIComponent(hit.detailPath)}`, {
-        headers: baseHeaders,
-        timeoutMs: 4500,
-      });
-      if (detRes.status === 200) {
-        const detJson = JSON.parse(detRes.body.toString('utf8'));
-        const subj = detJson?.data?.subject;
-        const subjDur = Number(subj?.duration) || 0;
-        if (kind === 'movie' && targetRuntimeMin >= 60 && subjDur > 0) {
-          const diffRatio = Math.abs(subjDur / 60 - targetRuntimeMin) / targetRuntimeMin;
-          if (diffRatio > 0.30) return null;
-        }
-        dubs = subj?.dubs || [];
-        break;
+      const detJson = JSON.parse(webDetR.body.toString('utf8'));
+      const subj = detJson?.data?.subject;
+      const subjDur = Number(subj?.duration) || 0;
+      if (kind === 'movie' && targetRuntimeMin >= 60 && subjDur > 0) {
+        const diffRatio = Math.abs(subjDur / 60 - targetRuntimeMin) / targetRuntimeMin;
+        if (diffRatio > 0.30) return null;
       }
+      if (Array.isArray(subj?.dubs) && subj.dubs.length) dubs = subj.dubs;
     } catch {
-      /* retry once */
+      /* ignore parse error */
     }
   }
-  if (!Array.isArray(dubs) || !dubs.length) {
-    dubs = Array.isArray(hit.dubs) && hit.dubs.length
-      ? hit.dubs
-      : [{ subjectId: hit.subjectId, lanName: 'Original Audio', detailPath: hit.detailPath }];
+  if (recR && recR.status === 200) {
+    try {
+      const rj = JSON.parse(recR.body.toString('utf8'));
+      if (Array.isArray(rj?.data?.items)) recItems.push(...rj.data.items);
+    } catch {}
   }
+
+  const stripDubAndSeason = (raw) =>
+    cleanStr(
+      String(raw || '')
+        .replace(/[\[(][^\]\)]*(?:hindi|telugu|tamil|malayalam|kannada|bengali|marathi|english|japanese|korean|spanish|french|arabic|dub(?:bed)?)[^\]\)]*[\])]/gi, ' ')
+        .replace(/\bS\d{1,2}\s*-\s*S\d{1,2}\b/gi, ' ')
+        .replace(/\b(?:season|s)\s*\d+\b/gi, ' ')
+        .replace(/\b(?:hindi|telugu|tamil|malayalam|kannada)\s*$/i, ' '),
+    );
+  const extractDubLang = (raw) => {
+    const m = String(raw || '').match(/(?:\[|\(|\b)(Hindi|Telugu|Tamil|Malayalam|Kannada|Bengali|Marathi|English|Japanese|Korean)(?:\s*dub)?(?:\]|\)|\b)/i);
+    return m ? `${m[1][0].toUpperCase()}${m[1].slice(1).toLowerCase()} dub` : '';
+  };
+  const hitBase = stripDubAndSeason(hit.title || searchTitle);
+  const findMatchingSiblings = (pool) =>
+    pool.filter((x) => {
+      if (!x || !x.subjectId || !x.detailPath || String(x.subjectId) === String(hit.subjectId)) return false;
+      if (!extractDubLang(x.title)) return false;
+      return stripDubAndSeason(x.title) === hitBase;
+    });
+
+  if (!dubs.length && Array.isArray(hit.dubs) && hit.dubs.length) {
+    dubs = [...hit.dubs];
+  }
+  let sibHits = findMatchingSiblings([...scored.map((s) => s.it), ...recItems]);
+  /* One-hop detail-rec on first dubbed sibling discovers additional regional dubs (e.g. Tamil/Malayalam linked off Telugu) */
+  if (sibHits.length > 0 && sibHits.length < 4) {
+    const probeSib = sibHits.find((x) => /telugu|hindi/i.test(String(x.title || ''))) || sibHits[0];
+    const rec2R = await mbRequest(
+      `${H5_API}/wefeed-h5api-bff/subject/detail-rec?subjectId=${encodeURIComponent(probeSib.subjectId)}&page=1&perPage=24`,
+      { headers: hdrWithCookie, timeoutMs: 2600 },
+    ).catch(() => null);
+    if (rec2R && rec2R.status === 200) {
+      try {
+        const rj2 = JSON.parse(rec2R.body.toString('utf8'));
+        if (Array.isArray(rj2?.data?.items)) {
+          sibHits = findMatchingSiblings([...sibHits, ...rj2.data.items]);
+        }
+      } catch {}
+    }
+  }
+
+  const seenDubSid = new Set();
+  const mergedDubs = [];
+  const pushDub = (d) => {
+    const sid = String(d?.subjectId || '');
+    if (!sid || seenDubSid.has(sid)) return;
+    seenDubSid.add(sid);
+    if (d.detailPath && !sidDetailMap.has(sid)) sidDetailMap.set(sid, d.detailPath);
+    mergedDubs.push(d);
+  };
+  for (const d of dubs) pushDub(d);
+  if (!seenDubSid.has(String(hit.subjectId))) {
+    pushDub({ subjectId: hit.subjectId, lanName: 'Original Audio', detailPath: hit.detailPath });
+  }
+  for (const sib of sibHits) {
+    pushDub({ subjectId: sib.subjectId, lanName: extractDubLang(sib.title) || 'Dub', detailPath: sib.detailPath });
+  }
+  dubs = mergedDubs;
 
   /* Keep Original Audio + genuine dubbed tracks in priority order */
   const dubRank = (name) => {
@@ -1057,7 +1122,7 @@ async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/', { e
   if (/hubcloud\.|hubdrive\./i.test(vUrl)) {
     const hubs = await resolveGamerxytOrHubcloud(vUrl, { episode }).catch(() => []);
     for (const u of hubs) {
-      if (/r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.com/i.test(u)) {
+      if (/r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.(?:com|dev)/i.test(u)) {
         resUrls.push({ url: u, labelTxt: 'HubCloud R2', score: 100 });
       }
     }
@@ -1453,6 +1518,7 @@ function sidKey(sid, h) {
 }
 
 const edgeMediaHosts = new Map();
+const edgeHlsHosts = new Map();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -1691,7 +1757,7 @@ const server = http.createServer(async (req, res) => {
       !dlName &&
       !wantRemuxMp4 &&
       isNativeExtPlayer &&
-      /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.com/i.test(targetHost)
+      /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.(?:com|dev)/i.test(targetHost)
     ) {
       res.writeHead(302, {
         location: target,
@@ -1844,9 +1910,10 @@ const server = http.createServer(async (req, res) => {
             pipeFrom(new URL(upRes.headers.location, uStr).toString(), refIdx, redirLeft - 1, resumeOffset, 0);
             return;
           }
-          if (resumeOffset === 0 && !isEdgeHop && st === 429 && retry429 < 3) {
+          const max429Retries = (!EDGE_MODE && EDGE_URL) ? 1 : 3;
+          if (resumeOffset === 0 && !isEdgeHop && st === 429 && retry429 < max429Retries) {
             upRes.resume();
-            setTimeout(() => { if (!finished) pipeFrom(uStr, refIdx + 1, redirLeft, 0, retry429 + 1); }, 450 * (retry429 + 1));
+            setTimeout(() => { if (!finished) pipeFrom(uStr, refIdx + 1, redirLeft, 0, retry429 + 1); }, (!EDGE_MODE && EDGE_URL) ? 250 : 450 * (retry429 + 1));
             return;
           }
           if (resumeOffset === 0 && !isEdgeHop && !isR2Host && !isWorkerHost && st === 403 && refIdx + 1 < refPool.length) {
@@ -2151,11 +2218,43 @@ const server = http.createServer(async (req, res) => {
 
   /* Authenticated HLS Playlist Rewriter & Segment Relay (/api/hls?t=...) */
   if (url.pathname === '/api/hls') {
-    const data = verifyHlsToken(url.searchParams.get('t') || '');
+    const rawTok = url.searchParams.get('t') || '';
+    const data = verifyHlsToken(rawTok);
     if (!data) {
       sendJsonError(req, res, 403, 'unauthorized_hls');
       return;
     }
+    let uHost = '';
+    try { uHost = new URL(data.u).host.toLowerCase(); } catch {}
+    const relayViaEdge = async () => {
+      if (EDGE_MODE || !EDGE_URL) return false;
+      if (uHost) edgeHlsHosts.set(uHost, Date.now() + 30 * 60 * 1000);
+      try {
+        const er = await fetch(`${EDGE_URL}/api/hls?t=${encodeURIComponent(rawTok)}`, {
+          headers: req.headers.range ? { Range: req.headers.range } : {},
+          signal: AbortSignal.timeout(22000),
+        });
+        const eb = Buffer.from(await er.arrayBuffer());
+        res.writeHead(er.status, {
+          'content-type': er.headers.get('content-type') || (data.m ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'application/octet-stream'),
+          'content-length': String(eb.length),
+          ...(er.headers.get('content-range') ? { 'content-range': er.headers.get('content-range') } : {}),
+          'accept-ranges': er.headers.get('accept-ranges') || 'bytes',
+          'access-control-allow-origin': '*',
+          'cache-control': er.headers.get('cache-control') || 'private, max-age=300',
+        });
+        res.end(eb);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const hlsEdgeUntil = (!EDGE_MODE && EDGE_URL && uHost) ? (edgeHlsHosts.get(uHost) || 0) : 0;
+    if (hlsEdgeUntil > Date.now() && await relayViaEdge()) {
+      return;
+    }
+
     const reqHdrs = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       'Accept': '*/*',
@@ -2165,6 +2264,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const up = await fetch(data.u, { headers: reqHdrs, redirect: 'follow', signal: AbortSignal.timeout(20000) });
       if (data.sub) {
+        if (up.status >= 400 && await relayViaEdge()) return;
         const rawSub = await up.text();
         const vtt = Buffer.from(srtToVtt(rawSub), 'utf8');
         res.writeHead(200, {
@@ -2179,6 +2279,7 @@ const server = http.createServer(async (req, res) => {
       if (data.m) {
         const txt = await up.text();
         if (up.status >= 400 || !txt.includes('#EXTM3U')) {
+          if (await relayViaEdge()) return;
           res.writeHead(up.status >= 400 ? up.status : 502, { 'access-control-allow-origin': '*' });
           res.end();
           return;
@@ -2198,6 +2299,7 @@ const server = http.createServer(async (req, res) => {
         res.end(buf);
         return;
       }
+      if (up.status >= 400 && await relayViaEdge()) return;
       const bytes = Buffer.from(await up.arrayBuffer());
       res.writeHead(up.status, {
         'content-type': 'application/octet-stream',
@@ -2209,6 +2311,7 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(bytes);
     } catch {
+      if (await relayViaEdge()) return;
       if (!res.headersSent) res.writeHead(502, { 'access-control-allow-origin': '*' });
       res.end();
     }
