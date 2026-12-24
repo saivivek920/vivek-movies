@@ -238,13 +238,35 @@ function verifyHlsToken(rawToken) {
   }
 }
 
+function hasWorkerTokenUrl(payload) {
+  const s = Buffer.isBuffer(payload) ? payload.toString('utf8') : String(payload || '');
+  if (!s) return false;
+  if (/\.workers\.dev\b/i.test(s)) return true;
+  let checked = 0;
+  for (const m of s.matchAll(/[?&]m=([A-Za-z0-9_=-]{20,})/g)) {
+    if (++checked > 10) break;
+    try {
+      const b64 = m[1].split('.')[0].replace(/-/g, '+').replace(/_/g, '/');
+      if (/\.workers\.dev\b/i.test(Buffer.from(b64, 'base64').toString('utf8'))) return true;
+    } catch {}
+  }
+  return false;
+}
+
 function sanitizeExtractorPayload(buf) {
   let txt = buf.toString('utf8');
   txt = txt
     .replace(/https?:\/\/embed\.reelsdownload\.online\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
     .replace(/https?:\/\/vivekcinema-k7q2\.web\.zaka\.live\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
-    .replace(/https:\/\/bcdnxw\.hakunaymatata\.com\/[^"'\s\\]+/gi, (match) => signMediaUrl(match))
-    .replace(/https:\/\/[a-z0-9-]+\.r2\.cloudflarestorage\.com\/[^"'\s\\]+/gi, (match) => signMediaUrl(match))
+    .replace(/"extUrl"\s*:\s*"https?:\/\/[^"]*\.workers\.dev[^"]*"/gi, '"extUrl":""')
+    .replace(/https:\/\/bcdnxw\.hakunaymatata\.com\/[^"'\s\\]+/gi, (match, offset, full) => {
+      const before = full.slice(Math.max(0, offset - 18), offset);
+      return /"extUrl"\s*:\s*"$/i.test(before) ? match : signMediaUrl(match);
+    })
+    .replace(/https:\/\/[a-z0-9-]+\.r2\.cloudflarestorage\.com\/[^"'\s\\]+/gi, (match, offset, full) => {
+      const before = full.slice(Math.max(0, offset - 18), offset);
+      return /"extUrl"\s*:\s*"$/i.test(before) ? match : signMediaUrl(match);
+    })
     .replace(/"scraperName"\s*:\s*"[^"]*"/g, '"scraperName":"VIVEK Stream"')
     .replace(/"scraperId"\s*:\s*"[^"]*",?/g, '');
   return Buffer.from(txt, 'utf8');
@@ -1763,7 +1785,7 @@ const server = http.createServer(async (req, res) => {
         upHdrs.Referer = 'https://gamerxyt.com/';
       }
       const isSignedS3Get = method === 'HEAD' && /X-Amz-Signature=/i.test(u.search);
-      const isSynthRange = method === 'GET' && !reqRangeHeader && resumeOffset === 0 && /X-Amz-Signature=/i.test(u.search);
+      const isSynthRange = method === 'GET' && !reqRangeHeader && resumeOffset === 0 && (/X-Amz-Signature=/i.test(u.search) || isWorkerHost);
       const upMethod = isSignedS3Get ? 'GET' : method;
       if (resumeOffset > 0) {
         const nextStart = reqStartByte + resumeOffset;
@@ -2460,8 +2482,8 @@ const server = http.createServer(async (req, res) => {
       });
       if (!data.sources?.length) {
         apiCache.store.delete(cacheKey);
-      } else if (data.sources.some((s) => /\.workers\.dev\b/i.test(String(s.extUrl || '')))) {
-        apiCache.store.set(cacheKey, { val: data, exp: Date.now() + 90 * 1000 });
+      } else if (data.sources.some((s) => hasWorkerTokenUrl(s.extUrl) || hasWorkerTokenUrl(s.url))) {
+        apiCache.store.set(cacheKey, { val: data, exp: Date.now() + 75 * 1000 });
       }
       const body = Buffer.from(JSON.stringify(data), 'utf8');
       res.writeHead(200, apiHeaders(req, {
@@ -2880,6 +2902,9 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
         }
         if (isExtractor && !hasPlayableUrl(r)) {
           apiCache.store.delete(cacheKey);
+        } else if (isExtractor && hasWorkerTokenUrl(r.body)) {
+          const hit = apiCache.store.get(cacheKey);
+          if (hit) hit.exp = Math.min(hit.exp, Date.now() + 75 * 1000);
         }
         const outBody = isExtractor && r.status === 200 ? sanitizeExtractorPayload(r.body) : r.body;
         res.writeHead(r.status, apiHeaders(req, {
@@ -3094,7 +3119,8 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
     Promise.allSettled(allTasks).then((settled) => {
       const merged = buildMergedResp(settled.map((x) => (x.status === 'fulfilled' ? x.value : null)));
       if (merged && hasPlayableUrl(merged)) {
-        apiCache.store.set(cacheKey, { val: merged, exp: Date.now() + ttl });
+        const effTtl = hasWorkerTokenUrl(merged.body) ? Math.min(ttl, 75 * 1000) : ttl;
+        apiCache.store.set(cacheKey, { val: merged, exp: Date.now() + effTtl });
       }
     }).catch(() => {});
   }

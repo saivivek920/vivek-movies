@@ -396,42 +396,28 @@ async function probeMediaRange(url, referer = '') {
     }
     if ((res.status === 206 || res.status === 200) && !ct.includes('text/html') && !ct.includes('application/json') && !ct.includes('image/')) {
       const finalUrl = res.url || url;
-      const isDirectCdn = /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.com/i.test(finalUrl);
-      let noRefOk = isDirectCdn;
-      /* Verify workers.dev Google Drive proxies against mid-file quota AND VLC no-Referer 403s */
+      const isDirectCdn = /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.(?:com|dev)/i.test(finalUrl);
+      const noRefOk = isDirectCdn;
+      /* Verify workers.dev Google Drive proxies against mid-file quota limits; keep noRefOk=false since workers.dev tokens are IP-bound */
       if (/\.workers\.dev\b/i.test(finalUrl) && totalSize > 4 * 1024 * 1024) {
         const ctrl2 = new AbortController();
         const t2 = setTimeout(() => ctrl2.abort(), 3500);
         try {
-          const [r2, rVlc] = await Promise.all([
-            fetch(finalUrl, {
-              method: 'GET',
-              signal: ctrl2.signal,
-              redirect: 'follow',
-              headers: {
-                'User-Agent': CHROME_UA,
-                'Range': 'bytes=2097152-2098175',
-                ...(referer ? { Referer: referer } : {}),
-              },
-            }),
-            fetch(finalUrl, {
-              method: 'GET',
-              signal: ctrl2.signal,
-              redirect: 'follow',
-              headers: { 'User-Agent': 'VLC/3.5.4 LibVLC/3.0.18', 'Range': 'bytes=0-1023' },
-            }).catch(() => null),
-          ]);
+          const r2 = await fetch(finalUrl, {
+            method: 'GET',
+            signal: ctrl2.signal,
+            redirect: 'follow',
+            headers: {
+              'User-Agent': CHROME_UA,
+              'Range': 'bytes=2097152-2098175',
+              ...(referer ? { Referer: referer } : {}),
+            },
+          });
           const ct2 = String(r2.headers.get('content-type') || '').toLowerCase();
           const b2 = Buffer.from(await r2.arrayBuffer());
           const tx2 = b2.toString('utf8', 0, Math.min(b2.length, 256)).trimStart();
           if (r2.status >= 400 || ct2.includes('json') || ct2.includes('text/html') || (/^[{<]/.test(tx2) && /quota|"error":|exceeded/i.test(tx2))) {
             return { ok: false, status: r2.status || 403 };
-          }
-          const vlcCt = String(rVlc?.headers?.get?.('content-type') || '').toLowerCase();
-          noRefOk = Boolean(rVlc && (rVlc.status === 206 || rVlc.status === 200) && !vlcCt.includes('text/html') && !vlcCt.includes('application/json'));
-          try { await rVlc?.body?.cancel(); } catch {}
-          if (!noRefOk) {
-            return { ok: false, status: rVlc?.status || 403 };
           }
         } catch {
           return { ok: false };
@@ -511,14 +497,31 @@ function parseHdhubDetailHtml(page, slug) {
     });
   }
   const eps = [];
+  const seenEp = new Set();
   for (const m of page.matchAll(/<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
     const href = m[1].replace(/&amp;/g, '&').trim();
     const lab = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!href.startsWith('http') || !lab) continue;
+    if (!href.startsWith('http') || !lab || /t\.me|telegram|imdb|wikipedia/i.test(href)) continue;
+    let epN = 0;
     const epM = lab.match(/^(?:episode|ep)\s*\.?\s*(\d+)/i);
-    if (epM) eps.push({ n: Number(epM[1]), label: lab, url: href });
+    if (epM) {
+      epN = Number(epM[1]);
+    } else if (/hubdrive\.|hubcloud\.|hblinks\.|gdflix\./i.test(href)) {
+      const rawBefore = page.slice(Math.max(0, m.index - 520), m.index);
+      const seg = rawBefore.split(/<hr\b/i).pop() || rawBefore;
+      const cleanSeg = seg.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      const rowMatches = [...cleanSeg.matchAll(/\b(?:episode|ep)\s*\.?\s*0?(\d+)\b/gi)];
+      if (rowMatches.length) epN = Number(rowMatches[rowMatches.length - 1][1]);
+    }
+    if (epN > 0) {
+      const epKey = `${epN}|${href}`;
+      if (seenEp.has(epKey)) continue;
+      seenEp.add(epKey);
+      const qM = `${lab} ${page.slice(Math.max(0, m.index - 100), m.index).replace(/<[^>]+>/g, ' ')}`.match(/\b(2160p|4k|1080p|720p|480p)\b/i);
+      eps.push({ n: epN, label: `${lab} Ep${epN}`, url: href, q: qM ? qM[1].toLowerCase() : '1080p' });
+    }
   }
-  return { slug, title, downloads: downs.slice(0, 28), episodes: eps.slice(0, 120) };
+  return { slug, title, downloads: downs.slice(0, 28), episodes: eps.slice(0, 240) };
 }
 
 export async function resolveGamerxytOrHubcloud(hubUrl, { episode = 0 } = {}) {
@@ -730,8 +733,17 @@ export async function resolveHdhub4uStreams(ctx, { signMediaUrl, maxItems = 5, f
   const epNum = Math.max(1, Number(ctx.episode) || 1);
   let dlPool = [];
   if (kind === 'tv' && detail.episodes.length) {
-    const epRow = detail.episodes.find((e) => e.n === epNum);
-    if (epRow) dlPool.push({ label: epRow.label, url: epRow.url, q: '1080p', isHevc: false, isX264: true });
+    const epRows = detail.episodes
+      .filter((e) => e.n === epNum && !/hubcdn\.wiki/i.test(e.url))
+      .sort((a, b) => {
+        const qa = a.q === '1080p' ? 2 : a.q === '720p' ? 1 : 0;
+        const qb = b.q === '1080p' ? 2 : b.q === '720p' ? 1 : 0;
+        if (qb !== qa) return qb - qa;
+        return (/hubdrive\.|hubcloud\./i.test(b.url) ? 1 : 0) - (/hubdrive\.|hubcloud\./i.test(a.url) ? 1 : 0);
+      });
+    for (const epRow of epRows.slice(0, 3)) {
+      dlPool.push({ label: `${detail.title} ${epRow.label}`, url: epRow.url, q: epRow.q || '1080p', isHevc: false, isX264: true });
+    }
   }
   if (!dlPool.length) {
     /* Pick best coverage across 4K (up to 3 mirrors so quota'd/RAR 4Ks fall back cleanly), 1080p x264, 1080p HEVC, 720p, 480p */

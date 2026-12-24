@@ -2887,6 +2887,10 @@ const Player = {
       if (!this.streams.length) {
         this.streams = await resolveFromCatalogue(ctx, this.loadCtrl.signal);
       }
+      if (!this.streams.length && ctx.type !== 'live' && typeof fetch4kStreamSources === 'function') {
+        this.tried4kFallback = true;
+        this.streams = await fetch4kStreamSources(ctx, this.loadCtrl.signal).catch(() => []);
+      }
       if (seq !== this.loadSeq || !this.el) return;
       if (!this.streams.length) {
         this.fail('No playable stream found', 'None of the upstream servers returned a working video for this title right now.');
@@ -3024,7 +3028,7 @@ const Player = {
     }
 
     /* Watchdog only fires on true dead streams, never on transient slow buffering */
-    const startLimitMs = is4kInput ? 12000 : 8500;
+    const startLimitMs = (is4kInput || compStream) ? 18000 : 12000;
     const savedOnOpen = !keep && this.ctx ? Progress.get(this.ctx) : null;
     const initSeekSec = keep ? (keep.time || 0) : (savedOnOpen?.t > 10 && (!savedOnOpen.d || savedOnOpen.t / savedOnOpen.d <= 0.96) ? savedOnOpen.t : 0);
     if (compStream) {
@@ -3033,7 +3037,14 @@ const Player = {
       video.muted = Boolean(this.userMuted);
     }
     this.watchdogTimer = setTimeout(() => {
-      if (this.video && this.current === stream && !this.video.paused && this.video.readyState < 3 && (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > 10500)) {
+      if (
+        this.video &&
+        this.current === stream &&
+        !this.video.paused &&
+        this.video.readyState < 2 &&
+        (!this.video.buffered || this.video.buffered.length === 0) &&
+        (this.video.currentTime === 0 || Date.now() - (this.lastPosAdvancedAt || 0) > startLimitMs)
+      ) {
         this.fallback();
       }
     }, startLimitMs);
@@ -3749,6 +3760,16 @@ const Player = {
       } catch {
         /* continue to catalogue fallback */
       }
+    }
+
+    if (!next && !this.tried4kFallback && this.ctx?.type !== 'live' && typeof fetch4kStreamSources === 'function') {
+      this.tried4kFallback = true;
+      const extra4k = await fetch4kStreamSources(this.ctx, this.loadCtrl?.signal).catch(() => []);
+      if (!this.el) return;
+      (extra4k || []).forEach((s) => {
+        if (s && s.url && !this.streams.some((x) => x.url === s.url)) this.streams.push(s);
+      });
+      next = pickCandidate(this.streams || []);
     }
 
     if (!next && !this.triedCatalogueFallback && isTitleReleased(this.ctx, this.ctx?.airDate)) {
