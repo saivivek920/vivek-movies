@@ -3027,7 +3027,7 @@ async function isTmdbTitleReleased(type, tmdbId, season = '', episode = '') {
                 ? resolveAnimeWorldStreams(extractCtx, { signHlsUrl, signHlsSubUrl }).then((r) => wrapSources(r?.sources)).catch(() => null)
                 : Promise.resolve(null),
               resolveM4uVcloud(extractCtx).catch(() => null),
-              fetchWithRetry(cleanStreamUrl, 7500).catch(() => null),
+              fetchWithRetry(cleanStreamUrl, 7500).then(stripExternalMbSources).catch(() => null),
               resolveDirectMovieBox(extractCtx).catch(() => null),
             ]);
             const merged = buildMergedResp([hdRes, p4Res, anRes, m4uRes, dmRes, upStreamRes]);
@@ -3167,6 +3167,20 @@ function parseSourcesFromResp(resp) {
   return out;
 }
 
+function stripExternalMbSources(resp) {
+  if (!resp || resp.status !== 200 || !resp.body) return resp;
+  const srcs = parseSourcesFromResp(resp);
+  if (!srcs.length) return resp;
+  const kept = srcs.filter((s) => !/\bmb2\b|moviebox/i.test(`${s.scraperId || ''} ${s.scraperName || ''}`));
+  if (!kept.length) return null;
+  if (kept.length === srcs.length) return resp;
+  return {
+    status: 200,
+    ct: 'application/json; charset=utf-8',
+    body: Buffer.from(JSON.stringify({ done: true, found: true, sources: kept })),
+  };
+}
+
 function buildMergedResp(resps) {
   const seenUrls = new Set();
   const seenIds = new Set();
@@ -3235,7 +3249,7 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
         .catch(() => null)
     : Promise.resolve(null);
   const m4uP = resolveM4uVcloud(extractCtx).catch(() => null);
-  const upP = upstreamUrl ? fetchWithRetry(upstreamUrl, 7500).catch(() => null) : Promise.resolve(null);
+  const upP = upstreamUrl ? fetchWithRetry(upstreamUrl, 7500).then(stripExternalMbSources).catch(() => null) : Promise.resolve(null);
 
   const allTasks = [play4uP, hdhubP, edgeP, directP, animeP, upP, m4uP];
   if (waitAll) {
