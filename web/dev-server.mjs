@@ -1582,7 +1582,7 @@ const server = http.createServer(async (req, res) => {
         episode: sp.get('episode') || '',
       };
       const p1 = resolveDirectMovieBox(eCtx).catch(() => null);
-      const p2 = fetchWithRetry(`${UP}/api/cinemaos-extract?${sp.toString()}`, 6500).catch(() => null);
+      const p2 = fetchWithRetry(`${UP}/api/cinemaos-extract?${sp.toString()}`, 6500).then(stripExternalMbSources).catch(() => null);
       const p3 = resolveM4uVcloud(eCtx).catch(() => null);
       const p4 = eCtx.type === 'tv'
         ? resolveAnimeWorldStreams(eCtx, { signHlsUrl, signHlsSubUrl })
@@ -3171,7 +3171,7 @@ function stripExternalMbSources(resp) {
   if (!resp || resp.status !== 200 || !resp.body) return resp;
   const srcs = parseSourcesFromResp(resp);
   if (!srcs.length) return resp;
-  const kept = srcs.filter((s) => !/\bmb2\b|moviebox/i.test(`${s.scraperId || ''} ${s.scraperName || ''}`));
+  const kept = srcs.filter((s) => !/\b(?:mb2|cinemaos-mb\d*)\b|moviebox/i.test(`${s.id || ''} ${s.scraperId || ''} ${s.scraperName || ''}`));
   if (!kept.length) return null;
   if (kept.length === srcs.length) return resp;
   return {
