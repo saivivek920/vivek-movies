@@ -3,7 +3,7 @@
    Vanilla ES2020, bounded LRU caches, AbortController support, multi-audio MP4/HLS.
    ========================================================================== */
 
-const RENDER_HOST = 'https://vivek-movies.onrender.com';
+const RENDER_HOST = 'https://vivek-cinema-production.up.railway.app';
 const SERVER_ORIGIN =
   typeof window !== 'undefined' && (window.VIVEK_NATIVE || window.VivekNative || location.hostname === 'app.vivek.local')
     ? RENDER_HOST
@@ -1190,7 +1190,7 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
     if (unique.length) {
       cacheSetBounded(resolveCache, cacheKey, result, 120);
       const best = qualityTag(unique[0].height, unique[0].quality);
-      if (ctx.type === 'movie' && best) Quality.set(ctx.id, best);
+      if ((ctx.type === 'movie' || ctx.type === 'tv') && best) Quality.set(ctx.id, best);
     }
     return result;
   })();

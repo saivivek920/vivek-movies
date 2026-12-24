@@ -19,7 +19,7 @@ import {
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(ROOT, '..');
-const PORT = Number(process.env.PORT || 8099);
+const PORT = Number(process.env.PORT || 10000);
 const HOST = process.env.HOST || (process.env.RENDER ? '0.0.0.0' : '127.0.0.1');
 const TMDB_KEY = process.env.TMDB_API_KEY || '0cf86c54213b53cde3a962cefaa89d90';
 const UP = process.env.UPSTREAM_PRIMARY || 'https://embed.reelsdownload.online';
@@ -75,9 +75,16 @@ const PUBLIC_FILES = new Set([
   'manifest.webmanifest',
 ]);
 
+const PUBLIC_ORIGIN = String(
+  process.env.PUBLIC_ORIGIN ||
+  (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '') ||
+  'https://vivek-movies.onrender.com',
+).replace(/\/+$/, '');
+
 const ALLOWED_ORIGINS = new Set([
   'https://vivek-movies.onrender.com',
   'https://app.vivek.local',
+  ...(PUBLIC_ORIGIN ? [PUBLIC_ORIGIN] : []),
 ]);
 
 function clientIp(req) {
@@ -89,6 +96,9 @@ function getCorsOrigin(req) {
   const origin = String(req.headers.origin || '').trim();
   if (!origin) return '';
   if (ALLOWED_ORIGINS.has(origin)) return origin;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (host && (origin === `https://${host}` || origin === `http://${host}`)) return origin;
+  if (/^https:\/\/[a-z0-9-]+\.up\.railway\.app$/i.test(origin)) return origin;
   if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) return origin;
   return '';
 }
@@ -98,17 +108,19 @@ function isAuthorizedOrigin(req) {
   const origin = String(req.headers.origin || '').trim();
   if (origin) return false;
   const ref = String(req.headers.referer || '');
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
   if (ref) {
     return (
+      ref.startsWith(`${PUBLIC_ORIGIN}/`) ||
       ref.startsWith('https://vivek-movies.onrender.com/') ||
       ref.startsWith('https://app.vivek.local/') ||
+      Boolean(host && (ref.startsWith(`https://${host}/`) || ref.startsWith(`http://${host}/`))) ||
       /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(ref)
     );
   }
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (fetchSite === 'same-origin') return true;
   if (fetchSite) return false;
-  const host = String(req.headers.host || '');
   return /^127\.0\.0\.1(:\d+)?$|^localhost(:\d+)?$/i.test(host);
 }
 
@@ -259,7 +271,7 @@ function sanitizeExtractorPayload(buf) {
     .replace(/https?:\/\/embed\.reelsdownload\.online\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
     .replace(/https?:\/\/vivekcinema-k7q2\.web\.zaka\.live\/api\/subs\/vtt\?/gi, '/api/subs/vtt?')
     .replace(/"extUrl"\s*:\s*"https?:\/\/[^"]*\.workers\.dev[^"]*"/gi, '"extUrl":""')
-    .replace(/https:\/\/bcdnxw\.hakunaymatata\.com\/[^"'\s\\]+/gi, (match, offset, full) => {
+    .replace(/https:\/\/bcdn[a-z0-9-]*\.hakunaymatata\.com\/[^"'\s\\]+/gi, (match, offset, full) => {
       const before = full.slice(Math.max(0, offset - 18), offset);
       return /"extUrl"\s*:\s*"$/i.test(before) ? match : signMediaUrl(match);
     })
@@ -1578,16 +1590,20 @@ const server = http.createServer(async (req, res) => {
       if (clientClosed || res.writableEnded) return;
       const probeSz = attempt === 0 ? '500000' : '1500000';
       const analyzeUs = attempt === 0 ? '400000' : '1200000';
+      const preRoll = ssSec > 0.2 ? Math.min(ssSec, 0.35) : 0;
+      const fastSeek = ssSec > 0.2 ? Math.max(0, ssSec - preRoll) : 0;
+      const afChain = `${ssSec > 0.2 ? 'afade=t=in:st=0:d=0.05,' : ''}aresample=matrix_encoding=dplii:async=1:first_pts=0,volume=0.68,alimiter=limit=0.90`;
       const ffArgs = [
         '-nostdin', '-hide_banner', '-loglevel', 'error',
         '-analyzeduration', analyzeUs, '-probesize', probeSz,
-        ...(ssSec > 1 ? ['-ss', String(Math.floor(ssSec))] : ['-seekable', '0']),
+        ...(ssSec > 0.2 ? ['-ss', fastSeek.toFixed(3)] : ['-seekable', '0']),
         '-i', localSrc,
+        ...(ssSec > 0.2 ? ['-ss', preRoll.toFixed(3)] : []),
         '-vn', '-map', `0:a:${atIdx}?`,
         ...(copyAudio
           ? ['-c:a', 'copy', '-f', 'adts', 'pipe:1']
           : [
-              '-af', 'aresample=matrix_encoding=dplii,volume=0.68,alimiter=limit=0.90',
+              '-af', afChain,
               '-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '192k',
               '-f', 'mp3', 'pipe:1',
             ]),

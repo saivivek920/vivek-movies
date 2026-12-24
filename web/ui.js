@@ -3054,6 +3054,7 @@ const Player = {
       if (this.video && this.video.readyState >= 3) this.el?.classList.remove('is-buffering');
       else this.el?.classList.add('is-buffering');
       this.hideOverlay();
+      this.updateQualityLabel?.();
       if (!this.video) return;
       if (!keep) {
         this.restore();
@@ -3334,7 +3335,7 @@ const Player = {
     const isStale = () => seqAtStart !== this.loadSeq || this.compAv !== compAv || this.video !== video;
     const isDirectAdts = /\/api\/audio\b/i.test(compStream.url || '') || compStream.type === 'audio';
     const baseAudioUrl = String(compStream.url || '').replace(/([?&])ss=[^&]*/g, '').replace(/[?&]$/, '');
-    let compBaseSec = isDirectAdts ? Math.max(0, Math.floor(initSeekSec || 0)) : 0;
+    let compBaseSec = isDirectAdts ? Math.max(0, Math.round((Number(initSeekSec) || 0) * 10) / 10) : 0;
     let lastReloadedAt = 0;
     let lastSnapAt = 0;
     let loadingDirect = false;
@@ -3351,7 +3352,7 @@ const Player = {
       if (pausedForAudio) {
         pausedForAudio = false;
         const aTime = effectiveCompTime();
-        if (isDirectAdts && video.readyState >= 1 && Math.abs((video.currentTime || 0) - aTime) > 0.14) {
+        if (isDirectAdts && video.readyState >= 1 && Math.abs((video.currentTime || 0) - aTime) > 0.22) {
           try {
             video.currentTime = aTime;
             lastSnapAt = Date.now();
@@ -3363,7 +3364,7 @@ const Player = {
 
     const loadDirectAudioAt = (sec, holdVideo = false) => {
       if (isStale()) return;
-      const s = Math.max(0, Math.floor(sec || 0));
+      const s = Math.max(0, Math.round((Number(sec) || 0) * 10) / 10);
       compBaseSec = s;
       lastReloadedAt = Date.now();
       loadingDirect = true;
@@ -3379,7 +3380,8 @@ const Player = {
       const sep = baseAudioUrl.includes('?') ? '&' : '?';
       compAv.muted = Boolean(this.userMuted);
       compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
-      compAv.src = s > 1 ? `${baseAudioUrl}${sep}ss=${s}` : baseAudioUrl;
+      compAv.playbackRate = video.playbackRate || 1;
+      compAv.src = s > 0.3 ? `${baseAudioUrl}${sep}ss=${s.toFixed(1)}` : baseAudioUrl;
       compAv.load();
       Promise.resolve(compAv.play()).catch(() => {});
     };
@@ -3507,17 +3509,14 @@ const Player = {
           loadDirectAudioAt(video.currentTime || 0, true);
           return;
         }
-        if (Math.abs(drift) > 0.18 && compAv.currentTime > 0.15 && Date.now() - lastSnapAt > 1400 && video.readyState >= 1) {
+        if (Math.abs(drift) > 0.28 && compAv.currentTime > 0.4 && Date.now() - lastSnapAt > 2500 && video.readyState >= 1) {
           try {
             video.currentTime = aPos;
             lastSnapAt = Date.now();
-            compAv.playbackRate = baseRate;
           } catch {}
           return;
         }
-        if (Math.abs(drift) > 0.06) {
-          compAv.playbackRate = baseRate * (drift > 0 ? 1.015 : 0.985);
-        } else if (compAv.playbackRate !== baseRate) {
+        if (compAv.playbackRate !== baseRate) {
           compAv.playbackRate = baseRate;
         }
         return;
@@ -4091,8 +4090,10 @@ const Player = {
     const tag = this.el && $('#pqualityTag', this.el);
     const btn = this.el && $('#pquality', this.el);
     if (!btn || !this.current) return;
-    const label = this.current.quality || (this.current.height ? `${this.current.height}p` : 'HD');
-    const is4k = (this.current.height || 0) >= 2000 || /4k|uhd|2160/i.test(String(label));
+    const vh = Number(this.video?.videoHeight || 0);
+    const actualTag = vh >= 2000 ? '4K' : vh >= 1000 ? '1080p' : vh >= 700 ? '720p' : vh >= 450 ? '480p' : vh > 0 ? '360p' : '';
+    const label = actualTag || this.current.quality || (this.current.height ? `${this.current.height}p` : 'HD');
+    const is4k = vh >= 2000 || (!vh && ((this.current.height || 0) >= 2000 || /4k|uhd|2160/i.test(String(label))));
     if (tag) tag.textContent = is4k ? '4K' : String(label);
     btn.title = `Quality: ${is4k ? '4K' : label}`;
   },
