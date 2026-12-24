@@ -861,10 +861,11 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
     return m ? `${m[1][0].toUpperCase()}${m[1].slice(1).toLowerCase()} dub` : '';
   };
   const hitBase = stripDubAndSeason(hit.title || searchTitle);
+  const hitHasLang = Boolean(extractDubLang(hit.title));
   const findMatchingSiblings = (pool) =>
     pool.filter((x) => {
       if (!x || !x.subjectId || !x.detailPath || String(x.subjectId) === String(hit.subjectId)) return false;
-      if (!extractDubLang(x.title)) return false;
+      if (!hitHasLang && !extractDubLang(x.title)) return false;
       return stripDubAndSeason(x.title) === hitBase;
     });
 
@@ -900,10 +901,10 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
   };
   for (const d of dubs) pushDub(d);
   if (!seenDubSid.has(String(hit.subjectId))) {
-    pushDub({ subjectId: hit.subjectId, lanName: 'Original Audio', detailPath: hit.detailPath });
+    pushDub({ subjectId: hit.subjectId, lanName: extractDubLang(hit.title) || 'Original Audio', detailPath: hit.detailPath });
   }
   for (const sib of sibHits) {
-    pushDub({ subjectId: sib.subjectId, lanName: extractDubLang(sib.title) || 'Dub', detailPath: sib.detailPath });
+    pushDub({ subjectId: sib.subjectId, lanName: extractDubLang(sib.title) || 'Original Audio', detailPath: sib.detailPath });
   }
   dubs = mergedDubs;
 
@@ -962,11 +963,19 @@ async function resolveDirectMovieBox({ type = 'movie', tmdbId = '', title = '', 
       const sid = d.subjectId;
       const primaryDp = d.detailPath || hit.detailPath;
       const altDp = sidDetailMap.get(String(sid));
-      const hdrFor = (dp) => ({ Origin: H5, Referer: `${H5}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail`, ...(mbCookie ? { Cookie: mbCookie } : {}) });
+      const hdrFor = (dp, origin = 'https://fmoviesunblocked.net') => ({
+        Origin: origin,
+        Referer: `${origin}/spa/videoPlayPage/movies/${dp}?id=${sid}&type=/movie/detail&detailSe=&detailEp=&lang=en`,
+        'x-client-info': '{"timezone":"Asia/Calcutta"}',
+        ...(mbCookie ? { Cookie: mbCookie } : {}),
+      });
       const workP = (async () => {
         let streams = await tryMbPlay(H5, primaryDp, sid, hdrFor(primaryDp), 4500, true);
         if (!streams.length && altDp && altDp !== primaryDp) {
           streams = await tryMbPlay(H5, altDp, sid, hdrFor(altDp), 3800, false);
+        }
+        if (!streams.length) {
+          streams = await tryMbPlay(H5, primaryDp, sid, hdrFor(primaryDp, H5), 3500, false);
         }
         return streams;
       })();
