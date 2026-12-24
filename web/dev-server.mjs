@@ -3236,9 +3236,8 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
     : Promise.resolve(null);
   const m4uP = resolveM4uVcloud(extractCtx).catch(() => null);
   const upP = upstreamUrl ? fetchWithRetry(upstreamUrl, 7500).catch(() => null) : Promise.resolve(null);
-  const fbP = fallbackUrl ? fetchUpstream(fallbackUrl, 6500).catch(() => null) : Promise.resolve(null);
 
-  const allTasks = [play4uP, hdhubP, edgeP, directP, animeP, upP, fbP, m4uP];
+  const allTasks = [play4uP, hdhubP, edgeP, directP, animeP, upP, m4uP];
   if (waitAll) {
     const settled = await Promise.allSettled(allTasks);
     const merged = buildMergedResp(settled.map((x) => (x.status === 'fulfilled' ? x.value : null)));
@@ -3283,7 +3282,7 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
           return;
         }
         if (!graceTimer) {
-          const waitMs = p4Success ? (isMovie ? (hdDone ? 350 : 850) : 300) : 2200;
+          const waitMs = p4Success ? (isMovie ? (hdDone ? 350 : 850) : 300) : 3400;
           graceTimer = setTimeout(finish, waitMs);
         }
       }
@@ -3297,7 +3296,6 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
     directP.then((r) => onTask('mb', r));
     animeP.then((r) => onTask('an', r));
     upP.then((r) => onTask('up', r));
-    fbP.then((r) => onTask('fb', r));
     m4uP.then((r) => onTask('m4', r));
   });
 
