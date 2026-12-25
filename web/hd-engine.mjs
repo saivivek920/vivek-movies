@@ -1027,14 +1027,22 @@ function inferHlsVariantHeight(infLine = '') {
   if (resM) {
     const w = Number(resM[1]);
     const h = Number(resM[2]);
-    if (w >= 3600 || h >= 2000) return { width: w, height: h, labelH: 2160 };
-    if (w >= 1800 || h >= 1000) return { width: w, height: h, labelH: 1080 };
-    if (w >= 1100 || h >= 680) return { width: w, height: h, labelH: 720 };
-    return { width: w, height: h, labelH: 480 };
+    if (w >= 3200 || h >= 1800) return { width: w, height: h, labelH: 2160 };
+    if (w >= 1600 || h >= 900) return { width: w, height: h, labelH: 1080 };
+    if (w >= 1000 || h >= 600) return { width: w, height: h, labelH: 720 };
+    if (w >= 780 || h >= 420 || (/\b480p\b/i.test(infLine) && !/\b360p\b/i.test(infLine))) {
+      return { width: w, height: h, labelH: 480 };
+    }
+    return { width: w, height: h, labelH: 360 };
+  }
+  const tagM = infLine.match(/\b(2160|1080|720|480|360)p\b/i);
+  if (tagM) {
+    const lh = Number(tagM[1]);
+    return { width: 0, height: lh, labelH: lh };
   }
   const bwM = infLine.match(/(?:^|,)BANDWIDTH=(\d+)/);
   const bw = bwM ? Number(bwM[1]) : 0;
-  const labelH = bw >= 4500000 ? 2160 : bw >= 1800000 ? 1080 : bw >= 800000 ? 720 : 720;
+  const labelH = bw >= 4500000 ? 2160 : bw >= 2300000 ? 1080 : bw >= 800000 ? 720 : bw >= 450000 ? 480 : 360;
   return { width: 0, height: labelH, labelH };
 }
 
@@ -1329,18 +1337,15 @@ export function rewriteHlsPlaylist(body, baseUrl, referer, { lang = '', targetH 
   let allowedVariantIdx = null;
   if (targetH > 0 && candVariants.length) {
     const atOrBelow = candVariants.filter((v) => v.lh <= targetH);
+    const chosenTier = atOrBelow.length
+      ? Math.max(...atOrBelow.map((v) => v.lh))
+      : [...candVariants].sort((a, b) => Math.abs(a.lh - targetH) - Math.abs(b.lh - targetH))[0]?.lh;
+    const matching = candVariants.filter((v) => v.lh === chosenTier);
+    const hasAvc = matching.some((v) => v.isAvc);
     const chosenSet = new Set();
-    if (atOrBelow.length) {
-      const byTier = new Map();
-      for (const v of atOrBelow) {
-        const prev = byTier.get(v.lh);
-        if (!prev || (!prev.isAvc && v.isAvc)) byTier.set(v.lh, v);
-      }
-      for (const v of byTier.values()) chosenSet.add(v.lineIdx);
-    } else {
-      const closest = [...candVariants].sort((a, b) => Math.abs(a.lh - targetH) - Math.abs(b.lh - targetH))[0];
-      if (closest) chosenSet.add(closest.lineIdx);
-    }
+    matching.forEach((v) => {
+      if (!hasAvc || v.isAvc) chosenSet.add(v.lineIdx);
+    });
     allowedVariantIdx = chosenSet;
   }
 

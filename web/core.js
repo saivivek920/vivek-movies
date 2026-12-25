@@ -444,7 +444,7 @@ const Quality = {
     if (norm.includes('4K')) verifiedNo4k.delete(k);
     this.set(id, norm[0]);
   },
-  markNo4k(id, fallbackTag = '1080p') {
+  markNo4k(id, fallbackTag = 'HD') {
     if (!id) return;
     const k = String(id);
     verifiedNo4k.add(k);
@@ -858,6 +858,7 @@ function qualityTag(height, quality) {
   if (height >= 1080) return '1080p';
   if (height >= 720) return '720p';
   if (height >= 480) return '480p';
+  if (height >= 360) return '360p';
   return '';
 }
 

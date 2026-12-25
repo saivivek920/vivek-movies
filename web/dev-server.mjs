@@ -3543,7 +3543,7 @@ async function resolveOfficialYoutubeMovie(ctx) {
         }
         const order = ['4K', '1080p', '720p', '480p', '360p'];
         const qualities = order.filter((q) => qSet.has(q));
-        if (!qualities.length) qualities.push('1080p', '720p', '480p');
+        if (!qualities.length) qualities.push('HD');
         const maxQ = qualities[0] === '4K' ? '4K' : qualities[0];
         let score = (4 - idx) * 20;
         if (/full[\s_-]*(length)?[\s_-]*movie/i.test(vTitle)) score += 60;

@@ -3295,7 +3295,7 @@ const Player = {
             this.updateQualityLabel?.();
           } else if (typeof Quality.markNo4k === 'function') {
             const topNon4k = (this.streams || [])[0];
-            const bestTag = topNon4k ? qualityTag(topNon4k.height, topNon4k.quality) : '1080p';
+            const bestTag = topNon4k ? qualityTag(topNon4k.height, topNon4k.quality) : 'HD';
             Quality.markNo4k(ctx.id, bestTag || 'HD');
           }
         }).catch(() => {});
@@ -3506,6 +3506,9 @@ const Player = {
     video.addEventListener('loadedmetadata', onReady, { once: true });
     video.addEventListener('loadeddata', clearConnectUi, { once: true });
     video.addEventListener('canplay', clearConnectUi, { once: true });
+    video.addEventListener('resize', () => {
+      if (seqAtStart === this.loadSeq && this.current === stream) this.updateQualityLabel?.();
+    });
 
     const isHls = stream.type === 'hls' || /\.m3u8(\?|$)/i.test(stream.url) || /\/api\/hls\?/i.test(stream.url);
     const HlsCtor = isHls ? await ensureHls() : null;
@@ -3524,9 +3527,9 @@ const Player = {
         lowLatencyMode: false,
         backBufferLength: 22,
         startFragPrefetch: true,
-        abrEwmaDefaultEstimate: 2400000,
-        abrBandWidthFactor: 0.80,
-        abrBandWidthUpFactor: 0.65,
+        abrEwmaDefaultEstimate: 5500000,
+        abrBandWidthFactor: 0.90,
+        abrBandWidthUpFactor: 0.75,
         fragLoadingTimeOut: 14000,
         fragLoadingMaxRetry: 6,
         fragLoadingRetryDelay: 350,
@@ -3536,17 +3539,20 @@ const Player = {
       this.hls = hls;
       hls.loadSource(stream.url);
       hls.attachMedia(video);
+      hls.on(HlsCtor.Events.LEVEL_SWITCHED, () => {
+        if (seqAtStart === this.loadSeq && this.current === stream) this.updateQualityLabel?.();
+      });
       hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
         if (this.activeSub === 'off') {
           try { hls.subtitleTrack = -1; hls.subtitleDisplay = false; } catch {}
         }
-        /* Start at requested resolution tier (e.g. 1080p); hard-lock level only on manual quality selection so slow links don't freeze */
-        if (Array.isArray(hls.levels) && hls.levels.length > 1 && stream.height) {
+        /* Lock or start cleanly at requested tier, using actual widescreen pixel bounds */
+        if (Array.isArray(hls.levels) && hls.levels.length && stream.height) {
           const wantH = Number(stream.height) || 0;
           const levelTier = (lv) => {
             const w = Number(lv?.width) || 0;
             const h = Number(lv?.height) || 0;
-            return (w >= 3600 || h >= 2000) ? 2160 : (w >= 1800 || h >= 1000) ? 1080 : (w >= 1100 || h >= 680) ? 720 : 480;
+            return (w >= 3200 || h >= 1800) ? 2160 : (w >= 1600 || h >= 900) ? 1080 : (w >= 1000 || h >= 600) ? 720 : (w >= 780 || h >= 420) ? 480 : 360;
           };
           let bestIdx = hls.levels.findIndex((lv) => levelTier(lv) === wantH);
           if (bestIdx < 0) {
@@ -3555,11 +3561,23 @@ const Player = {
               const d = Math.abs(levelTier(lv) - wantH);
               if (d < bestDiff) { bestDiff = d; bestIdx = i; }
             });
+            /* If browser omitted unplayable codec tier (e.g. hvc1 1080p), sync accurate playable resolution */
+            if (bestIdx >= 0) {
+              const actualTier = levelTier(hls.levels[bestIdx]);
+              if (actualTier && actualTier !== wantH) {
+                stream.height = actualTier;
+                stream.quality = actualTier >= 2000 ? '4K' : `${actualTier}p`;
+                if (this.ctx?.id && typeof Quality?.setList === 'function') {
+                  Quality.setList(this.ctx.id, normalizeQualityLabels(this.streams || []));
+                }
+                this.updateQualityLabel?.();
+              }
+            }
           }
           if (bestIdx >= 0) {
             try {
               hls.startLevel = bestIdx;
-              if (opts.lockQuality) {
+              if (opts.lockQuality || hls.levels.length === 1) {
                 hls.currentLevel = bestIdx;
                 hls.nextLevel = bestIdx;
               }
@@ -3647,7 +3665,7 @@ const Player = {
     const sameUrl = stream.url === this.current?.url;
     const sameComp = (stream.compAudioUrl || '') === (this.current?.compAudioUrl || '');
     const sameQuality = !opts.lockQuality || Number(stream.height || 0) === Number(this.current?.height || 0);
-    if (sameUrl && sameComp && sameQuality) return;
+    if (sameUrl && sameComp && sameQuality && !(opts.lockQuality && this.hls && Array.isArray(this.hls.levels) && this.hls.levels.length > 1)) return;
 
     const prevAudioKey = this.audioKey;
     const newAudioKey = audioInfo(stream, this.ctx).key;
@@ -3661,7 +3679,7 @@ const Player = {
       const lvIdx = this.hls.levels.findIndex((lv) => {
         const w = Number(lv?.width) || 0;
         const h = Number(lv?.height) || 0;
-        const tH = (w >= 3600 || h >= 2000) ? 2160 : (w >= 1800 || h >= 1000) ? 1080 : (w >= 1100 || h >= 680) ? 720 : 480;
+        const tH = (w >= 3200 || h >= 1800) ? 2160 : (w >= 1600 || h >= 900) ? 1080 : (w >= 1000 || h >= 600) ? 720 : (w >= 780 || h >= 420) ? 480 : 360;
         return tH === wantH;
       });
       if (lvIdx >= 0) {
@@ -4615,19 +4633,32 @@ const Player = {
     const vw = Number(this.video?.videoWidth || 0);
     const vh = Number(this.video?.videoHeight || 0);
     const actualTag =
-      vw >= 3600 || vh >= 2000
+      vw >= 3200 || vh >= 1800
         ? '4K'
-        : vw >= 1800 || vh >= 1000
+        : vw >= 1600 || vh >= 900
           ? '1080p'
-          : vw >= 1100 || vh >= 680
+          : vw >= 1000 || vh >= 600
             ? '720p'
-            : vw >= 780 || vh >= 450
+            : vw >= 780 || vh >= 420
               ? '480p'
               : vh > 0 || vw > 0
                 ? '360p'
                 : '';
+    if (actualTag && this.current.type !== 'embed') {
+      const actualH = actualTag === '4K' ? 2160 : (parseInt(actualTag, 10) || 0);
+      if (this.current.quality !== actualTag) {
+        this.current.quality = actualTag;
+        if (actualH) this.current.height = actualH;
+        if (this.ctx?.id && typeof Quality?.setList === 'function') {
+          if (actualTag !== '4K' && Quality.get(this.ctx.id) === '4K' && !(this.streams || []).some((s) => (s.height || 0) >= 2000)) {
+            Quality.markNo4k?.(this.ctx.id, actualTag);
+          }
+          Quality.setList(this.ctx.id, normalizeQualityLabels(this.streams || []));
+        }
+      }
+    }
     const label = actualTag || this.current.quality || (this.current.height ? `${this.current.height}p` : 'HD');
-    const is4k = vw >= 3600 || vh >= 2000 || (!vh && !vw && ((this.current.height || 0) >= 2000 || /4k|uhd|2160/i.test(String(label))));
+    const is4k = vw >= 3200 || vh >= 1800 || (!vh && !vw && ((this.current.height || 0) >= 2000 || /4k|uhd|2160/i.test(String(label))));
     if (tag) tag.textContent = is4k ? '4K' : String(label);
     btn.title = `Quality: ${is4k ? '4K' : label}`;
   },
