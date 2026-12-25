@@ -1447,8 +1447,11 @@ async function viewTitle(type, id, sig) {
         const label = best ? qualityTag(best.height, best.quality) : '';
         if (label) {
           Quality.set(data.id, label);
+          const chip = $('#detailQualChip', root);
           const slot = $('#detailQualSlot', root);
-          if (slot) slot.outerHTML = `<span class="chip ${label === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(label)}</span>`;
+          const chipHtml = `<span class="chip ${label === '4K' ? 'chip--4k' : 'chip--hd'}" id="detailQualChip">${esc(label)}</span>`;
+          if (chip) chip.outerHTML = chipHtml;
+          else if (slot) slot.outerHTML = chipHtml;
         }
       };
 
@@ -2499,6 +2502,162 @@ async function resolveFromCatalogue(ctx, signal = null) {
   }
 }
 
+const ATMOS_PROFILES = [
+  { id: 'atmos_max', label: 'Dolby Atmos Max', desc: 'High loudness, deep bass, crisp dialogue & 3D spatial width', gainPct: '+200%', gain: 1.95, low: 3.5, mid: 2.6, high: 2.2, width: 1.38, thresh: -22, ratio: 3.2 },
+  { id: 'atmos_bal', label: 'Dolby Atmos Theater', desc: 'Balanced cinema dynamics & wide spatial surround', gainPct: '+150%', gain: 1.48, low: 2.8, mid: 2.0, high: 1.8, width: 1.28, thresh: -20, ratio: 2.6 },
+  { id: 'voice', label: 'Crystal Voice Boost', desc: 'Max dialogue clarity & boosted quiet speech for mobile speakers', gainPct: '+165%', gain: 1.65, low: 1.0, mid: 4.5, high: 2.0, width: 1.08, thresh: -26, ratio: 4.0 },
+  { id: 'off', label: 'Original Audio', desc: 'Bypass spatial DSP & loudness boost', gainPct: '100%', gain: 1.0, low: 0, mid: 0, high: 0, width: 1.0, thresh: -6, ratio: 1.0 },
+];
+
+const AtmosAudio = {
+  ctx: null,
+  nodesByEl: new WeakMap(),
+  chains: new Set(),
+
+  getMode() {
+    const m = String(Prefs.get()?.soundMode || 'atmos_max');
+    return ATMOS_PROFILES.some((p) => p.id === m) ? m : 'atmos_max';
+  },
+
+  getProfile() {
+    const m = this.getMode();
+    return ATMOS_PROFILES.find((p) => p.id === m) || ATMOS_PROFILES[0];
+  },
+
+  getModeLabel() {
+    return this.getProfile().label;
+  },
+
+  setMode(modeId) {
+    Prefs.set({ soundMode: modeId });
+    this.applyProfileAll();
+  },
+
+  isCorsSafe(url) {
+    const u = String(url || '');
+    if (!u || u.startsWith('data:') || u.startsWith('blob:')) return true;
+    if (u.startsWith('/')) return true;
+    if (typeof SERVER_ORIGIN === 'string' && SERVER_ORIGIN && u.startsWith(SERVER_ORIGIN + '/')) return true;
+    return /^https:\/\/[^/]*(?:pixeldrain\.(?:com|dev)|\.r2\.dev)\//i.test(u);
+  },
+
+  ensureCtx() {
+    if (!this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      this.ctx = new AC({ latencyHint: 'playback' });
+    }
+    if (this.ctx.state === 'suspended') {
+      Promise.resolve(this.ctx.resume()).catch(() => {});
+    }
+    return this.ctx;
+  },
+
+  resume() {
+    try {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        Promise.resolve(this.ctx.resume()).catch(() => {});
+      }
+    } catch {}
+  },
+
+  applyProfileToChain(ch) {
+    if (!this.ctx || !ch) return;
+    const p = this.getProfile();
+    const t = this.ctx.currentTime;
+    ch.eqLow.gain.setTargetAtTime(p.low, t, 0.04);
+    ch.eqMid.gain.setTargetAtTime(p.mid, t, 0.04);
+    ch.eqHigh.gain.setTargetAtTime(p.high, t, 0.04);
+    const same = (1 + p.width) * 0.5;
+    const cross = (1 - p.width) * 0.5;
+    ch.ll.gain.setTargetAtTime(same, t, 0.04);
+    ch.rr.gain.setTargetAtTime(same, t, 0.04);
+    ch.lr.gain.setTargetAtTime(cross, t, 0.04);
+    ch.rl.gain.setTargetAtTime(cross, t, 0.04);
+    ch.comp.threshold.setTargetAtTime(p.thresh, t, 0.04);
+    ch.comp.ratio.setTargetAtTime(p.ratio, t, 0.04);
+    ch.boost.gain.setTargetAtTime(p.gain, t, 0.04);
+  },
+
+  applyProfileAll() {
+    this.chains.forEach((ch) => {
+      try { this.applyProfileToChain(ch); } catch {}
+    });
+  },
+
+  attach(el, srcUrl = '') {
+    if (!el || !this.isCorsSafe(srcUrl)) return;
+    try {
+      if (!this.nodesByEl.has(el)) {
+        el.crossOrigin = 'anonymous';
+        const ctx = this.ensureCtx();
+        if (!ctx) return;
+        const src = ctx.createMediaElementSource(el);
+        const eqLow = ctx.createBiquadFilter();
+        eqLow.type = 'lowshelf';
+        eqLow.frequency.value = 75;
+        const eqMid = ctx.createBiquadFilter();
+        eqMid.type = 'peaking';
+        eqMid.frequency.value = 2600;
+        eqMid.Q.value = 1.1;
+        const eqHigh = ctx.createBiquadFilter();
+        eqHigh.type = 'highshelf';
+        eqHigh.frequency.value = 9500;
+        eqHigh.channelCount = 2;
+        eqHigh.channelCountMode = 'explicit';
+
+        const splitter = ctx.createChannelSplitter(2);
+        const merger = ctx.createChannelMerger(2);
+        const ll = ctx.createGain();
+        const lr = ctx.createGain();
+        const rl = ctx.createGain();
+        const rr = ctx.createGain();
+
+        const comp = ctx.createDynamicsCompressor();
+        comp.knee.value = 12;
+        comp.attack.value = 0.006;
+        comp.release.value = 0.16;
+
+        const boost = ctx.createGain();
+
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -1.2;
+        limiter.knee.value = 0;
+        limiter.ratio.value = 20;
+        limiter.attack.value = 0.001;
+        limiter.release.value = 0.05;
+
+        src.connect(eqLow);
+        eqLow.connect(eqMid);
+        eqMid.connect(eqHigh);
+        eqHigh.connect(splitter);
+        splitter.connect(ll, 0);
+        splitter.connect(rl, 0);
+        splitter.connect(rr, 1);
+        splitter.connect(lr, 1);
+        ll.connect(merger, 0, 0);
+        lr.connect(merger, 0, 0);
+        rr.connect(merger, 0, 1);
+        rl.connect(merger, 0, 1);
+        merger.connect(comp);
+        comp.connect(boost);
+        boost.connect(limiter);
+        limiter.connect(ctx.destination);
+
+        const ch = { eqLow, eqMid, eqHigh, ll, lr, rl, rr, comp, boost, limiter };
+        this.nodesByEl.set(el, ch);
+        this.chains.add(ch);
+        this.applyProfileToChain(ch);
+      } else {
+        this.resume();
+        this.applyProfileToChain(this.nodesByEl.get(el));
+      }
+    } catch {
+      /* gracefully fall back to native element audio */
+    }
+  },
+};
+
 /* 11. Hardened Professional Video Player ----------------------------------- */
 const Player = {
   el: null,
@@ -2636,6 +2795,7 @@ const Player = {
 
               <button type="button" class="pcbtn" id="psubs" aria-label="Subtitles" title="Subtitles">${icon('subtitle')}</button>
               <button type="button" class="pcbtn pcbtn--label" id="paudio" aria-label="Audio track" title="Audio"><span id="paudioTag">AUD</span></button>
+              <button type="button" class="pcbtn pcbtn--label" id="psound" aria-label="Dolby Atmos sound" title="Dolby Atmos Sound"><span id="psoundTag">ATMOS</span></button>
               <button type="button" class="pcbtn pcbtn--label" id="pquality" aria-label="Video quality" title="Quality"><span id="pqualityTag">HD</span></button>
               <button type="button" class="pcbtn" id="pfit" aria-label="Toggle screen fit" title="Fit / Fill Screen">${icon('fit')}</button>
               <button type="button" class="pcbtn" id="ppip" aria-label="Picture in Picture" title="Picture in Picture">${icon('pip')}</button>
@@ -2903,19 +3063,25 @@ const Player = {
       this.playStream(this.pickDefault());
       if (ctx.type !== 'live' && typeof fetch4kStreamSources === 'function' && !(this.streams || []).some((s) => (s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || '')))) {
         fetch4kStreamSources(ctx, this.loadCtrl.signal).then((extra) => {
-          if (seq !== this.loadSeq || !this.el || !Array.isArray(extra) || !extra.length) return;
+          if (seq !== this.loadSeq || !this.el) return;
           const seenUrls = new Set((this.streams || []).map((s) => s.url));
           let added4k = false;
-          for (const s of extra) {
-            if (s && s.url && !seenUrls.has(s.url)) {
-              seenUrls.add(s.url);
-              this.streams.push(s);
-              if ((s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''))) added4k = true;
+          if (Array.isArray(extra)) {
+            for (const s of extra) {
+              if (s && s.url && !seenUrls.has(s.url)) {
+                seenUrls.add(s.url);
+                this.streams.push(s);
+                if ((s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''))) added4k = true;
+              }
             }
           }
           if (added4k) {
             Quality.set(ctx.id, '4K');
             this.updateQualityLabel?.();
+          } else if (typeof Quality.markNo4k === 'function') {
+            const topNon4k = (this.streams || [])[0];
+            const bestTag = topNon4k ? qualityTag(topNon4k.height, topNon4k.quality) : '1080p';
+            Quality.markNo4k(ctx.id, bestTag || 'HD');
           }
         }).catch(() => {});
       }
@@ -2993,16 +3159,17 @@ const Player = {
     this.cleanupSwapVid?.();
     this.cleanupCompAv?.();
     const is4kInput = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
+    const hasSurroundWarn = Boolean(stream.audioWarn || stream.audioCodec === 'eac3');
     let compStream = null;
     if (stream.compAudioUrl) {
       compStream = { url: stream.compAudioUrl, type: 'audio', label: stream.label || '' };
-    } else if (is4kInput && (stream.audioWarn || stream.audioCodec === 'eac3')) {
+    } else if (hasSurroundWarn) {
       compStream = this.pickCompanionAacStream?.(stream, this.audioKey) || null;
       if (!compStream && /\/api\/media\?m=([^&]+)/i.test(stream.url || '')) {
         const mTok = String(stream.url).match(/\/api\/media\?m=([^&]+)/i)?.[1];
         if (mTok) compStream = { url: `${SERVER_ORIGIN}/api/audio?m=${mTok}&at=0`, type: 'audio', label: stream.label || '' };
       }
-      if (!compStream) {
+      if (!compStream && is4kInput) {
         const aacBest = this.pickBestAacStream?.();
         if (aacBest && aacBest.url !== stream.url) {
           stream = aacBest;
@@ -3035,6 +3202,7 @@ const Player = {
       this.mountCompAudio(video, compStream, initSeekSec);
     } else {
       video.muted = Boolean(this.userMuted);
+      AtmosAudio.attach(video, stream.url);
     }
     this.watchdogTimer = setTimeout(() => {
       if (
@@ -3070,8 +3238,10 @@ const Player = {
         /* noop */
       }
       this.ignoreStallUntil = Date.now() + 3000;
-      if (keep.playing) Promise.resolve(this.video.play()).catch(() => this.showControls());
-      else this.showControls(true);
+      if (keep.playing) {
+        AtmosAudio.resume();
+        Promise.resolve(this.video.play()).catch(() => this.showControls());
+      } else this.showControls(true);
     };
     video.addEventListener('loadedmetadata', onReady, { once: true });
 
@@ -3081,13 +3251,15 @@ const Player = {
 
     if (isHls && HlsCtor && HlsCtor.isSupported()) {
       const hls = new HlsCtor({
+        capLevelToPlayerSize: false,
+        startPosition: keep?.time > 0 ? keep.time : -1,
         maxBufferLength: 28,
         maxMaxBufferLength: 60,
         enableWorker: true,
         lowLatencyMode: false,
         backBufferLength: 35,
         startFragPrefetch: true,
-        abrEwmaDefaultEstimate: 3500000,
+        abrEwmaDefaultEstimate: 5500000,
         abrBandWidthFactor: 0.78,
         abrBandWidthUpFactor: 0.58,
         fragLoadingMaxRetry: 5,
@@ -3100,6 +3272,30 @@ const Player = {
       hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
         if (this.activeSub === 'off') {
           try { hls.subtitleTrack = -1; hls.subtitleDisplay = false; } catch {}
+        }
+        /* Pin exact requested resolution level (e.g. 1080p) so ABR never drops 1080p to 720p */
+        if (Array.isArray(hls.levels) && hls.levels.length > 1 && stream.height) {
+          const wantH = Number(stream.height) || 0;
+          const levelTier = (lv) => {
+            const w = Number(lv?.width) || 0;
+            const h = Number(lv?.height) || 0;
+            return (w >= 3600 || h >= 2000) ? 2160 : (w >= 1800 || h >= 1000) ? 1080 : (w >= 1100 || h >= 680) ? 720 : 480;
+          };
+          let bestIdx = hls.levels.findIndex((lv) => levelTier(lv) === wantH);
+          if (bestIdx < 0) {
+            let bestDiff = 99999;
+            hls.levels.forEach((lv, i) => {
+              const d = Math.abs(levelTier(lv) - wantH);
+              if (d < bestDiff) { bestDiff = d; bestIdx = i; }
+            });
+          }
+          if (bestIdx >= 0) {
+            try {
+              hls.startLevel = bestIdx;
+              hls.currentLevel = bestIdx;
+              hls.nextLevel = bestIdx;
+            } catch {}
+          }
         }
         const wantLang = String(this.audioKey || this.ctx?.preferredAudioKey || '').split(':')[0].trim().toLowerCase();
         if (wantLang && Array.isArray(hls.audioTracks) && hls.audioTracks.length > 1) {
@@ -3118,7 +3314,10 @@ const Player = {
           }
         }
         this.updateAudioLabel();
-        if (!keep) Promise.resolve(video.play()).catch(() => this.showControls());
+        if (!keep) {
+          AtmosAudio.resume();
+          Promise.resolve(video.play()).catch(() => this.showControls());
+        }
       });
       hls.on(HlsCtor.Events.ERROR, (_e, d) => {
         if (!d) return;
@@ -3150,7 +3349,10 @@ const Player = {
       video.preload = 'auto';
       video.src = stream.url;
       video.load();
-      if (!keep) Promise.resolve(video.play()).catch(() => this.showControls());
+      if (!keep) {
+        AtmosAudio.resume();
+        Promise.resolve(video.play()).catch(() => this.showControls());
+      }
     }
 
     this.attachTracks(stream);
@@ -3310,6 +3512,7 @@ const Player = {
     preAv.preload = 'auto';
     preAv.muted = Boolean(this.userMuted);
     preAv.volume = Math.max(0.05, Number(video.volume ?? 1));
+    AtmosAudio.attach(preAv, compStream.url);
     if (!isDirect) {
       preAv.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
     }
@@ -3328,8 +3531,11 @@ const Player = {
       compAv.preload = 'auto';
       compAv.muted = Boolean(this.userMuted);
       compAv.volume = Math.max(0.05, Number(video.volume ?? 1));
+      AtmosAudio.attach(compAv, compStream.url);
       this.el.appendChild(compAv);
       this.compAv = compAv;
+    } else {
+      AtmosAudio.attach(compAv, compStream.url);
     }
 
     const isStale = () => seqAtStart !== this.loadSeq || this.compAv !== compAv || this.video !== video;
@@ -3723,26 +3929,33 @@ const Player = {
     this.badUrls = this.badUrls || new Set();
     if (failedStream?.url) this.badUrls.add(failedStream.url);
 
-    const pickCandidate = (pool) => {
+    const pickCandidate = (pool, minH = 0) => {
       const candidates = pool.filter(
-        (s) => s && s.url && !this.badUrls.has(s.url) && !s.audioWarn,
+        (s) => s && s.url && !this.badUrls.has(s.url) && !s.audioWarn && (s.height || 0) >= minH,
       );
       const anyPool = candidates.length
         ? candidates
-        : pool.filter((s) => s && s.url && !this.badUrls.has(s.url));
+        : pool.filter((s) => s && s.url && !this.badUrls.has(s.url) && (s.height || 0) >= minH);
       if (!anyPool.length) return null;
-      /* Prefer same or highest quality mirror (4K/1080p) — never downgrade just to "smooth" */
+      /* Prefer same or highest quality mirror (4K/1080p) — never downgrade unless no backup exists at failedH */
       anyPool.sort((a, b) => {
         const aSame = (a.height || 0) >= failedH ? 1 : 0;
         const bSame = (b.height || 0) >= failedH ? 1 : 0;
         if (aSame !== bSame) return bSame - aSame;
+        const aOrig = !a.isMirror ? 1 : 0;
+        const bOrig = !b.isMirror ? 1 : 0;
+        if (aOrig !== bOrig) return bOrig - aOrig;
         return (b.height || 0) - (a.height || 0);
       });
       return anyPool[0];
     };
 
     const group = this.activeGroup();
-    let next = pickCandidate((group && group.streams) || []) || pickCandidate(this.streams || []);
+    let next =
+      pickCandidate((group && group.streams) || [], failedH) ||
+      pickCandidate(this.streams || [], failedH) ||
+      pickCandidate((group && group.streams) || [], 0) ||
+      pickCandidate(this.streams || [], 0);
 
     /* Mint fresh signed URLs once if cached links timed out / expired */
     if (!next && !this.triedForceRefresh) {
@@ -4036,8 +4249,10 @@ const Player = {
   togglePlay() {
     const video = this.video;
     if (!video) return;
-    if (video.paused) Promise.resolve(video.play()).catch(() => {});
-    else video.pause();
+    if (video.paused) {
+      AtmosAudio.resume();
+      Promise.resolve(video.play()).catch(() => {});
+    } else video.pause();
   },
 
   applyVideoTransform() {
@@ -4090,12 +4305,34 @@ const Player = {
     const tag = this.el && $('#pqualityTag', this.el);
     const btn = this.el && $('#pquality', this.el);
     if (!btn || !this.current) return;
+    const vw = Number(this.video?.videoWidth || 0);
     const vh = Number(this.video?.videoHeight || 0);
-    const actualTag = vh >= 2000 ? '4K' : vh >= 1000 ? '1080p' : vh >= 700 ? '720p' : vh >= 450 ? '480p' : vh > 0 ? '360p' : '';
+    const actualTag =
+      vw >= 3600 || vh >= 2000
+        ? '4K'
+        : vw >= 1800 || vh >= 1000
+          ? '1080p'
+          : vw >= 1100 || vh >= 680
+            ? '720p'
+            : vw >= 780 || vh >= 450
+              ? '480p'
+              : vh > 0 || vw > 0
+                ? '360p'
+                : '';
     const label = actualTag || this.current.quality || (this.current.height ? `${this.current.height}p` : 'HD');
-    const is4k = vh >= 2000 || (!vh && ((this.current.height || 0) >= 2000 || /4k|uhd|2160/i.test(String(label))));
+    const is4k = vw >= 3600 || vh >= 2000 || (!vh && !vw && ((this.current.height || 0) >= 2000 || /4k|uhd|2160/i.test(String(label))));
     if (tag) tag.textContent = is4k ? '4K' : String(label);
     btn.title = `Quality: ${is4k ? '4K' : label}`;
+  },
+
+  updateSoundLabel() {
+    const btn = this.el && $('#psound', this.el);
+    const tag = this.el && $('#psoundTag', this.el);
+    if (!btn) return;
+    const mode = AtmosAudio.getMode();
+    if (tag) tag.textContent = mode === 'off' ? 'STD' : 'ATMOS';
+    btn.classList.toggle('is-active', mode !== 'off');
+    btn.title = `Sound: ${AtmosAudio.getModeLabel()}`;
   },
 
   updateAudioLabel() {
@@ -4302,8 +4539,13 @@ const Player = {
     $('#pquality', el).addEventListener('click', () => this.qualitySheet());
     $('#psubs', el).addEventListener('click', () => this.subSheet());
     $('#paudio', el).addEventListener('click', () => this.audioSheet());
+    $('#psound', el)?.addEventListener('click', () => {
+      AtmosAudio.resume();
+      this.soundSheet();
+    });
     $('#pfull', el).addEventListener('click', () => toggleFullscreen(el, stage));
     $('#psheetClose', el).addEventListener('click', () => this.closeSheet());
+    this.updateSoundLabel();
     try {
       video.textTracks?.addEventListener?.('addtrack', (ev) => {
         if (!this.el || !ev?.track) return;
@@ -4503,6 +4745,7 @@ const Player = {
     video.addEventListener('waiting', armStallWatchdog);
     video.addEventListener('stalled', armStallWatchdog);
     video.addEventListener('play', () => {
+      AtmosAudio.resume();
       syncPlayIcons(true);
       this.lastPosAdvancedAt = Date.now();
       this.showControls();
@@ -4603,6 +4846,7 @@ const Player = {
       [
         { label: 'Server / Source', right: `${this.current?.provider || 'Primary'} ›`, keepOpen: true, run: () => this.serverSheet() },
         { label: 'Audio Track', right: `${audioName} ›`, keepOpen: true, run: () => this.audioSheet() },
+        { label: 'Dolby Atmos Sound', right: `${AtmosAudio.getModeLabel()} ›`, keepOpen: true, run: () => this.soundSheet() },
         { label: 'Subtitles', right: `${subLabel} ›`, keepOpen: true, run: () => this.subSheet() },
         { label: 'Video Quality', right: `${qualLabel} ›`, keepOpen: true, run: () => this.qualitySheet() },
         { label: 'Playback Speed', right: `${rate === 1 ? 'Normal' : rate + 'x'} ›`, keepOpen: true, run: () => this.speedSheet() },
@@ -4704,35 +4948,40 @@ const Player = {
     const group = this.activeGroup();
     const activeLangWord = String(group?.lang || '').split(/[\s(/]/)[0].toLowerCase();
     const byQuality = new Map();
+    const qRank = (s, langMatches) => {
+      const isHls = s.type === 'hls' || /\.m3u8(\?|$)/i.test(s.url || '') || /\/api\/hls\?/i.test(s.url || '');
+      const isMkv = /\.mkv(?:\?|$)/i.test(s.url || '');
+      return (langMatches ? 500 : 0) + (s.audioWarn ? -250 : 250) + (s.isMirror ? -100 : 100) + (isHls ? 60 : isMkv ? -20 : 40);
+    };
     const pushQ = (s, fromOtherGroup = false) => {
       if (!s || !s.url) return;
       const h = Number(s.height) || 0;
       const is4k = h >= 2000 || /4k|2160/i.test(String(s.quality || ''));
       const qKey = is4k ? '4K' : (h ? `${h}p` : String(s.quality || 'HD'));
       const langMatches = Boolean(activeLangWord && String(s.label || '').toLowerCase().includes(activeLangWord));
+      const rank = qRank(s, langMatches);
       const prev = byQuality.get(qKey);
-      if (!prev) {
-        byQuality.set(qKey, { stream: s, qKey, is4k, h: is4k ? 2160 : h, fromOtherGroup, langMatches });
-      } else if ((!prev.langMatches && langMatches) || (prev.stream.audioWarn && !s.audioWarn)) {
-        byQuality.set(qKey, { stream: s, qKey, is4k, h: is4k ? 2160 : h, fromOtherGroup, langMatches });
+      if (!prev || rank > prev.rank) {
+        byQuality.set(qKey, { stream: s, qKey, is4k, h: is4k ? 2160 : h, fromOtherGroup, langMatches, rank });
       }
     };
-    const groupList = (group ? group.streams : [...this.streams]).filter((s) => s && !s.isMirror);
+    const groupList = (group ? group.streams : [...this.streams]).filter((s) => s && s.url);
     groupList.sort((a, b) => (b.height || 0) - (a.height || 0)).forEach((s) => pushQ(s, false));
 
-    /* Always show 4K Ultra HD in Video Quality menu when ANY track resolved 4K */
+    /* Only show 4K Ultra HD in Video Quality menu when a verified 4K stream resolved */
     const all4k = (this.streams || [])
-      .filter((s) => s && !s.isMirror && ((s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''))))
+      .filter((s) => s && s.url && !s.isMirror && ((s.height || 0) >= 2000 || /4k|2160/i.test(String(s.quality || ''))))
       .sort((a, b) => (a.audioWarn ? 1 : 0) - (b.audioWarn ? 1 : 0));
     if (all4k.length && !byQuality.has('4K')) {
       const lang4k = all4k.find((s) => activeLangWord && String(s.label || '').toLowerCase().includes(activeLangWord)) || all4k[0];
       pushQ(lang4k, true);
     }
 
+    const canOpenAndroidVlc = Boolean(NATIVE || /Android/i.test(navigator.userAgent || ''));
     const list = [...byQuality.values()].sort((a, b) => b.h - a.h);
     const items = [];
     list.forEach(({ stream: s, qKey, is4k, fromOtherGroup }) => {
-      const needsVlc4k = is4k && Boolean(s.audioWarn || s.audioCodec === 'eac3');
+      const needsVlc4k = is4k && Boolean(s.audioWarn || s.audioCodec === 'eac3') && canOpenAndroidVlc && !s.compAudioUrl;
       const label = needsVlc4k ? '4K (2160p UHD · VLC)' : (is4k ? '4K (2160p UHD)' : (s.quality || qKey));
       const sub = needsVlc4k
         ? `Dolby 5.1 / MKV · Opens in VLC${s.label && s.label !== 'Original' ? ` (${s.label.replace(/^Audio\s*-\s*/i, '')})` : ''}`
@@ -4907,6 +5156,24 @@ const Player = {
           this.zoom = z;
           this.applyVideoTransform();
           toast(`Zoom ${z}x`);
+        },
+      })),
+    );
+  },
+
+  soundSheet() {
+    const curMode = AtmosAudio.getMode();
+    this.openSheet(
+      'Dolby Atmos Sound Engine',
+      ATMOS_PROFILES.map((p) => ({
+        label: p.label,
+        sub: p.desc,
+        right: p.gainPct,
+        active: curMode === p.id,
+        run: () => {
+          AtmosAudio.setMode(p.id);
+          this.updateSoundLabel?.();
+          this.brandFlash(p.label, 'Spatial Audio Active');
         },
       })),
     );

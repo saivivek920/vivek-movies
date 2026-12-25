@@ -371,6 +371,8 @@ const MyList = {
   },
 };
 
+const verifiedNo4k = new Set();
+
 const Quality = {
   all() {
     return LS.get('vm.quality', {});
@@ -380,10 +382,18 @@ const Quality = {
   },
   set(id, label) {
     if (!id || !label) return;
+    if (label === '4K') verifiedNo4k.delete(String(id));
     const all = { ...this.all() };
     if (all[String(id)] === label) return;
     all[String(id)] = label;
     LS.set('vm.quality', all);
+  },
+  markNo4k(id, fallbackTag = '1080p') {
+    if (!id) return;
+    verifiedNo4k.add(String(id));
+    if (this.get(id) === '4K') {
+      this.set(id, fallbackTag || 'HD');
+    }
   },
 };
 
@@ -393,6 +403,7 @@ const Prefs = {
       audio: 'original',
       language: '',
       autoplayNext: true,
+      soundMode: 'atmos_max',
     };
   },
   get() {
@@ -1502,7 +1513,7 @@ async function fetch4kShelf(optsOrSignal = {}, maybeSignal = null) {
 
 async function sync4kBadges(items = [], signal = null) {
   const pending = (items || [])
-    .filter((it) => it && it.id && it.title && Quality.get(it.id) !== '4K')
+    .filter((it) => it && it.id && it.title && Quality.get(it.id) !== '4K' && !verifiedNo4k.has(String(it.id)))
     .slice(0, 50);
   if (!pending.length) return {};
   const packed = pending

@@ -1021,6 +1021,22 @@ function decryptPlay4uHtml(html, watchUrl) {
   return sandbox.__PA_PLAY__;
 }
 
+function inferHlsVariantHeight(infLine = '') {
+  const resM = infLine.match(/RESOLUTION=(\d+)x(\d+)/);
+  if (resM) {
+    const w = Number(resM[1]);
+    const h = Number(resM[2]);
+    if (w >= 3600 || h >= 2000) return { width: w, height: h, labelH: 2160 };
+    if (w >= 1800 || h >= 1000) return { width: w, height: h, labelH: 1080 };
+    if (w >= 1100 || h >= 680) return { width: w, height: h, labelH: 720 };
+    return { width: w, height: h, labelH: 480 };
+  }
+  const bwM = infLine.match(/(?:^|,)BANDWIDTH=(\d+)/);
+  const bw = bwM ? Number(bwM[1]) : 0;
+  const labelH = bw >= 4500000 ? 2160 : bw >= 1800000 ? 1080 : bw >= 800000 ? 720 : 720;
+  return { width: 0, height: labelH, labelH };
+}
+
 function parseMasterM3u8Meta(masterTxt, masterUrl) {
   const audios = [];
   const subs = [];
@@ -1052,21 +1068,12 @@ function parseMasterM3u8Meta(masterTxt, masterUrl) {
         });
       }
     } else if (ln.startsWith('#EXT-X-STREAM-INF:')) {
-      const resM = ln.match(/RESOLUTION=(\d+)x(\d+)/);
       const codM = ln.match(/CODECS="([^"]+)"/);
       const bwM = ln.match(/(?:^|,)BANDWIDTH=(\d+)/);
       const idM = ln.match(/STABLE-VARIANT-ID="([^"]+)"/);
       const nextUri = (lines[i + 1] || '').trim();
       if (nextUri && !nextUri.startsWith('#')) {
-        const width = resM ? Number(resM[1]) : 0;
-        const height = resM ? Number(resM[2]) : 720;
-        const labelH = width >= 3600 || height >= 2000
-          ? 2160
-          : width >= 1800 || height >= 1000
-            ? 1080
-            : width >= 1100 || height >= 680
-              ? 720
-              : 480;
+        const { width, height, labelH } = inferHlsVariantHeight(ln);
         const codecs = codM ? codM[1] : 'avc1';
         variants.push({
           width,
@@ -1314,10 +1321,7 @@ export function rewriteHlsPlaylist(body, baseUrl, referer, { lang = '', targetH 
   for (let i = 0; i < lines.length; i += 1) {
     const ln = lines[i].trim();
     if (!ln.startsWith('#EXT-X-STREAM-INF:')) continue;
-    const resM = ln.match(/RESOLUTION=(\d+)x(\d+)/);
-    const w = resM ? Number(resM[1]) : 0;
-    const h = resM ? Number(resM[2]) : 720;
-    const lh = w >= 3600 || h >= 2000 ? 2160 : w >= 1800 || h >= 1000 ? 1080 : w >= 1100 || h >= 680 ? 720 : 480;
+    const { labelH: lh } = inferHlsVariantHeight(ln);
     const isAvc = /CODECS="avc1/i.test(ln);
     candVariants.push({ lineIdx: i, lh, isAvc });
   }

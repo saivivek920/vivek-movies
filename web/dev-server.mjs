@@ -1704,7 +1704,17 @@ const server = http.createServer(async (req, res) => {
       const analyzeUs = attempt === 0 ? '400000' : '1200000';
       const preRoll = ssSec > 0.2 ? Math.min(ssSec, 0.35) : 0;
       const fastSeek = ssSec > 0.2 ? Math.max(0, ssSec - preRoll) : 0;
-      const afChain = `${ssSec > 0.2 ? 'afade=t=in:st=0:d=0.05,' : ''}aresample=matrix_encoding=dplii:async=1:first_pts=0,volume=0.68,alimiter=limit=0.90`;
+      const afParts = [
+        ...(ssSec > 0.2 ? ['afade=t=in:st=0:d=0.05'] : []),
+        'aresample=matrix_encoding=dplii:async=1:first_pts=0',
+        'equalizer=f=75:t=q:w=1.2:g=2.8',
+        'equalizer=f=2600:t=q:w=1.3:g=2.4',
+        'equalizer=f=9500:t=q:w=1.4:g=1.8',
+        'stereotools=mlev=1.0:slev=1.35:softclip=1',
+        'acompressor=threshold=0.12:ratio=2.4:attack=10:release=140:makeup=2.8',
+        'alimiter=limit=0.96:attack=4:release=45:level=0',
+      ];
+      const afChain = afParts.join(',');
       const ffArgs = [
         '-nostdin', '-hide_banner', '-loglevel', 'error',
         '-analyzeduration', analyzeUs, '-probesize', probeSz,
@@ -1716,7 +1726,7 @@ const server = http.createServer(async (req, res) => {
           ? ['-c:a', 'copy', '-f', 'adts', 'pipe:1']
           : [
               '-af', afChain,
-              '-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '192k',
+              '-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '320k',
               '-f', 'mp3', 'pipe:1',
             ]),
       ];
@@ -1832,7 +1842,7 @@ const server = http.createServer(async (req, res) => {
           '-i', localSrc,
           '-map', '0:v:0', '-map', `0:a:${atIdx}?`,
           '-c:v', 'copy',
-          ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '128k']),
+          ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '256k']),
           '-avoid_negative_ts', 'make_zero',
           '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
           '-frag_duration', '1000000',
