@@ -29,8 +29,13 @@ async function annotateOttBadges(root, items, sig) {
     const key = rawGo.replace('/', ':');
     const box = $('.card__badges', card);
     if (!box) return;
-    if (id && badgeMap[id] === '4K' && !box.querySelector('.chip--4k')) {
-      box.innerHTML = `<span class="chip chip--4k">4K</span>` + box.innerHTML.replace(/<span class="chip chip--hd">[^<]*<\/span>/g, '');
+    if (id && badgeMap[id] === '4K') {
+      if (!box.querySelector('.chip--4k')) {
+        box.innerHTML = `<span class="chip chip--4k">4K</span>` + box.innerHTML.replace(/<span class="chip chip--(?:4k|hd)">[^<]*<\/span>/g, '');
+      } else {
+        box.innerHTML = box.innerHTML.replace(/<span class="chip chip--hd">[^<]*<\/span>/g, '');
+      }
+      if (typeof refreshHeroQualChips === 'function') refreshHeroQualChips(root, id);
     }
     const hits = provMap[key];
     if (!hits || !hits.length || box.querySelector('.chip--ott')) return;
@@ -88,9 +93,37 @@ function haptic(ms = 8) {
 }
 
 function qualityChip(item) {
-  const tag = Quality.get(item.id);
+  const list = typeof Quality.getList === 'function' ? Quality.getList(item.id) : [];
+  const tag = list[0] || Quality.get(item.id);
   if (!tag) return '';
   return `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(tag)}</span>`;
+}
+
+function qualBadgesHtml(id, { max = 4 } = {}) {
+  const raw = typeof Quality.getList === 'function' ? Quality.getList(id) : [];
+  const list = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const clean = String(item || '').trim();
+    if (!clean) continue;
+    const key = clean.toUpperCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(clean);
+  }
+  const filtered = list.some((x) => x === '4K' || /^\d+p$/i.test(x))
+    ? list.filter((x) => x !== 'HD' && x !== 'Standard Stream')
+    : list;
+  return filtered
+    .slice(0, max)
+    .map((q) => `<span class="chip ${q === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(q)}</span>`)
+    .join('');
+}
+
+function refreshHeroQualChips(root, id) {
+  if (!root || !id) return;
+  const el = $(`#heroQualChips[data-qid="${CSS.escape ? CSS.escape(String(id)) : String(id)}"]`, root);
+  if (el) el.innerHTML = qualBadgesHtml(id, { max: 3 });
 }
 
 /* 2. Cards & Shelves ------------------------------------------------------- */
@@ -102,7 +135,7 @@ function posterCard(item, opts = {}) {
   const released = isTitleReleased(item);
   const badge = !released
     ? '<span class="chip chip--soon">Soon</span>'
-    : qualityChip(item) || (opts.badge ? `<span class="chip chip--hd">${esc(opts.badge)}</span>` : '');
+    : qualityChip(item) || (opts.badge ? `<span class="chip ${opts.badge === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(opts.badge)}</span>` : '');
   const sub = [item.year, item.rating ? `★ ${item.rating}` : ''].filter(Boolean).join(' · ');
   return `
     <article class="card ${opts.rank ? 'card--rank' : ''}" data-go="${esc(item.type)}/${item.id}" tabindex="0" role="button" aria-label="${esc(item.title)}">
@@ -127,7 +160,7 @@ function wideCard(item, opts = {}) {
   const released = isTitleReleased(item);
   const badge = !released
     ? '<span class="chip chip--soon">Soon</span>'
-    : qualityChip(item) || (opts.badge ? `<span class="chip chip--hd">${esc(opts.badge)}</span>` : '');
+    : qualityChip(item) || (opts.badge ? `<span class="chip ${opts.badge === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(opts.badge)}</span>` : '');
   const subParts = [];
   if (pct) {
     subParts.push(`${Math.round(pct)}% watched`);
@@ -268,11 +301,11 @@ function heroHTML(items, eyebrowOverride) {
 function heroContentHTML(item, eyebrowOverride) {
   const prog = Progress.get({ type: item.type, id: item.id, season: 1, episode: 1 });
   const inList = MyList.has({ type: item.type, id: item.id });
-  const tag = Quality.get(item.id);
   const gNames = genreTags(item.genres);
   const langName = item.lang ? (DISPLAY_LANG[item.lang] || item.lang.toUpperCase()) : '';
   const eyebrow = eyebrowOverride || (item.type === 'tv' ? 'Featured Series' : 'Featured Cinema');
   const released = isTitleReleased(item);
+  const qChips = released ? qualBadgesHtml(item.id, { max: 3 }) : '<span class="chip chip--soon">Coming Soon</span>';
 
   return `
     <span class="hero__eyebrow"><i></i>${esc(eyebrow)}</span>
@@ -282,7 +315,7 @@ function heroContentHTML(item, eyebrowOverride) {
       ${gNames.length ? `<i class="dot"></i><span>${esc(gNames.join(' | '))}</span>` : ''}
       ${langName ? `<i class="dot"></i><span>${esc(langName)}</span>` : ''}
       ${item.rating ? `<i class="dot"></i><span class="chip chip--rating">${icon('star')} ${item.rating}</span>` : ''}
-      ${!released ? '<span class="chip chip--soon">Coming Soon</span>' : tag ? `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}">${esc(tag)}</span>` : ''}
+      ${released ? `<span id="heroQualChips" data-qid="${esc(item.id)}" style="display:contents">${qChips}</span>` : qChips}
     </div>
     <p class="hero__overview">${esc(item.overview || 'Stream now with adaptive quality and multi-language audio selection.')}</p>
     <div class="hero__actions">
@@ -498,7 +531,7 @@ async function viewHome(sig) {
 
       const warmHomeSeeds = [];
       const seenWarm = new Set();
-      heroItems.slice(0, 2).forEach((it) => {
+      heroItems.slice(0, 3).forEach((it) => {
         if (!it || !isTitleReleased(it)) return;
         const k = `${it.type}:${it.id}`;
         if (seenWarm.has(k)) return;
@@ -516,7 +549,13 @@ async function viewHome(sig) {
       }
       warmHomeSeeds.forEach((seed, idx) => {
         setTimeout(() => {
-          if (!sig.aborted) resolveStreams(seed, { signal: sig }).catch(() => {});
+          if (!sig.aborted) {
+            resolveStreams(seed, { signal: sig })
+              .then((res) => {
+                if (!sig.aborted && res?.streams?.length) refreshHeroQualChips(root, seed.id);
+              })
+              .catch(() => {});
+          }
         }, 180 + idx * 240);
       });
 
@@ -609,8 +648,12 @@ async function viewHome(sig) {
               const id = String(card.dataset.go || '').split('/')[1];
               if (bMap[id] === '4K') {
                 const box = $('.card__badges', card);
-                if (box && !box.querySelector('.chip--4k')) {
-                  box.innerHTML = `<span class="chip chip--4k">4K</span>` + box.innerHTML.replace(/<span class="chip chip--hd">[^<]*<\/span>/g, '');
+                if (box) {
+                  if (!box.querySelector('.chip--4k')) {
+                    box.innerHTML = `<span class="chip chip--4k">4K</span>` + box.innerHTML.replace(/<span class="chip chip--(?:4k|hd)">[^<]*<\/span>/g, '');
+                  } else {
+                    box.innerHTML = box.innerHTML.replace(/<span class="chip chip--hd">[^<]*<\/span>/g, '');
+                  }
                 }
               }
             });
@@ -1258,7 +1301,7 @@ async function viewTitle(type, id, sig) {
               ${runtime ? `<span>${esc(runtime)}</span>` : ''}
               <span class="chip">${type === 'tv' ? 'Series' : 'Movie'}</span>
               ${imdbId ? `<a class="imdb-pill" href="https://www.imdb.com/title/${esc(imdbId)}/" target="_blank" rel="noopener noreferrer">IMDb</a>` : ''}
-              ${!released ? '<span class="chip chip--soon">Coming Soon</span>' : tag ? `<span class="chip ${tag === '4K' ? 'chip--4k' : 'chip--hd'}" id="detailQualChip">${esc(tag)}</span>` : '<span id="detailQualSlot"></span>'}
+              ${released ? `<span id="detailQualChips" style="display:contents">${qualBadgesHtml(data.id, { max: 4 })}</span>` : '<span class="chip chip--soon">Coming Soon</span>'}
             </div>
           </div>
         </div>
@@ -1423,7 +1466,9 @@ async function viewTitle(type, id, sig) {
           });
         }
 
-        const heights = [...new Set(streams.map((s) => s.quality).filter(Boolean))];
+        const heights = typeof normalizeQualityLabels === 'function'
+          ? normalizeQualityLabels(streams)
+          : [...new Set(streams.map((s) => s.quality).filter(Boolean))];
         if (qualEl) {
           qualEl.innerHTML = heights.length
             ? heights.map((q) => `<span class="spec-pill">${esc(q)}</span>`).join('')
@@ -1443,16 +1488,31 @@ async function viewTitle(type, id, sig) {
             : '<span class="spec-pill">No subtitles reported</span>';
         }
 
-        const best = streams[0];
-        const label = best ? qualityTag(best.height, best.quality) : '';
-        if (label) {
-          Quality.set(data.id, label);
-          const chip = $('#detailQualChip', root);
-          const slot = $('#detailQualSlot', root);
-          const chipHtml = `<span class="chip ${label === '4K' ? 'chip--4k' : 'chip--hd'}" id="detailQualChip">${esc(label)}</span>`;
-          if (chip) chip.outerHTML = chipHtml;
-          else if (slot) slot.outerHTML = chipHtml;
+        if (heights.length) {
+          if (typeof Quality.setList === 'function') Quality.setList(data.id, heights);
+          else Quality.set(data.id, heights[0]);
+          const qBox = $('#detailQualChips', root);
+          if (qBox) qBox.innerHTML = qualBadgesHtml(data.id, { max: 4 });
         }
+      };
+
+      const verifyDetail4k = (res) => {
+        if (!res?.streams?.length || detailCtrl.signal.aborted) return;
+        const curList = typeof normalizeQualityLabels === 'function' ? normalizeQualityLabels(res.streams) : [];
+        if (curList.includes('4K') || Quality.get(data.id) !== '4K' || typeof fetch4kStreamSources !== 'function') return;
+        fetch4kStreamSources(titleCtx, detailCtrl.signal)
+          .then((extra4k) => {
+            if (detailCtrl.signal.aborted) return;
+            const valid4k = (extra4k || []).filter((s) => s && s.url && (Number(s.height) >= 2000 || /4k|2160/i.test(String(s.quality || ''))));
+            if (valid4k.length) {
+              applySpecMeta({ ...res, streams: [...valid4k, ...res.streams] });
+            } else {
+              Quality.markNo4k(data.id, curList[0] || 'HD');
+              const qBox = $('#detailQualChips', root);
+              if (qBox) qBox.innerHTML = qualBadgesHtml(data.id, { max: 4 });
+            }
+          })
+          .catch(() => {});
       };
 
       const cachedRes = released ? peekStreams(titleCtx) : null;
@@ -1466,6 +1526,7 @@ async function viewTitle(type, id, sig) {
         if (subsEl) subsEl.innerHTML = '<span class="spec-pill spec-pill--note">Pending release</span>';
       } else if (cachedRes) {
         applySpecMeta(cachedRes);
+        verifyDetail4k(cachedRes);
       } else {
         const audioEl = $('#specAudio', root);
         const qualEl = $('#specQual', root);
@@ -1487,6 +1548,7 @@ async function viewTitle(type, id, sig) {
             if (detailCtrl.signal.aborted) return;
             if (res && res.streams && res.streams.length) {
               applySpecMeta(res);
+              verifyDetail4k(res);
               try {
                 const groups = groupByAudio(res.streams, titleCtx);
                 const pool = groups[0]?.streams || res.streams;
@@ -2510,30 +2572,16 @@ async function resolveFromCatalogue(ctx, signal = null) {
 }
 
 const ATMOS_PROFILES = [
-  { id: 'atmos_bal', label: 'Dolby Atmos Mass (Best)', desc: 'Heavy chest-thumping beats + crystal forward voices & 3D wrap-around surround', gainPct: '+175%', gain: 1.65, sub: 3.8, punch: 2.4, mud: -2.5, voice: 3.0, air: 2.0, width: 1.24, midLift: 1.07, wet3d: 0.19, thresh: -20, ratio: 2.4, bypass: false },
-  { id: 'atmos_max', label: 'Dolby Atmos Extreme Bass', desc: 'Maximum sub-bass impact, loud cinema BGM & wide 3D stage', gainPct: '+200%', gain: 1.85, sub: 4.8, punch: 3.0, mud: -2.8, voice: 3.2, air: 2.2, width: 1.30, midLift: 1.08, wet3d: 0.22, thresh: -22, ratio: 2.7, bypass: false },
-  { id: 'voice', label: 'Crystal Dialogue + Punch', desc: 'Razor-sharp dialogue focus with clean, balanced background beats', gainPct: '+165%', gain: 1.55, sub: 1.5, punch: 1.4, mud: -2.6, voice: 4.2, air: 1.8, width: 1.08, midLift: 1.08, wet3d: 0.08, thresh: -23, ratio: 2.6, bypass: false },
+  { id: 'atmos_bal', label: 'Dolby Atmos Pure (Best)', desc: 'Silk-smooth punchy bass + crystal forward voices & clean 3D stage', gainPct: '+155%', gain: 1.52, sub: 2.3, punch: 1.4, mud: -2.4, voice: 2.9, air: 1.7, width: 1.18, midLift: 1.07, wet3d: 0.13, thresh: -19, ratio: 2.0, bypass: false },
+  { id: 'atmos_max', label: 'Dolby Atmos Theater Punch', desc: 'Deep tight cinema rumble, loud clean BGM & wide 3D stage', gainPct: '+175%', gain: 1.65, sub: 3.1, punch: 1.9, mud: -2.8, voice: 3.1, air: 1.9, width: 1.24, midLift: 1.08, wet3d: 0.16, thresh: -20, ratio: 2.2, bypass: false },
+  { id: 'voice', label: 'Crystal Dialogue + Smooth', desc: 'Razor-sharp dialogue focus with gentle, clean background beats', gainPct: '+150%', gain: 1.48, sub: 1.0, punch: 1.0, mud: -2.6, voice: 3.8, air: 1.6, width: 1.08, midLift: 1.08, wet3d: 0.08, thresh: -21, ratio: 2.3, bypass: false },
   { id: 'off', label: 'Original Audio', desc: 'Pure uncolored source audio without spatial DSP', gainPct: '100%', gain: 1.0, sub: 0, punch: 0, mud: 0, voice: 0, air: 0, width: 1.0, midLift: 1.0, wet3d: 0, thresh: -6, ratio: 1.0, bypass: true },
 ];
-
-function createWarmSatCurve(amount = 0.24) {
-  const n = 2048;
-  const curve = new Float32Array(n);
-  const k = Math.max(0.01, amount) * 3.5;
-  const norm = Math.tanh(k);
-  for (let i = 0; i < n; i++) {
-    const x = (i * 2) / (n - 1) - 1;
-    curve[i] = Math.tanh(x * k) / norm;
-  }
-  return curve;
-}
 
 const AtmosAudio = {
   ctx: null,
   nodesByEl: new WeakMap(),
   chains: new Set(),
-  warmCurve: null,
-  flatCurve: null,
   gestureHooked: false,
 
   getMode() {
@@ -2621,22 +2669,22 @@ const AtmosAudio = {
     if (!this.ctx || !ch) return;
     const p = this.getProfile();
     const t = this.ctx.currentTime;
-    // Server-mastered /api/audio streams already carry bass/EQ/comp -> apply clean 3D Haas spatial gloss & headroom lift without double-EQ
+    // Server-mastered /api/audio streams already carry bass/EQ/comp -> apply only gentle 3D Haas stage & headroom without stacking EQ
     const srv = Boolean(ch.serverMastered) && !p.bypass;
-    const eqScale = srv ? 0.25 : 1.0;
-    const hpFreq = p.bypass ? 10 : 28;
+    const eqScale = srv ? 0.15 : 1.0;
+    const hpFreq = p.bypass ? 10 : 32;
     const sub = p.sub * eqScale;
     const punch = p.punch * eqScale;
     const mud = p.mud * eqScale;
     const voice = p.voice * eqScale;
     const air = p.air * eqScale;
     const width = p.bypass ? 1.0 : (srv ? 1 + (p.width - 1) * 0.35 : p.width);
-    const midLift = p.bypass ? 1.0 : (srv ? 1 + (p.midLift - 1) * 0.35 : p.midLift);
-    const wet3d = p.bypass ? 0 : (srv ? p.wet3d * 0.6 : p.wet3d);
-    const dry3d = p.bypass ? 1.0 : Math.max(0.75, 1.0 - wet3d * 0.5);
-    const gain = p.bypass ? 1.0 : (srv ? Math.max(1.0, 1 + (p.gain - 1) * 0.32) : p.gain);
-    const ratio = srv ? Math.max(1.0, 1 + (p.ratio - 1) * 0.35) : p.ratio;
-    const thresh = srv ? Math.max(-14, p.thresh + 5) : p.thresh;
+    const midLift = p.bypass ? 1.0 : (srv ? 1 + (p.midLift - 1) * 0.25 : p.midLift);
+    const wet3d = p.bypass ? 0 : (srv ? p.wet3d * 0.5 : p.wet3d);
+    const dry3d = p.bypass ? 1.0 : Math.max(0.80, 1.0 - wet3d * 0.45);
+    const gain = p.bypass ? 1.0 : (srv ? Math.max(1.0, 1 + (p.gain - 1) * 0.18) : p.gain);
+    const ratio = srv ? Math.max(1.0, 1 + (p.ratio - 1) * 0.25) : p.ratio;
+    const thresh = srv ? Math.max(-13, p.thresh + 6) : p.thresh;
 
     ch.hp.frequency.setTargetAtTime(hpFreq, t, 0.04);
     ch.eqSub.gain.setTargetAtTime(sub, t, 0.04);
@@ -2653,8 +2701,6 @@ const AtmosAudio = {
     ch.comp.threshold.setTargetAtTime(thresh, t, 0.04);
     ch.comp.ratio.setTargetAtTime(ratio, t, 0.04);
     ch.boost.gain.setTargetAtTime(gain, t, 0.04);
-    if (!this.flatCurve) this.flatCurve = new Float32Array([-1, 0, 1]);
-    ch.sat.curve = p.bypass ? this.flatCurve : (this.warmCurve || (this.warmCurve = createWarmSatCurve(0.24)));
   },
 
   applyProfileAll() {
@@ -2681,26 +2727,26 @@ const AtmosAudio = {
 
         const hp = ctx.createBiquadFilter();
         hp.type = 'highpass';
-        hp.frequency.value = 28;
+        hp.frequency.value = 32;
         hp.Q.value = 0.707;
 
         const eqSub = ctx.createBiquadFilter();
         eqSub.type = 'lowshelf';
-        eqSub.frequency.value = 65;
+        eqSub.frequency.value = 60;
 
         const eqPunch = ctx.createBiquadFilter();
         eqPunch.type = 'peaking';
-        eqPunch.frequency.value = 105;
-        eqPunch.Q.value = 1.15;
+        eqPunch.frequency.value = 108;
+        eqPunch.Q.value = 1.20;
 
         const eqMud = ctx.createBiquadFilter();
         eqMud.type = 'peaking';
-        eqMud.frequency.value = 255;
-        eqMud.Q.value = 1.25;
+        eqMud.frequency.value = 265;
+        eqMud.Q.value = 1.35;
 
         const eqVoice = ctx.createBiquadFilter();
         eqVoice.type = 'peaking';
-        eqVoice.frequency.value = 2050;
+        eqVoice.frequency.value = 2000;
         eqVoice.Q.value = 0.90;
 
         const eqAir = ctx.createBiquadFilter();
@@ -2734,21 +2780,18 @@ const AtmosAudio = {
         sToR.gain.value = -1.0;
 
         const comp = ctx.createDynamicsCompressor();
-        comp.knee.value = 15;
-        comp.attack.value = 0.022;
-        comp.release.value = 0.16;
+        comp.knee.value = 20;
+        comp.attack.value = 0.025;
+        comp.release.value = 0.20;
 
         const boost = ctx.createGain();
 
-        const sat = ctx.createWaveShaper();
-        sat.oversample = 'none';
-
         const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -0.6;
-        limiter.knee.value = 3;
-        limiter.ratio.value = 14;
-        limiter.attack.value = 0.002;
-        limiter.release.value = 0.075;
+        limiter.threshold.value = -1.2;
+        limiter.knee.value = 8;
+        limiter.ratio.value = 8;
+        limiter.attack.value = 0.004;
+        limiter.release.value = 0.12;
 
         src.connect(hp);
         hp.connect(eqSub);
@@ -2781,14 +2824,13 @@ const AtmosAudio = {
 
         merger.connect(comp);
         comp.connect(boost);
-        boost.connect(sat);
-        sat.connect(limiter);
+        boost.connect(limiter);
         limiter.connect(ctx.destination);
 
         const ch = {
           hp, eqSub, eqPunch, eqMud, eqVoice, eqAir,
           midGain, sideGain, sideDry, sideWet,
-          comp, boost, sat, limiter,
+          comp, boost, limiter,
           serverMastered: isSrvMaster,
         };
         this.nodesByEl.set(el, ch);

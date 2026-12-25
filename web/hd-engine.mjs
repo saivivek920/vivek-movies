@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const HDHUB_ORIGIN = 'https://new18.hdhub4u.cl';
+const HDHUB_ORIGIN = 'https://new19.hdhub4u.cl';
 const PLAY4U_ORIGIN = 'https://play4u.org';
 const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const webcrypto = crypto.webcrypto;

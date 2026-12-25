@@ -371,14 +371,47 @@ const MyList = {
   },
 };
 
+function normalizeQualityLabels(streams = []) {
+  const seen = new Map();
+  for (const s of streams || []) {
+    if (!s) continue;
+    const rawQ = String(s.quality || '').trim();
+    const h = Number(s.height) || 0;
+    const tag = qualityTag(h, rawQ);
+    const lbl = tag || (/^hd$/i.test(rawQ) ? 'HD' : cleanQualityLabel(h, rawQ));
+    if (!lbl) continue;
+    const key = lbl.toUpperCase();
+    const rank = key === '4K' ? 2160 : (parseInt(key, 10) || (key === 'HD' ? 700 : 100));
+    if (!seen.has(key)) seen.set(key, { lbl, rank });
+  }
+  const out = [...seen.values()].sort((a, b) => b.rank - a.rank).map((x) => x.lbl);
+  if (out.some((x) => x === '4K' || /^\d+p$/i.test(x))) {
+    return out.filter((x) => x !== 'HD' && x !== 'Standard Stream');
+  }
+  return out;
+}
+
 const verifiedNo4k = new Set();
 
 const Quality = {
   all() {
     return LS.get('vm.quality', {});
   },
+  allLists() {
+    return LS.get('vm.qlist', {});
+  },
   get(id) {
     return this.all()[String(id)] || '';
+  },
+  getList(id) {
+    const k = String(id);
+    const list = this.allLists()[k];
+    if (Array.isArray(list) && list.length) {
+      const clean = verifiedNo4k.has(k) ? list.filter((x) => x !== '4K') : list;
+      if (clean.length) return clean;
+    }
+    const single = this.get(id);
+    return single ? [single] : [];
   },
   set(id, label) {
     if (!id || !label) return;
@@ -388,9 +421,35 @@ const Quality = {
     all[String(id)] = label;
     LS.set('vm.quality', all);
   },
+  setList(id, labels = []) {
+    if (!id || !Array.isArray(labels) || !labels.length) return;
+    const norm = [];
+    const seen = new Set();
+    for (const raw of labels) {
+      const tag = qualityTag(0, raw) || (raw === 'HD' ? 'HD' : '');
+      const lbl = tag || String(raw || '').trim();
+      if (!lbl || seen.has(lbl.toUpperCase())) continue;
+      seen.add(lbl.toUpperCase());
+      norm.push(lbl);
+    }
+    if (!norm.length) return;
+    const k = String(id);
+    const lists = { ...this.allLists() };
+    lists[k] = norm.slice(0, 5);
+    LS.set('vm.qlist', lists);
+    if (norm.includes('4K')) verifiedNo4k.delete(k);
+    this.set(id, norm[0]);
+  },
   markNo4k(id, fallbackTag = '1080p') {
     if (!id) return;
-    verifiedNo4k.add(String(id));
+    const k = String(id);
+    verifiedNo4k.add(k);
+    const lists = { ...this.allLists() };
+    if (Array.isArray(lists[k])) {
+      lists[k] = lists[k].filter((x) => x !== '4K');
+      if (!lists[k].length && fallbackTag) lists[k] = [fallbackTag];
+      LS.set('vm.qlist', lists);
+    }
     if (this.get(id) === '4K') {
       this.set(id, fallbackTag || 'HD');
     }
@@ -1200,8 +1259,8 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
     const result = { streams: unique, at: Date.now() };
     if (unique.length) {
       cacheSetBounded(resolveCache, cacheKey, result, 120);
-      const best = qualityTag(unique[0].height, unique[0].quality);
-      if ((ctx.type === 'movie' || ctx.type === 'tv') && best) Quality.set(ctx.id, best);
+      const qList = normalizeQualityLabels(unique);
+      if ((ctx.type === 'movie' || ctx.type === 'tv') && qList.length) Quality.setList(ctx.id, qList);
     }
     return result;
   })();
