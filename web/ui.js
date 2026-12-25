@@ -1737,7 +1737,7 @@ function mountSeasons(root, data, sig) {
               </div>`;
             }
             return `<div class="ep-wrap">
-              <button type="button" class="ep" data-play="tv/${data.id}" data-season="${n}" data-episode="${e.episode_number}">
+              <button type="button" class="ep" data-play="tv/${data.id}" data-season="${n}" data-episode="${e.episode_number}" data-air-date="${esc(e.air_date || '')}">
                 <span class="ep__thumb">
                   ${e.still_path ? `<img src="${img(e.still_path, 'w300')}" alt="" loading="lazy" referrerpolicy="origin" />` : ''}
                   ${pct ? `<span class="card__progress" style="position:absolute;left:0;right:0;bottom:0"><i style="width:${pct}%"></i></span>` : ''}
@@ -3256,10 +3256,15 @@ const Player = {
       if (seq !== this.loadSeq || !this.el) return;
       if (!this.streams.length) {
         const recentCut = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
-        if (ctx.type === 'tv' && ctx.airDate && String(ctx.airDate).slice(0, 10) >= recentCut) {
+        let epAirDate = ctx.airDate ? String(ctx.airDate).slice(0, 10) : '';
+        if (ctx.type === 'tv' && !epAirDate) {
+          const epDet = await safe(tmdb(`/tv/${ctx.id}/season/${ctx.season || 1}/episode/${ctx.episode || 1}`, {}, this.loadCtrl.signal));
+          epAirDate = epDet?.air_date ? String(epDet.air_date).slice(0, 10) : '';
+        }
+        if (ctx.type === 'tv' && epAirDate && epAirDate >= recentCut) {
           this.fail(
             'New Episode Pending Mirror Upload',
-            `${ctx.title} Episode ${ctx.episode || 1} (${fmtDate(ctx.airDate)}) just released and upstream servers haven't uploaded it yet. Earlier episodes are ready to stream.`,
+            `${ctx.title} Episode ${ctx.episode || 1} (${fmtDate(epAirDate)}) just released and upstream servers haven't uploaded it yet. Earlier episodes are ready to stream.`,
           );
           return;
         }
@@ -5511,7 +5516,7 @@ const Player = {
       return;
     }
     if (ctx.type !== 'tv') return;
-    openPlayer({ ...ctx, episode: (ctx.episode || 1) + 1, episodeTitle: '' }, { push: false });
+    openPlayer({ ...ctx, episode: (ctx.episode || 1) + 1, episodeTitle: '', airDate: '' }, { push: false });
   },
 
   maybeUpNext() {
@@ -5869,6 +5874,7 @@ function startPlayback(type, id, season = 1, episode = 1, preferredAudioKey = ''
     id,
     season,
     episode,
+    airDate: triggerEl?.dataset?.airDate || '',
     preferredAudioKey: resolvedAudioKey,
     title: domTitle,
     originalTitle: cachedDetail?.original_title || cachedDetail?.original_name || listSeed?.originalTitle || '',
