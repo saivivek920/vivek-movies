@@ -1327,11 +1327,20 @@ export function rewriteHlsPlaylist(body, baseUrl, referer, { lang = '', targetH 
   }
   let allowedVariantIdx = null;
   if (targetH > 0 && candVariants.length) {
-    const matching = candVariants.filter((v) => v.lh === targetH);
-    const pool = matching.length ? matching : [candVariants.sort((a, b) => Math.abs(a.lh - targetH) - Math.abs(b.lh - targetH))[0]];
-    const avc = pool.filter((v) => v.isAvc);
-    const chosen = (avc.length ? avc : pool)[0];
-    allowedVariantIdx = new Set([chosen.lineIdx]);
+    const atOrBelow = candVariants.filter((v) => v.lh <= targetH);
+    const chosenSet = new Set();
+    if (atOrBelow.length) {
+      const byTier = new Map();
+      for (const v of atOrBelow) {
+        const prev = byTier.get(v.lh);
+        if (!prev || (!prev.isAvc && v.isAvc)) byTier.set(v.lh, v);
+      }
+      for (const v of byTier.values()) chosenSet.add(v.lineIdx);
+    } else {
+      const closest = [...candVariants].sort((a, b) => Math.abs(a.lh - targetH) - Math.abs(b.lh - targetH))[0];
+      if (closest) chosenSet.add(closest.lineIdx);
+    }
+    allowedVariantIdx = chosenSet;
   }
 
   const out = [];

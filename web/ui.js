@@ -2559,8 +2559,7 @@ const AtmosAudio = {
     const u = String(url || '');
     if (!u || u.startsWith('data:') || u.startsWith('blob:')) return true;
     if (u.startsWith('/')) return true;
-    if (typeof SERVER_ORIGIN === 'string' && SERVER_ORIGIN && u.startsWith(SERVER_ORIGIN + '/')) return true;
-    return /^https:\/\/[^/]*(?:pixeldrain\.(?:com|dev)|\.r2\.dev)\//i.test(u);
+    return Boolean(typeof SERVER_ORIGIN === 'string' && SERVER_ORIGIN && u.startsWith(SERVER_ORIGIN + '/'));
   },
 
   hookGestureUnlock() {
@@ -2842,9 +2841,11 @@ const Player = {
     this.audioKey = ctx.preferredAudioKey || '';
     this.userMuted = false;
     this.badUrls = new Set();
+    this.fallbackCount = 0;
     this.triedForceRefresh = false;
     this.triedCatalogueFallback = false;
     this.mp4NetRetries = 0;
+    ensureHls();
     this.activeSub = 'off';
     this.activeSubNode = null;
     this.activeSubMeta = null;
@@ -3331,11 +3332,12 @@ const Player = {
     this.stallHistory = [];
     this.stallSamples = [];
     this.stallStartedAt = 0;
+    this.hlsSoftRecovered = false;
     this.lastCheckedPos = -1;
     this.prevRunwaySec = -1;
     this.runwayDrains = 0;
     this.lastPosAdvancedAt = Date.now();
-    this.ignoreStallUntil = Date.now() + 3000;
+    this.ignoreStallUntil = Date.now() + 8000;
 
     const overlay = $('#poverlay', this.el);
     if (!keep && overlay) {
@@ -3344,8 +3346,8 @@ const Player = {
       if (msg) msg.textContent = `Loading ${stream.quality || 'stream'}...`;
     }
 
-    /* Watchdog only fires on true dead streams, never on transient slow buffering */
-    const startLimitMs = is4kInput ? 24000 : compStream ? 18000 : 12000;
+    /* Watchdog only fires on true dead streams, never on transient slow mobile downloads */
+    const startLimitMs = is4kInput ? 32000 : compStream ? 26000 : 22000;
     const savedOnOpen = !keep && this.ctx ? Progress.get(this.ctx) : null;
     const initSeekSec = keep ? (keep.time || 0) : (savedOnOpen?.t > 10 && (!savedOnOpen.d || savedOnOpen.t / savedOnOpen.d <= 0.96) ? savedOnOpen.t : 0);
     if (compStream) {
@@ -4118,6 +4120,15 @@ const Player = {
 
     this.badUrls = this.badUrls || new Set();
     if (failedStream?.url) this.badUrls.add(failedStream.url);
+    this.fallbackCount = (this.fallbackCount || 0) + 1;
+    if (this.fallbackCount > 4) {
+      this.fail(
+        'Unable to play this stream smoothly',
+        'Checked multiple servers but playback stayed stalled on the current connection.',
+        this.current?.url || '',
+      );
+      return;
+    }
 
     const pickCandidate = (pool, minH = 0) => {
       const candidates = pool.filter(
@@ -4127,8 +4138,10 @@ const Player = {
         ? candidates
         : pool.filter((s) => s && s.url && !this.badUrls.has(s.url) && (s.height || 0) >= minH);
       if (!anyPool.length) return null;
-      /* Prefer same or highest quality mirror (4K/1080p) — never downgrade unless no backup exists at failedH */
       anyPool.sort((a, b) => {
+        const aDiffProv = a.provider !== failedStream.provider ? 1 : 0;
+        const bDiffProv = b.provider !== failedStream.provider ? 1 : 0;
+        if (aDiffProv !== bDiffProv) return bDiffProv - aDiffProv;
         const aSame = (a.height || 0) >= failedH ? 1 : 0;
         const bSame = (b.height || 0) >= failedH ? 1 : 0;
         if (aSame !== bSame) return bSame - aSame;
@@ -4143,21 +4156,22 @@ const Player = {
     const group = this.activeGroup();
     let next =
       pickCandidate((group && group.streams) || [], failedH) ||
-      pickCandidate(this.streams || [], failedH) ||
       pickCandidate((group && group.streams) || [], 0) ||
+      pickCandidate(this.streams || [], failedH) ||
       pickCandidate(this.streams || [], 0);
 
-    /* Mint fresh signed URLs once if cached links timed out / expired */
+    /* Mint fresh signed URLs once if cached links timed out / expired — never re-add already failed URLs */
     if (!next && !this.triedForceRefresh) {
       this.triedForceRefresh = true;
       try {
         const fresh = await resolveStreams(this.ctx, { force: true, signal: this.loadCtrl?.signal });
         if (!this.el) return;
-        const freshList = fresh?.streams || [];
+        const freshList = (fresh?.streams || []).filter((s) => s && s.url && !this.badUrls.has(s.url));
         if (freshList.length) {
-          this.streams = freshList;
-          this.badUrls.clear();
-          next = this.pickDefault();
+          freshList.forEach((s) => {
+            if (!this.streams.some((x) => x.url === s.url)) this.streams.push(s);
+          });
+          next = pickCandidate(freshList, failedH) || pickCandidate(freshList, 0);
         }
       } catch {
         /* continue to catalogue fallback */
@@ -4865,13 +4879,24 @@ const Player = {
       el.classList.remove('is-buffering');
     };
 
+    const recoverOrFallback = () => {
+      if (this.hls && !this.hlsSoftRecovered) {
+        this.hlsSoftRecovered = true;
+        this.stallStartedAt = Date.now();
+        this.ignoreStallUntil = Date.now() + 4000;
+        try { this.hls.startLoad(); } catch {}
+        return;
+      }
+      this.fallback();
+    };
+
     const armStallWatchdog = () => {
       if (!this.el || video.paused || video.ended) return;
       el.classList.add('is-buffering');
       const now = Date.now();
       const activeStream = this.current;
       const is4kCur = (activeStream?.height || 0) >= 2000 || /4k|2160/i.test(String(activeStream?.quality || ''));
-      const stallLimitMs = is4kCur ? 15000 : 12000;
+      const stallLimitMs = is4kCur ? 24000 : 20000;
       if (now >= (this.ignoreStallUntil || 0) && !this.stallStartedAt) {
         this.stallStartedAt = now;
       }
@@ -4881,7 +4906,7 @@ const Player = {
         this.stallTimer = null;
         if (!this.el || !this.video || this.current !== activeStream || video.paused) return;
         if (Math.abs(video.currentTime - stuckAt) < 0.35 && video.readyState < 3) {
-          this.fallback();
+          recoverOrFallback();
         }
       }, stallLimitMs);
     };
@@ -4903,12 +4928,12 @@ const Player = {
         armStallWatchdog();
       }
       const is4kCur = (this.current?.height || 0) >= 2000 || /4k|2160/i.test(String(this.current?.quality || ''));
-      const stallLimitMs = is4kCur ? 15000 : 12000;
+      const stallLimitMs = is4kCur ? 24000 : 20000;
       if (this.stallStartedAt && now - this.stallStartedAt >= stallLimitMs) {
         this.stallStartedAt = 0;
         clearTimeout(this.stallTimer);
         this.stallTimer = null;
-        this.fallback();
+        recoverOrFallback();
       }
     }, 1000);
 

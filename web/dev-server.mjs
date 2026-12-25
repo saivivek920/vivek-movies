@@ -1681,6 +1681,18 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'OPTIONS' && (url.pathname === '/api/audio' || url.pathname === '/api/media' || url.pathname === '/api/hls')) {
+    res.writeHead(204, {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+      'access-control-allow-headers': 'Content-Type, X-VC-Token, Range, Origin',
+      'access-control-expose-headers': 'Content-Length, Content-Range, Accept-Ranges',
+      'access-control-max-age': '86400',
+    });
+    res.end();
+    return;
+  }
+
   /* Mass Dolby Atmos mastering chain: deep 68Hz sub-bass + 105Hz beat punch, 255Hz mud trench, bold 1.85kHz dialogue, 22ms transient slam, -0.5dB headroom */
   const buildStudioAfChain = (withFade = false) =>
     [
@@ -2401,9 +2413,10 @@ const server = http.createServer(async (req, res) => {
       }
       if (up.status >= 400 && await relayViaEdge()) return;
       const upLen = up.headers.get('content-length');
+      const upEnc = up.headers.get('content-encoding');
       res.writeHead(up.status, {
         'content-type': 'application/octet-stream',
-        ...(upLen ? { 'content-length': upLen } : {}),
+        ...(upLen && !upEnc ? { 'content-length': upLen } : {}),
         ...(up.headers.get('content-range') ? { 'content-range': up.headers.get('content-range') } : {}),
         'accept-ranges': 'bytes',
         'access-control-allow-origin': '*',
@@ -2441,7 +2454,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       'access-control-allow-origin': cors,
       'access-control-allow-methods': 'GET, HEAD, OPTIONS',
-      'access-control-allow-headers': 'Content-Type, X-VC-Token',
+      'access-control-allow-headers': 'Content-Type, X-VC-Token, Range',
       'access-control-max-age': '600',
       vary: 'Origin',
     });
