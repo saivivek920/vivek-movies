@@ -676,7 +676,8 @@ export async function resolveGamerxytOrHubcloud(hubUrl, { episode = 0 } = {}) {
     seen.add(clean);
     cands.push({ url: clean, priority });
   };
-  for (const m of lastHtml.matchAll(/https:\/\/[^\s"'<>\\),;`]+/gi)) {
+  const decodedHtml = lastHtml.replace(/&amp;/g, '&');
+  for (const m of decodedHtml.matchAll(/https:\/\/[^\s"'<>\\),`]+/gi)) {
     const u = m[0];
     if (/r2\.cloudflarestorage\.com/i.test(u)) pushCand(u, 100);
     else if (/\.r2\.dev\b/i.test(u)) pushCand(u, 95);

@@ -3255,6 +3255,14 @@ const Player = {
       }
       if (seq !== this.loadSeq || !this.el) return;
       if (!this.streams.length) {
+        const recentCut = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+        if (ctx.type === 'tv' && ctx.airDate && String(ctx.airDate).slice(0, 10) >= recentCut) {
+          this.fail(
+            'New Episode Pending Mirror Upload',
+            `${ctx.title} Episode ${ctx.episode || 1} (${fmtDate(ctx.airDate)}) just released and upstream servers haven't uploaded it yet. Earlier episodes are ready to stream.`,
+          );
+          return;
+        }
         this.fail('No playable stream found', 'None of the upstream servers returned a working video for this title right now.');
         return;
       }

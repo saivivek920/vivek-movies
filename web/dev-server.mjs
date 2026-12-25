@@ -1188,7 +1188,9 @@ async function resolveVcloudDirectUrl(vUrl, referer = 'https://mdrive.sbs/', { e
         resUrls.push({ url: rawH, labelTxt, score: 95 });
       } else if (/^https?:\/\/pixeldrain\.(?:dev|com)\/u\/([A-Za-z0-9]+)/i.test(rawH)) {
         const pdId = rawH.match(/\/u\/([A-Za-z0-9]+)/i)[1];
-        resUrls.push({ url: `https://pixeldrain.dev/api/file/${pdId}`, labelTxt, score: 86 });
+        if (!/^negn6f$/i.test(pdId)) {
+          resUrls.push({ url: `https://pixeldrain.dev/api/file/${pdId}`, labelTxt, score: 86 });
+        }
       } else if (/\.workers\.dev\b/i.test(rawH) && !/snvhost/i.test(rawH)) {
         resUrls.push({ url: rawH, labelTxt, score: 82 });
       }
@@ -1428,7 +1430,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
     for (const m of slice.matchAll(/href="(https?:\/\/(?:vcloud|hubcloud|hubdrive)\.[^"]+)"/gi)) {
       if (!/\/drive\/admin/i.test(m[1]) && !out.includes(m[1])) out.push(m[1]);
     }
-    out.sort((a, b) => (/vcloud\./i.test(b) ? 1 : 0) - (/vcloud\./i.test(a) ? 1 : 0));
+    out.sort((a, b) => (/hubcloud\./i.test(b) ? 1 : 0) - (/hubcloud\./i.test(a) ? 1 : 0));
     return out;
   };
 
@@ -1438,10 +1440,12 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
     mdPicked.map(async (entry) => {
       const mr = await fastFetchText(entry.url, { Referer: topPost.p.url }, 5500);
       if (mr.status !== 200) return;
-      const mh = mr.body;
+      const mh = String(mr.body || '')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ');
       let mirrorUrls = [];
       if (kind === 'tv') {
-        const headingMatches = [...mh.matchAll(/(?:-:\s*Episodes?:|Episodes?|Ep)\s*0?(\d+)(?:\s*(?:-|to|\u2013)\s*0?(\d+))?(?:\b|:-|\s|<)/gi)];
+        const headingMatches = [...mh.matchAll(/(?:-:\s*Episodes?:|\bEpisodes?\b|\bEp(?:\s*[:.-]|\s+\d))\s*0?(\d+)(?:\s*(?:-|to|\u2013)\s*(?:Ep?\s*)?0?(\d+))?(?:\b|:-|\s|<)/gi)];
         let pickedSlice = '';
         for (let i = 0; i < headingMatches.length; i += 1) {
           const hm = headingMatches[i];
@@ -1464,20 +1468,30 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
       }
       if (!mirrorUrls.length) return;
       const resolvedQuals = new Set();
-      for (const mUrl of mirrorUrls.slice(0, 6)) {
+      const batchHits = (
+        await Promise.all(
+          mirrorUrls.slice(0, 3).map(async (mUrl) => {
+            const hits = await resolveVcloudDirectUrl(mUrl, entry.url, { episode: reqEp }).catch(() => []);
+            return hits.map((h) => ({ ...h, mUrl }));
+          }),
+        )
+      )
+        .flat()
+        .sort((a, b) => (b.score || 0) - (a.score || 0));
+
+      for (const hit of batchHits) {
+        const mUrl = hit.mUrl || mirrorUrls[0];
         if (resolvedQuals.size >= 3) break;
-        const r2Hits = await resolveVcloudDirectUrl(mUrl, entry.url, { episode: reqEp });
-        for (const hit of r2Hits.slice(0, 3)) {
-          const hMatchPre = hit.url.match(/\b(2160p|1080p|720p|480p)\b/i);
-          const preQual = hMatchPre ? hMatchPre[1].toLowerCase() : entry.q;
-          if (resolvedQuals.has(preQual)) continue;
-          /* Quick 206 verification so broken links or .zip archives never leak */
-          const probe = await fetch(hit.url, {
-            method: 'GET',
-            headers: { Range: 'bytes=0-511', 'User-Agent': UPSTREAM_UAS[0] },
-            signal: AbortSignal.timeout(4000),
-          }).catch(() => null);
-          if (!probe || (probe.status !== 206 && probe.status !== 200)) continue;
+        const hMatchPre = hit.url.match(/\b(2160p|1080p|720p|480p)\b/i);
+        const preQual = hMatchPre ? hMatchPre[1].toLowerCase() : entry.q;
+        if (resolvedQuals.has(preQual)) continue;
+        /* Quick 206 verification so broken links or .zip archives never leak */
+        const probe = await fetch(hit.url, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-511', 'User-Agent': UPSTREAM_UAS[0] },
+          signal: AbortSignal.timeout(4000),
+        }).catch(() => null);
+        if (!probe || (probe.status !== 206 && probe.status !== 200)) continue;
           const pct = String(probe.headers.get('content-type') || '').toLowerCase();
           const pcd = String(probe.headers.get('content-disposition') || '').toLowerCase();
           const rawBuf = Buffer.from(await probe.arrayBuffer().catch(() => new ArrayBuffer(0)));
@@ -1501,6 +1515,9 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
             : null;
           const pStart = packMatch ? Number(packMatch[1]) : 0;
           const pEnd = packMatch ? Number(packMatch[2]) : 0;
+          if (kind === 'tv' && pStart > 0 && pEnd >= pStart && pEnd - pStart <= 30 && (reqEp < pStart || reqEp > pEnd)) {
+            continue;
+          }
           const isMultiEpPack = Boolean(kind === 'tv' && pEnd > pStart && pEnd - pStart <= 30 && reqEp >= pStart && reqEp <= pEnd);
           const packRange = isMultiEpPack ? `${pStart}-${pEnd}` : '';
 
@@ -1529,7 +1546,7 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
                 });
               });
               resolvedQuals.add(qual);
-              break;
+              continue;
             }
           }
 
@@ -1545,8 +1562,6 @@ async function resolveM4uVcloud({ type = 'movie', tmdbId = '', title = '', year 
             height: heightNum,
           });
           resolvedQuals.add(qual);
-          break;
-        }
       }
     }),
   );
@@ -2369,12 +2384,10 @@ const server = http.createServer(async (req, res) => {
     const isWorkerTarget = /\.workers\.dev\b/i.test(targetHost || '');
     const isR2Target = /r2\.cloudflarestorage\.com/i.test(targetHost || '');
     const isPdTarget = /pixeldrain\.(?:com|dev)/i.test(targetHost || '');
-    const isMbCdnTarget = /hakunaymatata\.com/i.test(targetHost || '');
     const largeOrOpenRange = !reqRangeHeader || Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 262144);
     const useParallelR2 = method === 'GET' && largeOrOpenRange && (
       isWorkerTarget ||
       (isR2Target && !dlName) ||
-      (isMbCdnTarget && !dlName) ||
       (isPdTarget && !dlName && (!isInternalFf || Boolean(openRangeMatch) || !reqRangeHeader))
     );
     if (useParallelR2) {
