@@ -3556,23 +3556,23 @@ async function resolveOfficialYoutubeMovie(ctx) {
     }),
   );
 
-  const best = parsed.filter(Boolean).sort((a, b) => b.score - a.score)[0];
-  if (!best) return null;
+  const verified = parsed.filter(Boolean).sort((a, b) => b.score - a.score).slice(0, 2);
+  if (!verified.length) return null;
   return {
     status: 200,
     ct: 'application/json; charset=utf-8',
     body: Buffer.from(JSON.stringify({
       done: true,
       found: true,
-      sources: [{
-        id: `vc-yt-${best.vid}`,
-        scraperName: 'Official Cinema HD',
+      sources: verified.map((v, idx) => ({
+        id: `vc-yt-${v.vid}`,
+        scraperName: idx === 0 ? 'Official Cinema HD' : 'Official Cinema HD (Backup)',
         label: langName ? `Audio - ${langName}` : 'Original',
-        quality: best.maxQ,
-        qualities: best.qualities,
+        quality: v.maxQ,
+        qualities: v.qualities,
         type: 'embed',
-        url: `https://www.youtube.com/embed/${best.vid}?autoplay=1&playsinline=1&rel=0&modestbranding=1&enablejsapi=1`,
-      }],
+        url: `https://www.youtube.com/embed/${v.vid}?autoplay=1&playsinline=1&rel=0&modestbranding=1&enablejsapi=1`,
+      })),
     })),
   };
 }

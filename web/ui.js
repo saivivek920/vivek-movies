@@ -2904,7 +2904,7 @@ const Player = {
     root.innerHTML = `
       <div class="player__stage" id="pstage">
         <video id="pvideo" playsinline webkit-playsinline preload="auto" x5-playsinline referrerpolicy="no-referrer"></video>
-        <iframe id="pframe" class="player__iframe" hidden allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="no-referrer"></iframe>
+        <iframe id="pframe" class="player__iframe" hidden allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
         <div class="pbuf-spin" aria-hidden="true"><div class="spinner"></div></div>
         <div class="player__tap" id="ptap">
           <div class="player__tapzone player__tapzone--l" id="pzl">${icon('rw10')}<span>-10s</span></div>
@@ -3395,7 +3395,11 @@ const Player = {
       if (overlay) overlay.style.display = 'none';
       if (this.iframe) {
         this.iframe.hidden = false;
-        this.iframe.src = stream.url;
+        let embedSrc = stream.url;
+        if (/youtube\.com\/embed\//i.test(embedSrc) && !/[?&]origin=/i.test(embedSrc) && typeof location !== 'undefined' && /^https?:\/\//i.test(location.origin || '')) {
+          embedSrc += (embedSrc.includes('?') ? '&' : '?') + 'origin=' + encodeURIComponent(location.origin);
+        }
+        this.iframe.src = embedSrc;
       }
       this.updateQualityLabel();
       this.updateAudioLabel();
