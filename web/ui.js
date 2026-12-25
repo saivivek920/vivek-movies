@@ -1884,7 +1884,7 @@ async function openDownloadModal(ctx, preloadedStreams = null) {
     const seenUrls = new Set();
     const streams = [];
     for (const s of [...(dlExtra || []), ...(streamRes?.streams || [])]) {
-      if (!s || !s.url || seenUrls.has(s.url)) continue;
+      if (!s || !s.url || s.type === 'embed' || seenUrls.has(s.url)) continue;
       seenUrls.add(s.url);
       streams.push(s);
     }
@@ -2904,6 +2904,7 @@ const Player = {
     root.innerHTML = `
       <div class="player__stage" id="pstage">
         <video id="pvideo" playsinline webkit-playsinline preload="auto" x5-playsinline referrerpolicy="no-referrer"></video>
+        <iframe id="pframe" class="player__iframe" hidden allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="no-referrer"></iframe>
         <div class="pbuf-spin" aria-hidden="true"><div class="spinner"></div></div>
         <div class="player__tap" id="ptap">
           <div class="player__tapzone player__tapzone--l" id="pzl">${icon('rw10')}<span>-10s</span></div>
@@ -3010,6 +3011,7 @@ const Player = {
     document.body.classList.add('is-locked');
     this.el = root;
     this.video = $('#pvideo', root);
+    this.iframe = $('#pframe', root);
     this.applyVideoTransform();
     this.bind();
     this.syncFullscreenIcon();
@@ -3126,6 +3128,13 @@ const Player = {
     this.current = null;
     const vid = this.video;
     this.video = null;
+    if (this.iframe) {
+      try {
+        this.iframe.src = 'about:blank';
+        this.iframe.remove();
+      } catch {}
+      this.iframe = null;
+    }
     if (vid) {
       try {
         vid.pause();
@@ -3307,6 +3316,7 @@ const Player = {
       const h = Number(s.height) || 0;
       const is4k = h >= 2000 || /(^|\b)(4k|uhd|2160p?)(\b|$)/i.test(String(s.quality || ''));
       let sc = s.isMirror ? -500 : 0;
+      if (s.type === 'embed') sc -= 500;
       sc += s.audioWarn ? -6000 : 5000;
       if (is4k) sc += saveData ? 1500 : 4000;
       else if (h >= 1080) sc += 3000;
@@ -3351,6 +3361,44 @@ const Player = {
 
     this.cleanupSwapVid?.();
     this.cleanupCompAv?.();
+    if (this.iframe) {
+      this.iframe.hidden = true;
+      if (stream.type !== 'embed') {
+        try { this.iframe.src = 'about:blank'; } catch {}
+      }
+    }
+    this.el?.classList.remove('is-embed');
+    video.style.display = '';
+
+    if (stream.type === 'embed') {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {}
+      video.style.display = 'none';
+      this.el?.classList.add('is-embed');
+      const overlay = $('#poverlay', this.el);
+      if (overlay) overlay.style.display = 'none';
+      if (this.iframe) {
+        this.iframe.hidden = false;
+        this.iframe.src = stream.url;
+      }
+      this.updateQualityLabel();
+      this.updateAudioLabel();
+      toast(`Playing Official ${stream.quality || 'HD'} Stream`);
+      return;
+    }
+
+    const psubEl = this.el && $('#psub', this.el);
+    if (psubEl && this.ctx?.type === 'tv') {
+      psubEl.textContent = stream.isMultiEpPack && stream.packRange
+        ? `Season ${this.ctx.season || 1} · Pack Ep ${stream.packRange}`
+        : `Season ${this.ctx.season || 1} · Episode ${this.ctx.episode || 1}`;
+      if (stream.isMultiEpPack && stream.packRange && !keep) {
+        toast(`Playing Ep ${stream.packRange} Pack`);
+      }
+    }
     const is4kInput = (stream.height || 0) >= 2000 || /4k|2160/i.test(String(stream.quality || ''));
     const hasSurroundWarn = Boolean(stream.audioWarn || stream.audioCodec === 'eac3');
     let compStream = null;
@@ -5254,7 +5302,7 @@ const Player = {
           this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true, lockQuality: true });
         },
       });
-      if (is4k && canOpenAndroidExt) {
+      if (is4k && canOpenAndroidExt && s.type !== 'embed') {
         items.push({
           label: '4K · Open in Any Player',
           sub: `MX Player / VLC / Nova / MPV${langNote ? ` (${langNote})` : ''}`,

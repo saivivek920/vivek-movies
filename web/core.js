@@ -373,16 +373,20 @@ const MyList = {
 
 function normalizeQualityLabels(streams = []) {
   const seen = new Map();
-  for (const s of streams || []) {
-    if (!s) continue;
-    const rawQ = String(s.quality || '').trim();
-    const h = Number(s.height) || 0;
+  const pushLbl = (rawQ, h = 0) => {
     const tag = qualityTag(h, rawQ);
     const lbl = tag || (/^hd$/i.test(rawQ) ? 'HD' : cleanQualityLabel(h, rawQ));
-    if (!lbl) continue;
+    if (!lbl) return;
     const key = lbl.toUpperCase();
     const rank = key === '4K' ? 2160 : (parseInt(key, 10) || (key === 'HD' ? 700 : 100));
     if (!seen.has(key)) seen.set(key, { lbl, rank });
+  };
+  for (const s of streams || []) {
+    if (!s) continue;
+    pushLbl(String(s.quality || '').trim(), Number(s.height) || 0);
+    if (Array.isArray(s.qualities)) {
+      for (const q of s.qualities) pushLbl(String(q || '').trim(), 0);
+    }
   }
   const out = [...seen.values()].sort((a, b) => b.rank - a.rank).map((x) => x.lbl);
   if (out.some((x) => x === '4K' || /^\d+p$/i.test(x))) {
@@ -1042,13 +1046,17 @@ function parseSourcePayload(text, acc) {
             url: absStreamUrl(t.url),
           }))
       : [];
+    const isHlsType = /\.m3u8(\?|$)/i.test(cleanUrl) || /\/api\/hls\?/i.test(cleanUrl) || s.type === 'hls';
+    const isEmbedType = s.type === 'embed' || /youtube\.com\/embed\//i.test(cleanUrl);
     acc.push({
       url: cleanUrl,
       extUrl: s.extUrl ? absStreamUrl(s.extUrl) : '',
       compAudioUrl: s.compAudioUrl ? absStreamUrl(s.compAudioUrl) : '',
-      type: /\.m3u8(\?|$)/i.test(cleanUrl) || /\/api\/hls\?/i.test(cleanUrl) || s.type === 'hls' ? 'hls' : 'mp4',
+      type: isEmbedType ? 'embed' : isHlsType ? 'hls' : 'mp4',
       label: s.label || s.scraperName || 'Original',
       quality,
+      ...(Array.isArray(s.qualities) && s.qualities.length ? { qualities: s.qualities } : {}),
+      ...(s.isMultiEpPack ? { isMultiEpPack: true, packRange: s.packRange || '' } : {}),
       height,
       size: Number(s.size) || 0,
       audioCodec: s.audioCodec || 'aac',
@@ -1224,15 +1232,21 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
       return { streams: [], unreleased: true, at: Date.now() };
     }
 
-    /* Deduplicate URLs (+ companion audio keys) while preferring primary URLs before mirrors and higher resolution */
+    /* Deduplicate URLs (+ companion audio keys) while preferring single-episode streams over multi-episode packs */
     const seen = new Set();
-    const unique = collected.filter((s) => {
+    const deduped = collected.filter((s) => {
       const dedupKey = s.url ? `${s.url}|${s.compAudioUrl || ''}` : '';
       if (!dedupKey || seen.has(dedupKey)) return false;
       seen.add(dedupKey);
       return true;
     });
+    const hasSingleEp = deduped.some((s) => !s.isMultiEpPack);
+    const unique = hasSingleEp ? deduped.filter((s) => !s.isMultiEpPack) : deduped;
     unique.sort((a, b) => {
+      if (a.type !== b.type) {
+        if (a.type === 'embed') return 1;
+        if (b.type === 'embed') return -1;
+      }
       if (a.isMirror !== b.isMirror) return a.isMirror ? 1 : -1;
       return (b.height || 0) - (a.height || 0);
     });

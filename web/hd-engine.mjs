@@ -639,7 +639,7 @@ export async function resolveGamerxytOrHubcloud(hubUrl, { episode = 0 } = {}) {
       if (gxM) nextUrl = gxM[0];
     }
     if (!nextUrl) {
-      for (const m of lastHtml.matchAll(/https?:\/\/(?:hubcloud|hubdrive)\.[a-z0-9-]+\/(?:drive|file)\/[^"'\s<>]+/gi)) {
+      for (const m of lastHtml.matchAll(/https?:\/\/(?:hubcloud|hubdrive)\.[a-z0-9-]+\/(?:drive|file|box)\/[^"'\s<>]+/gi)) {
         const u = m[0];
         if (!/\/drive\/admin/i.test(u) && u.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) {
           nextUrl = u;
