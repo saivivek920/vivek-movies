@@ -2572,9 +2572,9 @@ async function resolveFromCatalogue(ctx, signal = null) {
 }
 
 const ATMOS_PROFILES = [
-  { id: 'atmos_bal', label: 'Dolby Atmos Pure (Best)', desc: 'Silk-smooth punchy bass + crystal forward voices & clean 3D stage', gainPct: '+155%', gain: 1.52, sub: 2.3, punch: 1.4, mud: -2.4, voice: 2.9, air: 1.7, width: 1.18, midLift: 1.07, wet3d: 0.13, thresh: -19, ratio: 2.0, bypass: false },
-  { id: 'atmos_max', label: 'Dolby Atmos Theater Punch', desc: 'Deep tight cinema rumble, loud clean BGM & wide 3D stage', gainPct: '+175%', gain: 1.65, sub: 3.1, punch: 1.9, mud: -2.8, voice: 3.1, air: 1.9, width: 1.24, midLift: 1.08, wet3d: 0.16, thresh: -20, ratio: 2.2, bypass: false },
-  { id: 'voice', label: 'Crystal Dialogue + Smooth', desc: 'Razor-sharp dialogue focus with gentle, clean background beats', gainPct: '+150%', gain: 1.48, sub: 1.0, punch: 1.0, mud: -2.6, voice: 3.8, air: 1.6, width: 1.08, midLift: 1.08, wet3d: 0.08, thresh: -21, ratio: 2.3, bypass: false },
+  { id: 'atmos_bal', label: 'Dolby Atmos Pure (Best)', desc: 'Smooth balanced cinema volume, deep mass beats & clear warm voices', gainPct: '+115%', gain: 1.14, sub: 2.8, punch: 1.6, mud: -2.6, voice: 1.4, air: 0.9, width: 1.14, midLift: 1.03, wet3d: 0.11, thresh: -22, ratio: 1.55, bypass: false },
+  { id: 'atmos_max', label: 'Dolby Atmos Theater Punch', desc: 'Extra deep bass punch & wide theater stage without harshness', gainPct: '+125%', gain: 1.22, sub: 3.5, punch: 2.1, mud: -2.9, voice: 1.6, air: 1.1, width: 1.18, midLift: 1.04, wet3d: 0.14, thresh: -21, ratio: 1.75, bypass: false },
+  { id: 'voice', label: 'Crystal Dialogue + Smooth', desc: 'Clear forward dialogue with gentle, smooth background beats', gainPct: '+110%', gain: 1.10, sub: 1.2, punch: 1.0, mud: -2.8, voice: 2.4, air: 0.9, width: 1.06, midLift: 1.05, wet3d: 0.06, thresh: -23, ratio: 1.8, bypass: false },
   { id: 'off', label: 'Original Audio', desc: 'Pure uncolored source audio without spatial DSP', gainPct: '100%', gain: 1.0, sub: 0, punch: 0, mud: 0, voice: 0, air: 0, width: 1.0, midLift: 1.0, wet3d: 0, thresh: -6, ratio: 1.0, bypass: true },
 ];
 
@@ -2727,31 +2727,31 @@ const AtmosAudio = {
 
         const hp = ctx.createBiquadFilter();
         hp.type = 'highpass';
-        hp.frequency.value = 32;
+        hp.frequency.value = 34;
         hp.Q.value = 0.707;
 
         const eqSub = ctx.createBiquadFilter();
         eqSub.type = 'lowshelf';
-        eqSub.frequency.value = 60;
+        eqSub.frequency.value = 58;
 
         const eqPunch = ctx.createBiquadFilter();
         eqPunch.type = 'peaking';
-        eqPunch.frequency.value = 108;
-        eqPunch.Q.value = 1.20;
+        eqPunch.frequency.value = 105;
+        eqPunch.Q.value = 1.25;
 
         const eqMud = ctx.createBiquadFilter();
         eqMud.type = 'peaking';
-        eqMud.frequency.value = 265;
+        eqMud.frequency.value = 260;
         eqMud.Q.value = 1.35;
 
         const eqVoice = ctx.createBiquadFilter();
         eqVoice.type = 'peaking';
-        eqVoice.frequency.value = 2000;
-        eqVoice.Q.value = 0.90;
+        eqVoice.frequency.value = 1950;
+        eqVoice.Q.value = 0.95;
 
         const eqAir = ctx.createBiquadFilter();
         eqAir.type = 'highshelf';
-        eqAir.frequency.value = 10500;
+        eqAir.frequency.value = 11500;
         eqAir.channelCount = 2;
         eqAir.channelCountMode = 'explicit';
 
@@ -2780,18 +2780,18 @@ const AtmosAudio = {
         sToR.gain.value = -1.0;
 
         const comp = ctx.createDynamicsCompressor();
-        comp.knee.value = 20;
-        comp.attack.value = 0.025;
-        comp.release.value = 0.20;
+        comp.knee.value = 24;
+        comp.attack.value = 0.028;
+        comp.release.value = 0.24;
 
         const boost = ctx.createGain();
 
         const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -1.2;
-        limiter.knee.value = 8;
-        limiter.ratio.value = 8;
-        limiter.attack.value = 0.004;
-        limiter.release.value = 0.12;
+        limiter.threshold.value = -2.0;
+        limiter.knee.value = 12;
+        limiter.ratio.value = 4;
+        limiter.attack.value = 0.008;
+        limiter.release.value = 0.16;
 
         src.connect(hp);
         hp.connect(eqSub);

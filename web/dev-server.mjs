@@ -1797,21 +1797,21 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  /* Mass Dolby Atmos mastering chain: deep 68Hz sub-bass + 105Hz beat punch, 255Hz mud trench, bold 1.85kHz dialogue, 22ms transient slam, -0.5dB headroom */
+  /* Balanced Dolby Atmos mastering chain: deep 58Hz mass bass + 105Hz punch, 260Hz mud trench, warm dialogue, zero clipping/disturbance */
   const buildStudioAfChain = (withFade = false) =>
     [
       ...(withFade ? ['afade=t=in:st=0:d=0.05'] : []),
-      'highpass=f=32',
+      'highpass=f=34',
       'aresample=matrix_encoding=dplii:async=1:first_pts=0',
-      'bass=g=2.4:f=62:w=0.70',
-      'equalizer=f=110:t=q:w=1.25:g=1.2',
-      'equalizer=f=265:t=q:w=1.35:g=-2.5',
-      'equalizer=f=1950:t=q:w=0.95:g=2.8',
-      'equalizer=f=4200:t=q:w=1.3:g=1.4',
-      'equalizer=f=11000:t=q:w=1.1:g=1.7',
-      'stereotools=mlev=1.08:slev=1.18',
-      'acompressor=threshold=0.13:ratio=2.0:attack=24:release=190:knee=8:makeup=2.05',
-      'alimiter=limit=0.89:attack=6:release=80:level=0',
+      'bass=g=2.8:f=58:w=0.65',
+      'equalizer=f=105:t=q:w=1.25:g=1.5',
+      'equalizer=f=260:t=q:w=1.35:g=-2.6',
+      'equalizer=f=1950:t=q:w=0.95:g=1.4',
+      'equalizer=f=4200:t=q:w=1.3:g=0.6',
+      'equalizer=f=11500:t=q:w=1.1:g=0.9',
+      'stereotools=mlev=1.02:slev=1.12',
+      'acompressor=threshold=0.18:ratio=1.6:attack=28:release=220:knee=8:makeup=1.35',
+      'alimiter=limit=0.86:attack=8:release=110:level=0',
     ].join(',');
 
   /* Audio-Only Companion Stream (/api/audio?m=...&at=N&acopy=0|1&ss=T) -> Stereo MP3 (universal HTML5 <audio>) with zero video overhead */
