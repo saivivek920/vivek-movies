@@ -403,7 +403,7 @@ const Prefs = {
       audio: 'original',
       language: '',
       autoplayNext: true,
-      soundMode: 'atmos_max',
+      soundMode: 'atmos_bal',
     };
   },
   get() {

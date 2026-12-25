@@ -1680,6 +1680,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  /* Studio mastering chain: clean sub-30Hz cut, tight beats, 260Hz mud separation, warm forward dialogue, transient-preserving dynamics */
+  const buildStudioAfChain = (withFade = false) =>
+    [
+      ...(withFade ? ['afade=t=in:st=0:d=0.05'] : []),
+      'highpass=f=30',
+      'aresample=matrix_encoding=dplii:async=1:first_pts=0',
+      'equalizer=f=60:t=q:w=1.1:g=2.0',
+      'equalizer=f=260:t=q:w=1.3:g=-1.8',
+      'equalizer=f=1850:t=q:w=0.95:g=2.0',
+      'equalizer=f=4200:t=q:w=1.3:g=1.1',
+      'equalizer=f=11000:t=q:w=1.2:g=1.3',
+      'stereotools=mlev=1.06:slev=1.12:softclip=1',
+      'acompressor=threshold=0.14:ratio=2.0:attack=18:release=180:knee=6:makeup=1.65',
+      'alimiter=limit=0.90:attack=6:release=70:level=0',
+    ].join(',');
+
   /* Audio-Only Companion Stream (/api/audio?m=...&at=N&acopy=0|1&ss=T) -> Stereo MP3 (universal HTML5 <audio>) with zero video overhead */
   if (url.pathname === '/api/audio') {
     const rawM = url.searchParams.get('m') || '';
@@ -1704,17 +1720,7 @@ const server = http.createServer(async (req, res) => {
       const analyzeUs = attempt === 0 ? '400000' : '1200000';
       const preRoll = ssSec > 0.2 ? Math.min(ssSec, 0.35) : 0;
       const fastSeek = ssSec > 0.2 ? Math.max(0, ssSec - preRoll) : 0;
-      const afParts = [
-        ...(ssSec > 0.2 ? ['afade=t=in:st=0:d=0.05'] : []),
-        'aresample=matrix_encoding=dplii:async=1:first_pts=0',
-        'equalizer=f=75:t=q:w=1.2:g=2.8',
-        'equalizer=f=2600:t=q:w=1.3:g=2.4',
-        'equalizer=f=9500:t=q:w=1.4:g=1.8',
-        'stereotools=mlev=1.0:slev=1.35:softclip=1',
-        'acompressor=threshold=0.12:ratio=2.4:attack=10:release=140:makeup=2.8',
-        'alimiter=limit=0.96:attack=4:release=45:level=0',
-      ];
-      const afChain = afParts.join(',');
+      const afChain = buildStudioAfChain(ssSec > 0.2);
       const ffArgs = [
         '-nostdin', '-hide_banner', '-loglevel', 'error',
         '-analyzeduration', analyzeUs, '-probesize', probeSz,
@@ -1842,7 +1848,7 @@ const server = http.createServer(async (req, res) => {
           '-i', localSrc,
           '-map', '0:v:0', '-map', `0:a:${atIdx}?`,
           '-c:v', 'copy',
-          ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '256k']),
+          ...(copyAudio ? ['-c:a', 'copy'] : ['-af', buildStudioAfChain(false), '-c:a', 'aac', '-ac', '2', '-b:a', '256k']),
           '-avoid_negative_ts', 'make_zero',
           '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
           '-frag_duration', '1000000',

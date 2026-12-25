@@ -2503,20 +2503,34 @@ async function resolveFromCatalogue(ctx, signal = null) {
 }
 
 const ATMOS_PROFILES = [
-  { id: 'atmos_max', label: 'Dolby Atmos Max', desc: 'High loudness, deep bass, crisp dialogue & 3D spatial width', gainPct: '+200%', gain: 1.95, low: 3.5, mid: 2.6, high: 2.2, width: 1.38, thresh: -22, ratio: 3.2 },
-  { id: 'atmos_bal', label: 'Dolby Atmos Theater', desc: 'Balanced cinema dynamics & wide spatial surround', gainPct: '+150%', gain: 1.48, low: 2.8, mid: 2.0, high: 1.8, width: 1.28, thresh: -20, ratio: 2.6 },
-  { id: 'voice', label: 'Crystal Voice Boost', desc: 'Max dialogue clarity & boosted quiet speech for mobile speakers', gainPct: '+165%', gain: 1.65, low: 1.0, mid: 4.5, high: 2.0, width: 1.08, thresh: -26, ratio: 4.0 },
-  { id: 'off', label: 'Original Audio', desc: 'Bypass spatial DSP & loudness boost', gainPct: '100%', gain: 1.0, low: 0, mid: 0, high: 0, width: 1.0, thresh: -6, ratio: 1.0 },
+  { id: 'atmos_bal', label: 'Atmos Studio (Balanced)', desc: 'Crystal voice clarity + tight punchy beats without mud or harshness', gainPct: '+135%', gain: 1.32, beat: 2.4, mud: -1.8, voice: 2.2, air: 1.5, width: 1.15, thresh: -18, ratio: 2.1, bypass: false },
+  { id: 'atmos_max', label: 'Atmos Cinema Boost', desc: 'Extra loudness with punchy bass, clean dialogue & 3D width', gainPct: '+155%', gain: 1.52, beat: 3.0, mud: -2.0, voice: 2.4, air: 1.7, width: 1.20, thresh: -20, ratio: 2.4, bypass: false },
+  { id: 'voice', label: 'Crystal Voice Boost', desc: 'Clear forward dialogue while keeping background beats balanced', gainPct: '+145%', gain: 1.42, beat: 0.8, mud: -2.2, voice: 3.6, air: 1.5, width: 1.05, thresh: -22, ratio: 2.5, bypass: false },
+  { id: 'off', label: 'Original Audio', desc: 'Pure uncolored source audio without spatial DSP', gainPct: '100%', gain: 1.0, beat: 0, mud: 0, voice: 0, air: 0, width: 1.0, thresh: -6, ratio: 1.0, bypass: true },
 ];
+
+function createWarmSatCurve(amount = 0.22) {
+  const n = 2048;
+  const curve = new Float32Array(n);
+  const k = Math.max(0.01, amount) * 3.5;
+  const norm = Math.tanh(k);
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / (n - 1) - 1;
+    curve[i] = Math.tanh(x * k) / norm;
+  }
+  return curve;
+}
 
 const AtmosAudio = {
   ctx: null,
   nodesByEl: new WeakMap(),
   chains: new Set(),
+  warmCurve: null,
+  flatCurve: null,
 
   getMode() {
-    const m = String(Prefs.get()?.soundMode || 'atmos_max');
-    return ATMOS_PROFILES.some((p) => p.id === m) ? m : 'atmos_max';
+    const m = String(Prefs.get()?.soundMode || 'atmos_bal');
+    return ATMOS_PROFILES.some((p) => p.id === m) ? m : 'atmos_bal';
   },
 
   getProfile() {
@@ -2565,18 +2579,36 @@ const AtmosAudio = {
     if (!this.ctx || !ch) return;
     const p = this.getProfile();
     const t = this.ctx.currentTime;
-    ch.eqLow.gain.setTargetAtTime(p.low, t, 0.04);
-    ch.eqMid.gain.setTargetAtTime(p.mid, t, 0.04);
-    ch.eqHigh.gain.setTargetAtTime(p.high, t, 0.04);
-    const same = (1 + p.width) * 0.5;
-    const cross = (1 - p.width) * 0.5;
+    // Scale down client DSP when stream is already mastered on server (/api/audio)
+    const srv = Boolean(ch.serverMastered) && !p.bypass;
+    const eqScale = srv ? 0.35 : 1.0;
+    const hpFreq = p.bypass ? 10 : 32;
+    const beat = p.beat * eqScale;
+    const mud = p.mud * eqScale;
+    const voice = p.voice * eqScale;
+    const air = p.air * eqScale;
+    const width = srv ? 1 + (p.width - 1) * 0.4 : p.width;
+    const gain = srv ? Math.max(1.0, 1 + (p.gain - 1) * 0.42) : p.gain;
+    const ratio = srv ? Math.max(1.0, 1 + (p.ratio - 1) * 0.45) : p.ratio;
+    const thresh = srv ? Math.max(-14, p.thresh + 4) : p.thresh;
+
+    ch.hp.frequency.setTargetAtTime(hpFreq, t, 0.04);
+    ch.eqBeat.gain.setTargetAtTime(beat, t, 0.04);
+    ch.eqMud.gain.setTargetAtTime(mud, t, 0.04);
+    ch.eqVoice.gain.setTargetAtTime(voice, t, 0.04);
+    ch.eqAir.gain.setTargetAtTime(air, t, 0.04);
+
+    const same = (1 + width) * 0.5;
+    const cross = (1 - width) * 0.5;
     ch.ll.gain.setTargetAtTime(same, t, 0.04);
     ch.rr.gain.setTargetAtTime(same, t, 0.04);
     ch.lr.gain.setTargetAtTime(cross, t, 0.04);
     ch.rl.gain.setTargetAtTime(cross, t, 0.04);
-    ch.comp.threshold.setTargetAtTime(p.thresh, t, 0.04);
-    ch.comp.ratio.setTargetAtTime(p.ratio, t, 0.04);
-    ch.boost.gain.setTargetAtTime(p.gain, t, 0.04);
+
+    ch.comp.threshold.setTargetAtTime(thresh, t, 0.04);
+    ch.comp.ratio.setTargetAtTime(ratio, t, 0.04);
+    ch.boost.gain.setTargetAtTime(gain, t, 0.04);
+    ch.sat.curve = p.bypass ? null : (this.warmCurve || (this.warmCurve = createWarmSatCurve(0.18)));
   },
 
   applyProfileAll() {
@@ -2586,25 +2618,46 @@ const AtmosAudio = {
   },
 
   attach(el, srcUrl = '') {
-    if (!el || !this.isCorsSafe(srcUrl)) return;
+    if (!el) return;
+    if (!this.isCorsSafe(srcUrl)) {
+      if (!this.nodesByEl.has(el) && el.hasAttribute('crossorigin')) {
+        el.removeAttribute('crossorigin');
+      }
+      return;
+    }
+    const isSrvMaster = /\/api\/audio\b/i.test(String(srcUrl || ''));
     try {
       if (!this.nodesByEl.has(el)) {
         el.crossOrigin = 'anonymous';
         const ctx = this.ensureCtx();
         if (!ctx) return;
         const src = ctx.createMediaElementSource(el);
-        const eqLow = ctx.createBiquadFilter();
-        eqLow.type = 'lowshelf';
-        eqLow.frequency.value = 75;
-        const eqMid = ctx.createBiquadFilter();
-        eqMid.type = 'peaking';
-        eqMid.frequency.value = 2600;
-        eqMid.Q.value = 1.1;
-        const eqHigh = ctx.createBiquadFilter();
-        eqHigh.type = 'highshelf';
-        eqHigh.frequency.value = 9500;
-        eqHigh.channelCount = 2;
-        eqHigh.channelCountMode = 'explicit';
+
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = 32;
+        hp.Q.value = 0.707;
+
+        const eqBeat = ctx.createBiquadFilter();
+        eqBeat.type = 'peaking';
+        eqBeat.frequency.value = 65;
+        eqBeat.Q.value = 0.85;
+
+        const eqMud = ctx.createBiquadFilter();
+        eqMud.type = 'peaking';
+        eqMud.frequency.value = 270;
+        eqMud.Q.value = 1.2;
+
+        const eqVoice = ctx.createBiquadFilter();
+        eqVoice.type = 'peaking';
+        eqVoice.frequency.value = 2000;
+        eqVoice.Q.value = 0.95;
+
+        const eqAir = ctx.createBiquadFilter();
+        eqAir.type = 'highshelf';
+        eqAir.frequency.value = 10500;
+        eqAir.channelCount = 2;
+        eqAir.channelCountMode = 'explicit';
 
         const splitter = ctx.createChannelSplitter(2);
         const merger = ctx.createChannelMerger(2);
@@ -2614,23 +2667,28 @@ const AtmosAudio = {
         const rr = ctx.createGain();
 
         const comp = ctx.createDynamicsCompressor();
-        comp.knee.value = 12;
-        comp.attack.value = 0.006;
-        comp.release.value = 0.16;
+        comp.knee.value = 16;
+        comp.attack.value = 0.018;
+        comp.release.value = 0.19;
 
         const boost = ctx.createGain();
 
-        const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -1.2;
-        limiter.knee.value = 0;
-        limiter.ratio.value = 20;
-        limiter.attack.value = 0.001;
-        limiter.release.value = 0.05;
+        const sat = ctx.createWaveShaper();
+        sat.oversample = '2x';
 
-        src.connect(eqLow);
-        eqLow.connect(eqMid);
-        eqMid.connect(eqHigh);
-        eqHigh.connect(splitter);
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -1.5;
+        limiter.knee.value = 4;
+        limiter.ratio.value = 12;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.09;
+
+        src.connect(hp);
+        hp.connect(eqBeat);
+        eqBeat.connect(eqMud);
+        eqMud.connect(eqVoice);
+        eqVoice.connect(eqAir);
+        eqAir.connect(splitter);
         splitter.connect(ll, 0);
         splitter.connect(rl, 0);
         splitter.connect(rr, 1);
@@ -2641,16 +2699,19 @@ const AtmosAudio = {
         rl.connect(merger, 0, 1);
         merger.connect(comp);
         comp.connect(boost);
-        boost.connect(limiter);
+        boost.connect(sat);
+        sat.connect(limiter);
         limiter.connect(ctx.destination);
 
-        const ch = { eqLow, eqMid, eqHigh, ll, lr, rl, rr, comp, boost, limiter };
+        const ch = { hp, eqBeat, eqMud, eqVoice, eqAir, ll, lr, rl, rr, comp, boost, sat, limiter, serverMastered: isSrvMaster };
         this.nodesByEl.set(el, ch);
         this.chains.add(ch);
         this.applyProfileToChain(ch);
       } else {
+        const ch = this.nodesByEl.get(el);
+        if (ch) ch.serverMastered = isSrvMaster;
         this.resume();
-        this.applyProfileToChain(this.nodesByEl.get(el));
+        this.applyProfileToChain(ch);
       }
     } catch {
       /* gracefully fall back to native element audio */
