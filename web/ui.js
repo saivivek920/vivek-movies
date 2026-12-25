@@ -2533,6 +2533,7 @@ const AtmosAudio = {
   nodesByEl: new WeakMap(),
   chains: new Set(),
   warmCurve: null,
+  flatCurve: null,
   gestureHooked: false,
 
   getMode() {
@@ -2569,9 +2570,12 @@ const AtmosAudio = {
       try {
         if (!this.ctx) {
           const AC = window.AudioContext || window.webkitAudioContext;
-          if (AC) this.ctx = new AC({ latencyHint: 'playback' });
+          if (AC) {
+            this.ctx = new AC({ latencyHint: 'playback' });
+            this.bindCtxState(this.ctx);
+          }
         }
-        if (this.ctx && this.ctx.state === 'suspended') {
+        if (this.ctx && this.ctx.state !== 'running') {
           Promise.resolve(this.ctx.resume()).catch(() => {});
         }
       } catch {}
@@ -2581,14 +2585,26 @@ const AtmosAudio = {
     });
   },
 
+  bindCtxState(ctx) {
+    if (!ctx || ctx._vcStateBound) return;
+    ctx._vcStateBound = true;
+    ctx.addEventListener('statechange', () => {
+      if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+        const playing = [...document.querySelectorAll('video, audio')].some((m) => !m.paused && !m.ended);
+        if (playing) Promise.resolve(ctx.resume()).catch(() => {});
+      }
+    });
+  },
+
   ensureCtx() {
     this.hookGestureUnlock();
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
       this.ctx = new AC({ latencyHint: 'playback' });
+      this.bindCtxState(this.ctx);
     }
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state !== 'running') {
       Promise.resolve(this.ctx.resume()).catch(() => {});
     }
     return this.ctx;
@@ -2596,7 +2612,7 @@ const AtmosAudio = {
 
   resume() {
     try {
-      if (this.ctx && this.ctx.state === 'suspended') {
+      if (this.ctx && this.ctx.state !== 'running') {
         Promise.resolve(this.ctx.resume()).catch(() => {});
       }
     } catch {}
@@ -2638,7 +2654,8 @@ const AtmosAudio = {
     ch.comp.threshold.setTargetAtTime(thresh, t, 0.04);
     ch.comp.ratio.setTargetAtTime(ratio, t, 0.04);
     ch.boost.gain.setTargetAtTime(gain, t, 0.04);
-    ch.sat.curve = p.bypass ? null : (this.warmCurve || (this.warmCurve = createWarmSatCurve(0.24)));
+    if (!this.flatCurve) this.flatCurve = new Float32Array([-1, 0, 1]);
+    ch.sat.curve = p.bypass ? this.flatCurve : (this.warmCurve || (this.warmCurve = createWarmSatCurve(0.24)));
   },
 
   applyProfileAll() {
@@ -2725,7 +2742,7 @@ const AtmosAudio = {
         const boost = ctx.createGain();
 
         const sat = ctx.createWaveShaper();
-        sat.oversample = '2x';
+        sat.oversample = 'none';
 
         const limiter = ctx.createDynamicsCompressor();
         limiter.threshold.value = -0.6;
@@ -3376,7 +3393,14 @@ const Player = {
         Promise.resolve(this.video.play()).catch(() => this.showControls());
       } else this.showControls(true);
     };
+    const clearConnectUi = () => {
+      if (seqAtStart !== this.loadSeq || !this.el) return;
+      this.hideOverlay();
+      if (this.video && this.video.readyState >= 3) this.el.classList.remove('is-buffering');
+    };
     video.addEventListener('loadedmetadata', onReady, { once: true });
+    video.addEventListener('loadeddata', clearConnectUi, { once: true });
+    video.addEventListener('canplay', clearConnectUi, { once: true });
 
     const isHls = stream.type === 'hls' || /\.m3u8(\?|$)/i.test(stream.url) || /\/api\/hls\?/i.test(stream.url);
     const HlsCtor = isHls ? await ensureHls() : null;
@@ -3386,17 +3410,22 @@ const Player = {
       const hls = new HlsCtor({
         capLevelToPlayerSize: false,
         startPosition: keep?.time > 0 ? keep.time : -1,
-        maxBufferLength: 28,
-        maxMaxBufferLength: 60,
+        maxBufferLength: 16,
+        maxMaxBufferLength: 36,
+        maxBufferHole: 0.6,
+        highBufferWatchdogPeriod: 2,
+        nudgeMaxRetry: 6,
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 35,
+        backBufferLength: 22,
         startFragPrefetch: true,
-        abrEwmaDefaultEstimate: 5500000,
-        abrBandWidthFactor: 0.78,
-        abrBandWidthUpFactor: 0.58,
-        fragLoadingMaxRetry: 5,
-        fragLoadingRetryDelay: 600,
+        abrEwmaDefaultEstimate: 2400000,
+        abrBandWidthFactor: 0.80,
+        abrBandWidthUpFactor: 0.65,
+        fragLoadingTimeOut: 14000,
+        fragLoadingMaxRetry: 6,
+        fragLoadingRetryDelay: 350,
+        manifestLoadingTimeOut: 12000,
         manifestLoadingMaxRetry: 4,
       });
       this.hls = hls;
@@ -3406,7 +3435,7 @@ const Player = {
         if (this.activeSub === 'off') {
           try { hls.subtitleTrack = -1; hls.subtitleDisplay = false; } catch {}
         }
-        /* Pin exact requested resolution level (e.g. 1080p) so ABR never drops 1080p to 720p */
+        /* Start at requested resolution tier (e.g. 1080p); hard-lock level only on manual quality selection so slow links don't freeze */
         if (Array.isArray(hls.levels) && hls.levels.length > 1 && stream.height) {
           const wantH = Number(stream.height) || 0;
           const levelTier = (lv) => {
@@ -3425,8 +3454,10 @@ const Player = {
           if (bestIdx >= 0) {
             try {
               hls.startLevel = bestIdx;
-              hls.currentLevel = bestIdx;
-              hls.nextLevel = bestIdx;
+              if (opts.lockQuality) {
+                hls.currentLevel = bestIdx;
+                hls.nextLevel = bestIdx;
+              }
             } catch {}
           }
         }
@@ -3508,9 +3539,10 @@ const Player = {
   switchStream(stream, note, sub, opts = {}) {
     const video = this.video;
     if (!video || !stream) return;
-    const sameVideo = stream.url === this.current?.url;
+    const sameUrl = stream.url === this.current?.url;
     const sameComp = (stream.compAudioUrl || '') === (this.current?.compAudioUrl || '');
-    if (sameVideo && sameComp) return;
+    const sameQuality = !opts.lockQuality || Number(stream.height || 0) === Number(this.current?.height || 0);
+    if (sameUrl && sameComp && sameQuality) return;
 
     const prevAudioKey = this.audioKey;
     const newAudioKey = audioInfo(stream, this.ctx).key;
@@ -3518,8 +3550,27 @@ const Player = {
       this.audioKey = newAudioKey;
     }
 
+    /* Instant in-place HLS resolution switch on same master URL (no rebuffer or connecting spinner) */
+    if (sameUrl && sameComp && opts.lockQuality && this.hls && Array.isArray(this.hls.levels) && this.hls.levels.length > 1 && stream.height) {
+      const wantH = Number(stream.height) || 0;
+      const lvIdx = this.hls.levels.findIndex((lv) => {
+        const w = Number(lv?.width) || 0;
+        const h = Number(lv?.height) || 0;
+        const tH = (w >= 3600 || h >= 2000) ? 2160 : (w >= 1800 || h >= 1000) ? 1080 : (w >= 1100 || h >= 680) ? 720 : 480;
+        return tH === wantH;
+      });
+      if (lvIdx >= 0) {
+        this.current = stream;
+        this.hls.currentLevel = lvIdx;
+        this.hls.nextLevel = lvIdx;
+        this.updateQualityLabel?.();
+        this.brandFlash(note || 'Quality Switched', sub || stream.quality || '');
+        return;
+      }
+    }
+
     /* Zero-reload instant swap when multi-audio MKV switches between Hindi/Tamil/Telugu on same video URL */
-    if (sameVideo) {
+    if (sameUrl && !opts.lockQuality) {
       this.current = stream;
       this.cleanupCompAv?.();
       if (stream.compAudioUrl) {
@@ -3539,7 +3590,7 @@ const Player = {
       rate: video.playbackRate || 1,
       muted: this.compAv ? Boolean(this.userMuted) : video.muted,
     };
-    this.playStream(stream, { keep, keepAudio: opts.preserveAudio ? prevAudioKey : '' });
+    this.playStream(stream, { keep, keepAudio: opts.preserveAudio ? prevAudioKey : '', lockQuality: Boolean(opts.lockQuality) });
     this.saveProgress(true);
     this.brandFlash(note || 'Stream Switched', sub || stream.quality || '');
   },
@@ -3766,7 +3817,7 @@ const Player = {
           return;
         }
         const curPos = effectiveCompTime();
-        if (Math.abs(curPos - target) > 4.5 && Date.now() - lastReloadedAt > 5000) {
+        if (Math.abs(curPos - target) > 8.5 && Date.now() - lastReloadedAt > 8000) {
           loadDirectAudioAt(target, !video.paused);
           return;
         }
@@ -3795,7 +3846,7 @@ const Player = {
       clearTimeout(waitPauseTimer);
       waitPauseTimer = setTimeout(() => {
         if (!isStale() && !pausedForAudio && video.readyState < 3) compAv.pause();
-      }, 350);
+      }, 1100);
     };
     const onSeeking = () => {
       clearTimeout(waitPauseTimer);
@@ -3850,7 +3901,7 @@ const Player = {
       const aPos = effectiveCompTime();
       const drift = (video.currentTime || 0) - aPos;
       if (isDirectAdts) {
-        if (!loadingDirect && Math.abs(drift) > 4.5 && Date.now() - lastReloadedAt > 5000) {
+        if (!loadingDirect && Math.abs(drift) > 8.5 && Date.now() - lastReloadedAt > 8000) {
           loadDirectAudioAt(video.currentTime || 0, true);
           return;
         }
@@ -4838,6 +4889,7 @@ const Player = {
     clearInterval(this.bufHealthTimer);
     this.bufHealthTimer = setInterval(() => {
       if (!this.el || !this.video || video.paused || video.ended || dragging) return;
+      AtmosAudio.resume();
       const now = Date.now();
       const ct = video.currentTime || 0;
       if (this.lastCheckedPos < 0 || Math.abs(ct - this.lastCheckedPos) >= 0.08) {
@@ -5132,7 +5184,7 @@ const Player = {
         sub,
         active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
         run: () => {
-          this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true });
+          this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true, lockQuality: true });
         },
       });
       if (is4k && canOpenAndroidExt) {

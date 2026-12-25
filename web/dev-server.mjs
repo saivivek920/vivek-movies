@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -2091,7 +2092,7 @@ const server = http.createServer(async (req, res) => {
     const pipeParallelR2 = async (uStr) => {
       const FIRST_CHUNK = 131072;
       const CHUNK = 524288;
-      const CONC = 6;
+      const CONC = /pixeldrain\./i.test(uStr) ? 4 : 6;
       const MAX_AHEAD = 10;
       const isWrk = /\.workers\.dev\b/i.test(uStr);
       const mkHdrs = (sByte, eByte) => ({
@@ -2266,9 +2267,12 @@ const server = http.createServer(async (req, res) => {
     const isInternalFf = /Lavf/i.test(String(req.headers['user-agent'] || ''));
     const isWorkerTarget = /\.workers\.dev\b/i.test(targetHost || '');
     const isR2Target = /r2\.cloudflarestorage\.com/i.test(targetHost || '');
-    const useParallelR2 = !isInternalFf && method === 'GET' && (
-      (isWorkerTarget && (!reqRangeHeader || Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 262144))) ||
-      (isR2Target && !dlName && (!reqRangeHeader || Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 262144)))
+    const isPdTarget = /pixeldrain\.(?:com|dev)/i.test(targetHost || '');
+    const largeOrOpenRange = !reqRangeHeader || Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 262144);
+    const useParallelR2 = method === 'GET' && largeOrOpenRange && (
+      isWorkerTarget ||
+      (isR2Target && !dlName) ||
+      (isPdTarget && !dlName && (!isInternalFf || Boolean(openRangeMatch) || !reqRangeHeader))
     );
     if (useParallelR2) {
       void pipeParallelR2(target);
@@ -2287,6 +2291,19 @@ const server = http.createServer(async (req, res) => {
     if (!data) {
       sendJsonError(req, res, 403, 'unauthorized_hls');
       return;
+    }
+    if (data.m && !data.sub) {
+      const cachedPl = apiCache.store.get(`hlsPl:${rawTok}`);
+      if (cachedPl && cachedPl.exp > Date.now()) {
+        res.writeHead(200, {
+          'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+          'content-length': String(cachedPl.val.length),
+          'access-control-allow-origin': '*',
+          'cache-control': 'private, max-age=180',
+        });
+        res.end(cachedPl.val);
+        return;
+      }
     }
     let uHost = '';
     try { uHost = new URL(data.u).host.toLowerCase(); } catch {}
@@ -2325,8 +2342,26 @@ const server = http.createServer(async (req, res) => {
       ...(data.r ? { Referer: data.r } : {}),
       ...(req.headers.range ? { Range: req.headers.range } : {}),
     };
+    const fetchHlsUp = async () => {
+      for (let t = 0; t < 2; t += 1) {
+        try {
+          const r = await fetch(data.u, { headers: reqHdrs, redirect: 'follow', signal: AbortSignal.timeout(t === 0 ? 12000 : 18000) });
+          if (r.status < 500 && r.status !== 429) return r;
+          if (t === 0) {
+            try { await r.body?.cancel(); } catch {}
+            await new Promise((resT) => setTimeout(resT, 200));
+          } else {
+            return r;
+          }
+        } catch (err) {
+          if (t === 1) throw err;
+          await new Promise((resT) => setTimeout(resT, 200));
+        }
+      }
+      throw new Error('hls_upstream_failed');
+    };
     try {
-      const up = await fetch(data.u, { headers: reqHdrs, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+      const up = await fetchHlsUp();
       if (data.sub) {
         if (up.status >= 400 && await relayViaEdge()) return;
         const rawSub = await up.text();
@@ -2354,30 +2389,38 @@ const server = http.createServer(async (req, res) => {
           signHlsSegment: (su, sr, isPlaylist) => signHlsUrl(su, sr, '', 0, isPlaylist ? 1 : 0),
         });
         const buf = Buffer.from(rewritten, 'utf8');
+        apiCache.store.set(`hlsPl:${rawTok}`, { val: buf, exp: Date.now() + 90 * 1000 });
         res.writeHead(200, {
           'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
           'content-length': String(buf.length),
           'access-control-allow-origin': '*',
-          'cache-control': 'private, max-age=300',
+          'cache-control': 'private, max-age=180',
         });
         res.end(buf);
         return;
       }
       if (up.status >= 400 && await relayViaEdge()) return;
-      const bytes = Buffer.from(await up.arrayBuffer());
+      const upLen = up.headers.get('content-length');
       res.writeHead(up.status, {
         'content-type': 'application/octet-stream',
-        'content-length': String(bytes.length),
+        ...(upLen ? { 'content-length': upLen } : {}),
         ...(up.headers.get('content-range') ? { 'content-range': up.headers.get('content-range') } : {}),
         'accept-ranges': 'bytes',
         'access-control-allow-origin': '*',
         'cache-control': 'private, max-age=1800',
       });
-      res.end(bytes);
+      if (up.body) {
+        const nodeStream = Readable.fromWeb(up.body);
+        req.once('close', () => { try { nodeStream.destroy(); } catch {} });
+        nodeStream.on('error', () => { if (!res.writableEnded) res.end(); });
+        nodeStream.pipe(res);
+      } else {
+        res.end(Buffer.from(await up.arrayBuffer()));
+      }
     } catch {
-      if (await relayViaEdge()) return;
+      if (!res.headersSent && await relayViaEdge()) return;
       if (!res.headersSent) res.writeHead(502, { 'access-control-allow-origin': '*' });
-      res.end();
+      if (!res.writableEnded) res.end();
     }
     return;
   }

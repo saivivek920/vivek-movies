@@ -1125,7 +1125,7 @@ async function resolveStreams(ctx, { force = false, signal = null } = {}) {
 
     const fastPrimary = await Promise.race([
       primaryP,
-      new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 1300)),
+      new Promise((resolve) => setTimeout(() => resolve('HEDGE'), 350)),
     ]);
 
     if (fastPrimary !== 'HEDGE') {
