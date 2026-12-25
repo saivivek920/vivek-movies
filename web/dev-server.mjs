@@ -1805,7 +1805,7 @@ const server = http.createServer(async (req, res) => {
       !dlName &&
       !wantRemuxMp4 &&
       isNativeExtPlayer &&
-      /r2\.cloudflarestorage\.com|\.r2\.dev\b|pixeldrain\.(?:com|dev)/i.test(targetHost)
+      /pixeldrain\.(?:com|dev)/i.test(targetHost)
     ) {
       res.writeHead(302, {
         location: target,
@@ -2086,10 +2086,12 @@ const server = http.createServer(async (req, res) => {
       if (!res.writableEnded) abortUpstream();
     });
 
-    /* Instant-TTFB streaming R2 / workers.dev pipelining: streams initial chunk packet-by-packet (<400ms), then pipelines 256KB x2 */
+    /* Instant-TTFB streaming R2 / workers.dev sliding-window pipeline: 128KB fast start + 6x512KB concurrent workers */
     const pipeParallelR2 = async (uStr) => {
-      const CHUNK = 262144;
-      const CONC = 2;
+      const FIRST_CHUNK = 131072;
+      const CHUNK = 524288;
+      const CONC = 6;
+      const MAX_AHEAD = 10;
       const isWrk = /\.workers\.dev\b/i.test(uStr);
       const mkHdrs = (sByte, eByte) => ({
         Accept: '*/*',
@@ -2108,29 +2110,22 @@ const server = http.createServer(async (req, res) => {
             const rr = await fetch(uStr, { headers: hdrs, signal: parallelR2Ctrl.signal });
             if (rr.status === 429 && t < 3) {
               try { await rr.body?.cancel(); } catch {}
-              await new Promise((r) => setTimeout(r, 350 * (t + 1)));
+              await new Promise((r) => setTimeout(r, 300 * (t + 1)));
               continue;
             }
             if (rr.status !== 206 && rr.status !== 200) return { status: rr.status };
             const buf = Buffer.from(await rr.arrayBuffer());
-            const cr = String(rr.headers.get('content-range') || '');
-            const tm = cr.match(/\/(\d+)$/);
-            return {
-              status: rr.status,
-              buf,
-              total: tm ? Number(tm[1]) : 0,
-              ct: rr.headers.get('content-type') || 'video/x-matroska',
-              cd: rr.headers.get('content-disposition') || '',
-            };
+            return { status: rr.status, buf };
           } catch {
             if (finished || t === 3) return null;
-            await new Promise((r) => setTimeout(r, 300));
+            await new Promise((r) => setTimeout(r, 250));
           }
         }
         return null;
       };
 
-      const firstHdrs = mkHdrs(reqStartByte, reqStartByte + CHUNK - 1);
+      const reqFirstEnd = (reqEndByte >= reqStartByte) ? Math.min(reqEndByte, reqStartByte + FIRST_CHUNK - 1) : (reqStartByte + FIRST_CHUNK - 1);
+      const firstHdrs = mkHdrs(reqStartByte, reqFirstEnd);
       let firstRes = null;
       for (let t = 0; t < 3 && !finished; t += 1) {
         try {
@@ -2138,13 +2133,13 @@ const server = http.createServer(async (req, res) => {
           if (firstRes.status === 429 && t < 2) {
             try { await firstRes.body?.cancel(); } catch {}
             firstRes = null;
-            await new Promise((r) => setTimeout(r, 350 * (t + 1)));
+            await new Promise((r) => setTimeout(r, 300 * (t + 1)));
             continue;
           }
           break;
         } catch {
           firstRes = null;
-          if (t < 2) await new Promise((r) => setTimeout(r, 250));
+          if (t < 2) await new Promise((r) => setTimeout(r, 200));
         }
       }
       if (finished) return;
@@ -2175,24 +2170,45 @@ const server = http.createServer(async (req, res) => {
         'referrer-policy': 'no-referrer',
       });
 
-      /* Pre-start next batch in parallel while streaming initial 256KB packets immediately */
-      let cursor = reqStartByte + CHUNK;
-      let nextBatchP = null;
-      const enqueueNext = () => {
-        if (finished || cursor > endByte) return null;
-        const b = [];
-        for (let i = 0; i < CONC && cursor <= endByte; i += 1) {
-          const sB = cursor;
-          const eB = Math.min(endByte, sB + CHUNK - 1);
-          b.push(fetchChunk(sB, eB));
-          cursor = eB + 1;
-        }
-        return Promise.all(b);
+      /* Launch 6 sliding-window workers immediately with zero upfront array allocation */
+      const remStart = reqStartByte + FIRST_CHUNK;
+      const totalChunks = remStart <= endByte ? Math.ceil((endByte - remStart + 1) / CHUNK) : 0;
+      let nextJob = 0;
+      let writeIdx = 0;
+      let failedWorker = false;
+      const ready = new Map();
+      const waiters = new Set();
+      const notify = () => {
+        waiters.forEach((fn) => fn());
+        waiters.clear();
       };
-      nextBatchP = enqueueNext();
+      const waitSignal = () => new Promise((resolve) => waiters.add(resolve));
+
+      const workerPromises = Array.from({ length: Math.min(CONC, totalChunks) }, async () => {
+        while (!finished && !failedWorker) {
+          while (!finished && !failedWorker && ready.size >= MAX_AHEAD) {
+            await waitSignal();
+          }
+          if (finished || failedWorker) break;
+          const idx = nextJob;
+          if (idx >= totalChunks) break;
+          nextJob += 1;
+          const sB = remStart + idx * CHUNK;
+          const eB = Math.min(endByte, sB + CHUNK - 1);
+          const item = await fetchChunk(sB, eB);
+          if (finished) break;
+          if (!item || !item.buf || !item.buf.length) {
+            failedWorker = true;
+            notify();
+            break;
+          }
+          ready.set(idx, item.buf);
+          notify();
+        }
+      });
 
       let streamedFirst = 0;
-      const firstTargetLen = Math.min(CHUNK, expectedLen);
+      const firstTargetLen = Math.min(FIRST_CHUNK, expectedLen);
       const rdr = firstRes.body.getReader();
       try {
         while (!finished) {
@@ -2211,40 +2227,38 @@ const server = http.createServer(async (req, res) => {
           }
         }
       } catch {
-        if (!finished) { finished = true; res.end(); }
+        abortUpstream();
+        notify();
+        await Promise.allSettled(workerPromises);
+        if (!res.writableEnded) res.end();
         return;
       }
-      if (!finished && streamedFirst < firstTargetLen) {
-        finished = true;
-        res.end();
-        return;
-      }
-      if (!finished && streamedFirst >= expectedLen) {
-        finished = true;
-        res.end();
+      if (!finished && (streamedFirst < firstTargetLen || streamedFirst >= expectedLen)) {
+        abortUpstream();
+        notify();
+        await Promise.allSettled(workerPromises);
+        if (!res.writableEnded) res.end();
         return;
       }
 
-      while (nextBatchP && !finished) {
-        const curBatchP = nextBatchP;
-        nextBatchP = enqueueNext();
-        const results = await curBatchP;
-        for (const item of results) {
-          if (finished) break;
-          if (!item || !item.buf || !item.buf.length) {
-            finished = true;
-            res.end();
-            return;
-          }
-          if (!res.write(item.buf)) {
-            await new Promise((resolve) => res.once('drain', resolve));
-          }
+      while (!finished && writeIdx < totalChunks) {
+        if (!ready.has(writeIdx)) {
+          if (failedWorker) break;
+          await waitSignal();
+          continue;
+        }
+        const buf = ready.get(writeIdx);
+        ready.delete(writeIdx);
+        writeIdx += 1;
+        notify();
+        if (!res.write(buf)) {
+          await new Promise((resolve) => res.once('drain', resolve));
         }
       }
-      if (!finished) {
-        finished = true;
-        res.end();
-      }
+      abortUpstream();
+      notify();
+      await Promise.allSettled(workerPromises);
+      if (!res.writableEnded) res.end();
     };
 
     const edgeUntil = (!EDGE_MODE && EDGE_URL && targetHost) ? (edgeMediaHosts.get(targetHost) || 0) : 0;
@@ -2253,7 +2267,7 @@ const server = http.createServer(async (req, res) => {
     const isR2Target = /r2\.cloudflarestorage\.com/i.test(targetHost || '');
     const useParallelR2 = !isInternalFf && method === 'GET' && (
       (isWorkerTarget && (!reqRangeHeader || Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 262144))) ||
-      (isR2Target && !dlName && (Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 524288)))
+      (isR2Target && !dlName && (!reqRangeHeader || Boolean(openRangeMatch) || (Boolean(finiteRangeMatch) && reqEndByte - reqStartByte >= 262144)))
     );
     if (useParallelR2) {
       void pipeParallelR2(target);

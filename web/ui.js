@@ -1736,7 +1736,7 @@ function openPhotoLightbox(photoUrl) {
   document.body.appendChild(ov);
 }
 
-function buildVlcHref(rawUrl, chooseAny = false) {
+function buildVlcHref(rawUrl, chooseAny = true) {
   let abs = String(rawUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${rawUrl}` : String(rawUrl || '');
   if (!abs) return '';
   if (/\/api\/media\?m=/i.test(abs) && !/[?&]direct=1\b/i.test(abs)) {
@@ -1750,10 +1750,17 @@ function buildVlcHref(rawUrl, chooseAny = false) {
   return `vlc://${abs}`;
 }
 
-function openExternalVlc(rawOrStream, title = '', chooseAny = false) {
-  const chosenUrl = rawOrStream && typeof rawOrStream === 'object'
-    ? (rawOrStream.extUrl || rawOrStream.url || '')
-    : String(rawOrStream || '');
+function openExternalVlc(rawOrStream, title = '', chooseAny = true) {
+  let chosenUrl = '';
+  if (rawOrStream && typeof rawOrStream === 'object') {
+    const proxyUrl = String(rawOrStream.url || '');
+    const extUrl = String(rawOrStream.extUrl || '');
+    // Always route R2 / workers.dev through our 6-worker /api/media proxy with proper video MIME instead of raw attachment/throttled URLs
+    const isSlowRawCloud = /r2\.cloudflarestorage\.com|\.workers\.dev\b/i.test(extUrl);
+    chosenUrl = (isSlowRawCloud && /\/api\/media\?m=/i.test(proxyUrl)) ? proxyUrl : (extUrl || proxyUrl);
+  } else {
+    chosenUrl = String(rawOrStream || '');
+  }
   let abs = String(chosenUrl || '').startsWith('/') ? `${SERVER_ORIGIN || location.origin}${chosenUrl}` : String(chosenUrl || '');
   if (!abs) return;
   if (/\/api\/media\?m=/i.test(abs) && !/[?&]direct=1\b/i.test(abs)) {
@@ -3256,7 +3263,7 @@ const Player = {
     }
 
     /* Watchdog only fires on true dead streams, never on transient slow buffering */
-    const startLimitMs = (is4kInput || compStream) ? 18000 : 12000;
+    const startLimitMs = is4kInput ? 24000 : compStream ? 18000 : 12000;
     const savedOnOpen = !keep && this.ctx ? Progress.get(this.ctx) : null;
     const initSeekSec = keep ? (keep.time || 0) : (savedOnOpen?.t > 10 && (!savedOnOpen.d || savedOnOpen.t / savedOnOpen.d <= 0.96) ? savedOnOpen.t : 0);
     if (compStream) {
@@ -3658,6 +3665,12 @@ const Player = {
       if (Number.isFinite(video.duration) && Number.isFinite(compAv.duration) && video.duration > 30 && compAv.duration > 30) {
         verifiedCut = true;
         if (Math.abs(video.duration - compAv.duration) > 4.5) {
+          const curM = String(this.current?.url || '').match(/\/api\/media\?m=([^&]+)/i)?.[1];
+          if (curM) {
+            this.cleanupCompAv();
+            this.attachCompanionAv(video, { url: `${SERVER_ORIGIN}/api/audio?m=${curM}&at=0`, type: 'audio', label: this.current?.label || '' }, seqAtStart, null, video.currentTime || 0);
+            return;
+          }
           this.cleanupCompAv();
           const aac = this.pickBestAacStream();
           if (aac) {
@@ -4919,19 +4932,19 @@ const Player = {
         ...(this.current?.url
           ? [
               {
+                label: 'Open in Any Player (MX / Nova / VLC)',
+                right: 'Chooser ›',
+                run: () => {
+                  try { this.video?.pause(); } catch {}
+                  openExternalVlc(this.current, this.ctx?.title || '', true);
+                },
+              },
+              {
                 label: 'Open in VLC Player',
                 right: 'External ›',
                 run: () => {
                   try { this.video?.pause(); } catch {}
                   openExternalVlc(this.current, this.ctx?.title || '', false);
-                },
-              },
-              {
-                label: 'Open in Any Player (MX / Nova)',
-                right: 'Chooser ›',
-                run: () => {
-                  try { this.video?.pause(); } catch {}
-                  openExternalVlc(this.current, this.ctx?.title || '', true);
                 },
               },
             ]
@@ -5038,31 +5051,37 @@ const Player = {
       pushQ(lang4k, true);
     }
 
-    const canOpenAndroidVlc = Boolean(NATIVE || /Android/i.test(navigator.userAgent || ''));
+    const canOpenAndroidExt = Boolean(NATIVE || /Android/i.test(navigator.userAgent || ''));
     const list = [...byQuality.values()].sort((a, b) => b.h - a.h);
     const items = [];
     list.forEach(({ stream: s, qKey, is4k, fromOtherGroup }) => {
-      const needsVlc4k = is4k && Boolean(s.audioWarn || s.audioCodec === 'eac3') && canOpenAndroidVlc && !s.compAudioUrl;
-      const label = needsVlc4k ? '4K (2160p UHD · VLC)' : (is4k ? '4K (2160p UHD)' : (s.quality || qKey));
-      const sub = needsVlc4k
-        ? `Dolby 5.1 / MKV · Opens in VLC${s.label && s.label !== 'Original' ? ` (${s.label.replace(/^Audio\s*-\s*/i, '')})` : ''}`
+      const label = is4k ? '4K (2160p UHD)' : (s.quality || qKey);
+      const langNote = s.label && s.label !== 'Original' ? s.label.replace(/^Audio\s*-\s*/i, '') : (group?.lang || '');
+      const sub = is4k
+        ? `Ultra HD · Plays in-app${langNote ? ` (${langNote})` : ''}`
         : fromOtherGroup
-          ? `Ultra HD · ${s.label || 'Cloud'}`
+          ? `HD · ${s.label || 'Cloud'}`
           : `${s.type === 'hls' ? 'Adaptive HLS' : 'Direct Stream'}${group?.lang ? ` · ${group.lang}` : ''}`;
       items.push({
         label,
         sub,
-        active: Boolean(!needsVlc4k && this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
+        active: Boolean(this.current && (this.current.url === s.url || (is4k && /4k|2160/i.test(String(this.current.quality || ''))))),
         run: () => {
-          if (needsVlc4k) {
-            try { this.video?.pause(); } catch {}
-            toast('Opening 4K in VLC / External Player...');
-            openExternalVlc(s, this.ctx?.title || '', false);
-            return;
-          }
           this.switchStream(s, `Quality: ${label}`, '', { preserveAudio: true });
         },
       });
+      if (is4k && canOpenAndroidExt) {
+        items.push({
+          label: '4K · Open in Any Player',
+          sub: `MX Player / VLC / Nova / MPV${langNote ? ` (${langNote})` : ''}`,
+          active: false,
+          run: () => {
+            try { this.video?.pause(); } catch {}
+            toast('Choose any player to play 4K...');
+            openExternalVlc(s, this.ctx?.title || '', true);
+          },
+        });
+      }
     });
     if (!items.length) items.push({ label: 'Standard Stream', active: true, run: () => {} });
     this.openSheet('Video Quality', items);
