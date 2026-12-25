@@ -3349,25 +3349,40 @@ async function extractVerifiedMbFallback(rawResp, ctx = {}) {
   if (relYear > 0 && relYear <= 2022) return null;
 
   const ranked = [...mbSrcs].sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
-  const probeCand = ranked.find((s) => s?.url && /^https:\/\//i.test(s.url) && Number.parseInt(s.quality, 10) >= 480) || ranked[0];
-  if (!probeCand?.url || !isSafePublicHttpsUrl(probeCand.url)) return null;
+  const cands = ranked.filter((s) => s?.url && isSafePublicHttpsUrl(s.url) && (Number.parseInt(s.quality, 10) >= 480 || ranked.length === 1)).slice(0, 2);
+  if (!cands.length) return null;
 
-  try {
-    const probe = await fetch(probeCand.url, {
-      method: 'GET',
-      headers: { Range: 'bytes=0-1023', 'User-Agent': UPSTREAM_UAS[0] },
-      signal: AbortSignal.timeout(4500),
-    }).catch(() => null);
-    if (!probe || (probe.status !== 206 && probe.status !== 200)) return null;
-    const ct = String(probe.headers.get('content-type') || '').toLowerCase();
-    if (!ct.includes('video/') && !ct.includes('octet-stream')) return null;
-    const cr = String(probe.headers.get('content-range') || '');
-    const mTotal = cr.match(/\/(\d+)\s*$/);
-    const totalBytes = mTotal ? Number(mTotal[1]) : Number(probe.headers.get('content-length') || 0);
-    if (!Number.isFinite(totalBytes) || totalBytes < 20 * 1024 * 1024) return null;
-  } catch {
-    return null;
+  let verified = false;
+  for (const probeCand of cands) {
+    if (verified) break;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const probe = await fetch(probeCand.url, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-1023', 'User-Agent': UPSTREAM_UAS[attempt % UPSTREAM_UAS.length] },
+          signal: AbortSignal.timeout(4500),
+        }).catch(() => null);
+        if (!probe) break;
+        if (probe.status === 429 && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 200));
+          continue;
+        }
+        if (probe.status !== 206 && probe.status !== 200) break;
+        const ct = String(probe.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('video/') && !ct.includes('octet-stream')) break;
+        const cr = String(probe.headers.get('content-range') || '');
+        const mTotal = cr.match(/\/(\d+)\s*$/);
+        const totalBytes = mTotal ? Number(mTotal[1]) : Number(probe.headers.get('content-length') || 0);
+        if (Number.isFinite(totalBytes) && totalBytes >= 20 * 1024 * 1024) {
+          verified = true;
+        }
+        break;
+      } catch {
+        break;
+      }
+    }
   }
+  if (!verified) return null;
 
   const cleaned = mbSrcs.map((s) => ({
     ...s,
@@ -3452,12 +3467,20 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
   const upRawP = upstreamUrl ? fetchWithRetry(upstreamUrl, 7500).catch(() => null) : Promise.resolve(null);
   const upP = upRawP.then(stripExternalMbSources);
 
+  const getVerifiedMbFb = async () => {
+    const primaryMb = await extractVerifiedMbFallback(await upRawP, extractCtx).catch(() => null);
+    if (primaryMb) return primaryMb;
+    if (!fallbackUrl) return null;
+    const zResp = await fetchWithRetry(fallbackUrl, 7500).catch(() => null);
+    return extractVerifiedMbFallback(zResp, extractCtx).catch(() => null);
+  };
+
   const allTasks = [play4uP, hdhubP, edgeP, directP, animeP, upP, m4uP];
   if (waitAll) {
     const settled = await Promise.allSettled(allTasks);
     let merged = buildMergedResp(settled.map((x) => (x.status === 'fulfilled' ? x.value : null)));
     if (!merged) {
-      merged = await extractVerifiedMbFallback(await upRawP, extractCtx);
+      merged = await getVerifiedMbFb();
     }
     if (merged) return merged;
     return { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
@@ -3525,7 +3548,7 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
         : null;
       const needsOrigTe = extractCtx.type === 'tv' && tmdbMeta?.original_language === 'te' && (!merged || !/telugu/i.test(merged.body.toString('utf8')));
       if (!merged || needsOrigTe) {
-        const fbMb = await extractVerifiedMbFallback(await upRawP, extractCtx).catch(() => null);
+        const fbMb = await getVerifiedMbFb().catch(() => null);
         if (fbMb) merged = buildMergedResp([merged, fbMb].filter(Boolean));
       }
       if (merged && hasPlayableUrl(merged)) {
@@ -3536,7 +3559,7 @@ async function resolveApi2Sources(extractCtx, { queryStr, upstreamUrl, fallbackU
   }
 
   if (winner && hasPlayableUrl(winner)) return winner;
-  const mbFb = await extractVerifiedMbFallback(await upRawP, extractCtx).catch(() => null);
+  const mbFb = await getVerifiedMbFb().catch(() => null);
   return winner || mbFb || { status: 200, ct: 'application/json; charset=utf-8', body: Buffer.from('{"done":true,"found":false}') };
 }
 
